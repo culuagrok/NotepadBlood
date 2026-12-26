@@ -1,0 +1,1394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Notepad Blood — Compact Redesign Mockup</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap');
+
+    :root {
+      --bg-canvas: #eef1f6;
+      --win-bg: #ffffff;
+      --win-chrome: #f3f4f6;
+      --win-chrome-alt: #f8f9fb;
+      --win-border: #dce1e8;
+      --win-border-subtle: #e8ecf1;
+      --text-primary: #181a1f;
+      --text-secondary: #5a6270;
+      --text-muted: #8b93a1;
+      --accent: #b91c1c;
+      --accent-soft: rgba(185, 28, 28, 0.12);
+      --accent-blue: #2563eb;
+      --accent-blue-soft: rgba(37, 99, 235, 0.14);
+      --tab-active-bg: #ffffff;
+      --tab-hover-bg: rgba(0, 0, 0, 0.045);
+      --input-bg: #ffffff;
+      --input-border: #cfd6e0;
+      --btn-hover: rgba(0, 0, 0, 0.06);
+      --btn-active: rgba(0, 0, 0, 0.1);
+      --shadow-float: 0 10px 28px -6px rgba(15, 23, 42, 0.18), 0 2px 6px -1px rgba(15, 23, 42, 0.08);
+      --shadow-win: 0 20px 50px -12px rgba(15, 23, 42, 0.22), 0 0 0 1px rgba(15, 23, 42, 0.08);
+      --match-bg: #fde047;
+      --match-active-bg: #fb923c;
+    }
+
+    .theme-dark {
+      --bg-canvas: #0f1115;
+      --win-bg: #181a1f;
+      --win-chrome: #20232a;
+      --win-chrome-alt: #1c1f26;
+      --win-border: #2e333d;
+      --win-border-subtle: #272b34;
+      --text-primary: #eceff4;
+      --text-secondary: #a0a8b8;
+      --text-muted: #6c7484;
+      --accent: #ef4444;
+      --accent-soft: rgba(239, 68, 68, 0.18);
+      --accent-blue: #60a5fa;
+      --accent-blue-soft: rgba(96, 165, 250, 0.2);
+      --tab-active-bg: #181a1f;
+      --tab-hover-bg: rgba(255, 255, 255, 0.06);
+      --input-bg: #121418;
+      --input-border: #363c48;
+      --btn-hover: rgba(255, 255, 255, 0.08);
+      --btn-active: rgba(255, 255, 255, 0.14);
+      --shadow-float: 0 12px 32px -4px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --shadow-win: 0 24px 60px -12px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
+      --match-bg: rgba(250, 204, 21, 0.35);
+      --match-active-bg: rgba(251, 146, 60, 0.65);
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background-color: var(--bg-canvas);
+      color: var(--text-primary);
+      margin: 0;
+      min-height: 100vh;
+      transition: background-color 0.2s ease, color 0.2s ease;
+    }
+
+    .app-window {
+      background-color: var(--win-bg);
+      box-shadow: var(--shadow-win);
+      border-radius: 10px;
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+      transition: background-color 0.2s ease, box-shadow 0.2s ease;
+    }
+
+    .chrome-bar {
+      background-color: var(--win-chrome);
+      border-bottom: 1px solid var(--win-border);
+    }
+
+    .chrome-bar-alt {
+      background-color: var(--win-chrome-alt);
+      border-bottom: 1px solid var(--win-border-subtle);
+    }
+
+    .status-bar {
+      background-color: var(--win-chrome);
+      border-top: 1px solid var(--win-border);
+      color: var(--text-secondary);
+    }
+
+    .icon-btn {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      border-radius: 5px;
+      color: var(--text-secondary);
+      transition: background-color 0.12s ease, color 0.12s ease;
+      cursor: pointer;
+      border: 1px solid transparent;
+      background: transparent;
+    }
+
+    .icon-btn:hover {
+      background-color: var(--btn-hover);
+      color: var(--text-primary);
+    }
+
+    .icon-btn:active {
+      background-color: var(--btn-active);
+    }
+
+    .icon-btn.toggle-on {
+      background-color: var(--accent-blue-soft);
+      color: var(--accent-blue);
+      border-color: rgba(37, 99, 235, 0.35);
+    }
+
+    .win-ctrl {
+      width: 38px;
+      height: 100%;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-secondary);
+      transition: background-color 0.12s ease, color 0.12s ease;
+      cursor: pointer;
+      border: none;
+      background: transparent;
+    }
+
+    .win-ctrl:hover {
+      background-color: var(--btn-hover);
+      color: var(--text-primary);
+    }
+
+    .win-ctrl-close:hover {
+      background-color: #e81123;
+      color: #ffffff;
+    }
+
+    .tab-item {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      height: 28px;
+      padding: 0 8px 0 10px;
+      border-radius: 6px 6px 0 0;
+      font-size: 12px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+      max-width: 170px;
+      min-width: 84px;
+      transition: background-color 0.12s ease, color 0.12s ease;
+      margin-top: 6px;
+    }
+
+    .tab-item:hover:not(.tab-active) {
+      background-color: var(--tab-hover-bg);
+      color: var(--text-primary);
+    }
+
+    .tab-item.tab-active {
+      background-color: var(--tab-active-bg);
+      color: var(--text-primary);
+      font-weight: 500;
+      box-shadow: 0 -1px 0 0 var(--win-border), 1px 0 0 0 var(--win-border), -1px 0 0 0 var(--win-border);
+      z-index: 2;
+    }
+
+    .tab-item.tab-active::after {
+      content: '';
+      position: absolute;
+      bottom: -1px;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background-color: var(--tab-active-bg);
+    }
+
+    .tab-item.tab-active::before {
+      content: '';
+      position: absolute;
+      top: 0;
+      left: 6px;
+      right: 6px;
+      height: 2px;
+      border-radius: 0 0 2px 2px;
+      background-color: var(--accent);
+    }
+
+    .floating-find {
+      background-color: var(--win-chrome);
+      border: 1px solid var(--win-border);
+      box-shadow: var(--shadow-float);
+      border-radius: 8px;
+    }
+
+    .editor-input {
+      background-color: var(--input-bg);
+      border: 1px solid var(--input-border);
+      color: var(--text-primary);
+      border-radius: 5px;
+      outline: none;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .editor-input:focus {
+      border-color: var(--accent-blue);
+      box-shadow: 0 0 0 2px var(--accent-blue-soft);
+    }
+
+    .editor-area {
+      font-family: 'JetBrains Mono', 'Consolas', 'Courier New', monospace;
+      background-color: var(--win-bg);
+      color: var(--text-primary);
+      outline: none;
+      resize: none;
+      border: none;
+      width: 100%;
+      height: 100%;
+      line-height: 1.55;
+      tab-size: 4;
+    }
+
+    .dropdown-menu {
+      background-color: var(--win-bg);
+      border: 1px solid var(--win-border);
+      box-shadow: var(--shadow-float);
+      border-radius: 8px;
+      min-width: 180px;
+      z-index: 40;
+    }
+
+    .dropdown-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      width: 100%;
+      padding: 6px 10px;
+      font-size: 12px;
+      color: var(--text-primary);
+      border-radius: 5px;
+      cursor: pointer;
+      border: none;
+      background: transparent;
+      text-align: left;
+    }
+
+    .dropdown-item:hover {
+      background-color: var(--btn-hover);
+    }
+
+    .status-pill {
+      padding: 1px 6px;
+      border-radius: 4px;
+      cursor: pointer;
+      transition: background-color 0.12s ease, color 0.12s ease;
+      font-size: 11px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+    }
+
+    .status-pill:hover {
+      background-color: var(--btn-hover);
+      color: var(--text-primary);
+    }
+
+    .seg-btn {
+      font-size: 12px;
+      font-weight: 500;
+      padding: 5px 10px;
+      border-radius: 6px;
+      cursor: pointer;
+      transition: all 0.15s ease;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      white-space: nowrap;
+    }
+
+    .seg-btn.active {
+      background-color: var(--win-bg);
+      color: var(--text-primary);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12);
+    }
+
+    .original-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 10px;
+      padding: 6px 12px;
+      font-size: 12px;
+      background-color: var(--win-bg);
+      color: var(--text-primary);
+      border-top: 2px solid #2563eb;
+      border-right: 1px solid var(--win-border);
+      min-width: 130px;
+      justify-content: space-between;
+    }
+
+    .toast-banner {
+      position: fixed;
+      bottom: 16px;
+      left: 50%;
+      transform: translateX(-50%) translateY(16px);
+      background-color: #181a1f;
+      color: #ffffff;
+      padding: 7px 14px;
+      border-radius: 8px;
+      font-size: 12px;
+      font-weight: 500;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.2s ease, transform 0.2s ease;
+      z-index: 100;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
+    }
+
+    .toast-banner.show {
+      opacity: 1;
+      transform: translateX(-50%) translateY(0);
+    }
+
+    /* Compact scrollbar */
+    ::-webkit-scrollbar {
+      width: 8px;
+      height: 8px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: rgba(128, 128, 128, 0.3);
+      border-radius: 4px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: rgba(128, 128, 128, 0.5);
+    }
+  </style>
+</head>
+<body class="p-3 sm:p-5 flex flex-col items-center gap-3">
+
+  <!-- Mockup Controls Toolbar -->
+  <div class="w-full max-w-5xl flex flex-wrap items-center justify-between gap-2 px-1">
+    <div class="flex flex-wrap items-center gap-2">
+      <div class="inline-flex items-center p-0.5 rounded-lg border" style="background: var(--win-chrome); border-color: var(--win-border);">
+        <button id="modeFloatingBtn" class="seg-btn active" type="button">Compact Floating</button>
+        <button id="modeDockedBtn" class="seg-btn" type="button">Compact 1-Row</button>
+        <button id="modeOriginalBtn" class="seg-btn" type="button">Original (Before)</button>
+      </div>
+
+      <button id="toggleClassicMenuBtn" type="button" class="text-xs font-medium px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors" style="background: var(--win-bg); border-color: var(--win-border); color: var(--text-secondary);">
+        Menu Bar: <span id="classicMenuState" class="font-semibold" style="color: var(--text-primary);">Hidden</span>
+      </button>
+
+      <button id="toggleThemeBtn" type="button" class="text-xs font-medium px-2.5 py-1.5 rounded-lg border cursor-pointer transition-colors flex items-center gap-1.5" style="background: var(--win-bg); border-color: var(--win-border); color: var(--text-primary);">
+        <span id="themeIcon">🌙</span>
+        <span id="themeLabel">Dark</span>
+      </button>
+    </div>
+
+    <!-- Live Space Savings Metric -->
+    <div id="spaceBadge" class="inline-flex items-center gap-2 px-3 py-1 rounded-full text-xs font-medium border" style="background: var(--win-bg); border-color: var(--win-border);">
+      <span class="w-2 h-2 rounded-full bg-emerald-500 inline-block" id="spaceDot"></span>
+      <span id="spaceMetricsText">Chrome: 60px vs 210px • <strong>+150px vertical space saved</strong></span>
+    </div>
+  </div>
+
+  <!-- Simulated Desktop Window: Notepad Blood -->
+  <div id="appWindow" class="app-window w-full max-w-5xl" style="height: 540px;">
+
+    <!-- ================= REDESIGNED TOP BAR (Unified Title + Menu + Tabs + Controls) ================= -->
+    <div id="redesignedTopBar" class="chrome-bar flex items-center justify-between pl-2 pr-0 select-none" style="height: 36px;">
+      <!-- Left: App Icon + Compact Menu Dropdown + Tabs + New Tab -->
+      <div class="flex items-center gap-1 min-w-0 flex-1 h-full overflow-x-auto" style="scrollbar-width: none;">
+        <!-- App Icon -->
+        <div class="flex items-center justify-center w-6 h-6 rounded shrink-0" title="Notepad Blood">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="2" width="18" height="20" rx="3" fill="#b91c1c"/>
+            <path d="M7 8h10M7 12h10M7 16h6" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+            <circle cx="17" cy="17" r="2.2" fill="#fca5a5"/>
+          </svg>
+        </div>
+
+        <!-- Compact Menu Button (holds File, Edit, Search, View, Format, Insert, Trackers, Help) -->
+        <div class="relative shrink-0">
+          <button id="compactMenuBtn" type="button" class="icon-btn h-7 px-2 gap-1 text-xs font-medium" title="Menu (File, Edit, Search, View, Format, Insert, Trackers, Help)">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+              <line x1="4" y1="6" x2="20" y2="6"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="18" x2="20" y2="18"/>
+            </svg>
+            <span class="hidden sm:inline">Menu</span>
+          </button>
+        </div>
+
+        <div class="w-px h-4 mx-0.5 shrink-0" style="background: var(--win-border);"></div>
+
+        <!-- Tabs Container -->
+        <div id="redesignedTabs" class="flex items-end gap-0.5 h-full min-w-0"></div>
+
+        <!-- Add Tab Button right next to tabs -->
+        <button id="addTabBtn" type="button" class="icon-btn w-6 h-6 shrink-0 ml-0.5" title="New Tab (Ctrl+T)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+            <line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/>
+          </svg>
+        </button>
+      </div>
+
+      <!-- Right: Quick Actions + Window Controls -->
+      <div class="flex items-center h-full shrink-0 pl-2">
+        <button id="quickFindBtn" type="button" class="icon-btn h-7 px-2 gap-1 text-xs mr-1" title="Find & Replace (Ctrl+F)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+            <circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>
+          </svg>
+          <span class="hidden md:inline text-[11px]">Find</span>
+        </button>
+
+        <div class="flex items-center h-full">
+          <button type="button" class="win-ctrl win-action-btn" data-action="minimize" title="Minimize">
+            <svg width="10" height="10" viewBox="0 0 10 10"><line x1="0" y1="5" x2="10" y2="5" stroke="currentColor" stroke-width="1.1"/></svg>
+          </button>
+          <button type="button" class="win-ctrl win-action-btn" data-action="maximize" title="Maximize">
+            <svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.8" y="0.8" width="8.4" height="8.4" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+          </button>
+          <button type="button" class="win-ctrl win-ctrl-close win-action-btn" data-action="close" title="Close">
+            <svg width="10" height="10" viewBox="0 0 10 10"><line x1="1" y1="1" x2="9" y2="9" stroke="currentColor" stroke-width="1.2"/><line x1="9" y1="1" x2="1" y2="9" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Optional Slim Classic Menu Bar (for users who toggle Menu Bar: Visible, or in Original mode) -->
+    <div id="classicMenuBar" class="chrome-bar-alt hidden items-center gap-0.5 px-2 select-none text-xs" style="height: 26px;">
+      <!-- Populated by JS -->
+    </div>
+
+    <!-- ================= ORIGINAL MODE TOP CHROME (3 Stacked Bars) ================= -->
+    <div id="originalTopChrome" class="hidden flex-col select-none">
+      <!-- Bar 1: Standard Windows Title Bar (32px) -->
+      <div class="flex items-center justify-between pl-2.5 pr-0" style="height: 32px; background: var(--win-bg); border-bottom: 1px solid var(--win-border-subtle);">
+        <div class="flex items-center gap-2 text-xs" style="color: var(--text-primary);">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="none">
+            <rect x="3" y="2" width="18" height="20" rx="3" fill="#b91c1c"/>
+            <path d="M7 8h10M7 12h10M7 16h6" stroke="#fff" stroke-width="2" stroke-linecap="round"/>
+          </svg>
+          <span id="originalWindowTitle">*Untitled - Notepad Blood</span>
+        </div>
+        <div class="flex items-center h-full">
+          <button type="button" class="win-ctrl win-action-btn" data-action="minimize" title="Minimize">
+            <svg width="10" height="10" viewBox="0 0 10 10"><line x1="0" y1="5" x2="10" y2="5" stroke="currentColor" stroke-width="1.1"/></svg>
+          </button>
+          <button type="button" class="win-ctrl win-action-btn" data-action="maximize" title="Maximize">
+            <svg width="10" height="10" viewBox="0 0 10 10"><rect x="0.8" y="0.8" width="8.4" height="8.4" fill="none" stroke="currentColor" stroke-width="1.1"/></svg>
+          </button>
+          <button type="button" class="win-ctrl win-ctrl-close win-action-btn" data-action="close" title="Close">
+            <svg width="10" height="10" viewBox="0 0 10 10"><line x1="1" y1="1" x2="9" y2="9" stroke="currentColor" stroke-width="1.2"/><line x1="9" y1="1" x2="1" y2="9" stroke="currentColor" stroke-width="1.2"/></svg>
+          </button>
+        </div>
+      </div>
+
+      <!-- Bar 2: Classic Menu Bar (28px) -->
+      <div id="originalMenuBar" class="flex items-center gap-1 px-2 text-xs" style="height: 28px; background: var(--win-chrome); border-bottom: 1px solid var(--win-border);">
+        <!-- Populated by JS -->
+      </div>
+
+      <!-- Bar 3: Separate Tab Bar (38px) -->
+      <div class="flex items-center justify-between pr-2" style="height: 38px; background: var(--win-chrome); border-bottom: 1px solid var(--win-border);">
+        <div id="originalTabs" class="flex items-stretch h-full"></div>
+        <button id="originalAddTabBtn" type="button" class="icon-btn w-7 h-7" title="New Tab">+</button>
+      </div>
+    </div>
+
+    <!-- ================= MAIN EDITOR STAGE ================= -->
+    <div class="relative flex-1 min-h-0 flex flex-col overflow-hidden">
+
+      <!-- Unified Dropdown Menu Anchor -->
+      <div id="dropdownHost" class="hidden absolute top-1 left-2 dropdown-menu p-1.5"></div>
+
+      <!-- Editor Textarea -->
+      <textarea id="editorTextarea" class="editor-area p-4" spellcheck="false" aria-label="Text editor"></textarea>
+
+      <!-- ================= FLOATING FIND & REPLACE OVERLAY (Redesigned Floating Mode) ================= -->
+      <div id="floatingFindWidget" class="floating-find absolute top-2.5 right-3 p-1.5 flex flex-col gap-1.5 z-20" style="width: min(410px, calc(100% - 24px));">
+        <!-- Row 1: Find -->
+        <div class="flex items-center gap-1">
+          <button id="toggleReplaceRowBtn" type="button" class="icon-btn w-6 h-6 shrink-0" title="Toggle Replace">
+            <svg id="replaceChevron" width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="transition: transform 0.15s ease;">
+              <polyline points="9 18 15 12 9 6"/>
+            </svg>
+          </button>
+
+          <!-- Find input with inline match toggles -->
+          <div class="relative flex-1 flex items-center">
+            <input id="floatFindInput" type="text" placeholder="Find" class="editor-input w-full h-7 pl-2 pr-24 text-xs" />
+            <div class="absolute right-1 flex items-center gap-0.5">
+              <button type="button" class="icon-btn w-5 h-5 text-[10px] font-mono opt-regex" title="Use Regular Expression (.*)">.*</button>
+              <button type="button" class="icon-btn w-5 h-5 text-[10px] font-semibold opt-case" title="Match Case (Aa)">Aa</button>
+              <button type="button" class="icon-btn w-5 h-5 text-[10px] font-mono opt-word" title="Match Whole Word (&quot;&quot;)">""</button>
+              <button type="button" class="icon-btn w-5 h-5 text-[10px] font-mono opt-sel" title="Find in Selection ([])">[]</button>
+            </div>
+          </div>
+
+          <span id="floatMatchCount" class="text-[11px] tabular-nums px-1 shrink-0" style="color: var(--text-muted); min-width: 38px; text-align: center;">0/0</span>
+
+          <button type="button" class="icon-btn w-6 h-6 shrink-0 act-find-prev" title="Previous Match (Shift+Enter)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="18 15 12 9 6 15"/></svg>
+          </button>
+          <button type="button" class="icon-btn w-6 h-6 shrink-0 act-find-next" title="Next Match (Enter)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><polyline points="6 9 12 15 18 9"/></svg>
+          </button>
+          <button type="button" class="icon-btn w-6 h-6 shrink-0 opt-wrap" title="Wrap Around (↑↓)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>
+          </button>
+          <button id="closeFloatFindBtn" type="button" class="icon-btn w-6 h-6 shrink-0" title="Close (Esc)">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>
+          </button>
+        </div>
+
+        <!-- Row 2: Replace (Collapsible) -->
+        <div id="floatReplaceRow" class="hidden items-center gap-1 pl-7">
+          <input id="floatReplaceInput" type="text" placeholder="Replace" class="editor-input flex-1 h-7 px-2 text-xs" />
+          <button type="button" class="icon-btn h-7 px-2 text-[11px] font-medium act-replace" title="Replace">Replace</button>
+          <button type="button" class="icon-btn h-7 px-2 text-[11px] font-medium act-replace-all" title="Replace All">All</button>
+          <button type="button" class="icon-btn h-7 px-1.5 text-[11px] act-find-all" title="Find All">List</button>
+        </div>
+      </div>
+
+      <!-- ================= COMPACT DOCKED 1-ROW FIND & REPLACE (Redesigned Docked Mode) ================= -->
+      <div id="dockedCompactFind" class="hidden items-center gap-1.5 px-2.5 py-1 flex-wrap" style="min-height: 36px; background: var(--win-chrome-alt); border-top: 1px solid var(--win-border);">
+        <div class="flex items-center gap-0.5">
+          <button type="button" class="icon-btn w-6 h-6 text-[11px] font-mono opt-regex" title="Regex">.*</button>
+          <button type="button" class="icon-btn w-6 h-6 text-[11px] font-semibold opt-case" title="Match Case">Aa</button>
+          <button type="button" class="icon-btn w-6 h-6 text-[11px] font-mono opt-word" title="Whole Word">""</button>
+          <button type="button" class="icon-btn w-6 h-6 text-[11px] font-mono opt-sel" title="In Selection">[]</button>
+          <button type="button" class="icon-btn w-6 h-6 text-[11px] opt-wrap" title="Wrap Around">↑↓</button>
+        </div>
+
+        <input id="dockedFindInput" type="text" placeholder="Find..." class="editor-input h-6 px-2 text-xs flex-1 min-w-[110px]" />
+        <input id="dockedReplaceInput" type="text" placeholder="Replace..." class="editor-input h-6 px-2 text-xs flex-1 min-w-[110px]" />
+
+        <span id="dockedMatchCount" class="text-[11px] tabular-nums" style="color: var(--text-muted);">0/0</span>
+
+        <div class="flex items-center gap-1">
+          <button type="button" class="icon-btn h-6 px-2 text-[11px] border act-find-prev" style="border-color: var(--win-border);" title="Find Prev">Prev</button>
+          <button type="button" class="icon-btn h-6 px-2 text-[11px] border act-find-next" style="border-color: var(--win-border);" title="Find Next">Next</button>
+          <button type="button" class="icon-btn h-6 px-2 text-[11px] border act-replace" style="border-color: var(--win-border);" title="Replace">Replace</button>
+          <button type="button" class="icon-btn h-6 px-2 text-[11px] border act-replace-all" style="border-color: var(--win-border);" title="Replace All">All</button>
+          <button id="closeDockedFindBtn" type="button" class="icon-btn w-6 h-6" title="Close">×</button>
+        </div>
+      </div>
+
+      <!-- ================= ORIGINAL 2-ROW FIND & REPLACE (Before Mode) ================= -->
+      <div id="originalFindPanel" class="hidden flex-col gap-2 px-2.5 py-2" style="background: var(--win-chrome); border-top: 1px solid var(--win-border); min-height: 84px;">
+        <!-- Row 1 -->
+        <div class="flex items-center gap-1.5 flex-wrap sm:flex-nowrap">
+          <div class="flex items-center gap-1 shrink-0">
+            <button type="button" class="icon-btn w-7 h-7 text-xs font-mono border opt-regex" style="border-color: var(--input-border);">.*</button>
+            <button type="button" class="icon-btn w-7 h-7 text-xs border opt-case" style="border-color: var(--input-border);">Aa</button>
+            <button type="button" class="icon-btn w-7 h-7 text-xs border opt-word" style="border-color: var(--input-border);">" "</button>
+            <button type="button" class="icon-btn w-7 h-7 text-xs border opt-sel" style="border-color: var(--input-border);">[ ]</button>
+          </div>
+          <label class="text-xs ml-2 shrink-0" style="color: var(--text-secondary);">Find:</label>
+          <input id="origFindInput" type="text" class="editor-input h-7 px-2 text-xs flex-1 min-w-[120px]" />
+          <div class="flex items-center gap-1 shrink-0">
+            <button type="button" class="icon-btn h-7 px-3 text-xs border act-find-next" style="border-color: var(--input-border); background: var(--win-chrome-alt);">Find</button>
+            <button type="button" class="icon-btn h-7 px-2.5 text-xs border act-find-prev" style="border-color: var(--input-border); background: var(--win-chrome-alt);">Find Prev</button>
+            <button type="button" class="icon-btn h-7 px-2.5 text-xs border act-find-all" style="border-color: var(--input-border); background: var(--win-chrome-alt);">Find All</button>
+            <button type="button" class="icon-btn w-7 h-7 text-xs border opt-wrap" style="border-color: var(--input-border);">↑↓</button>
+            <button id="closeOrigFindBtn" type="button" class="icon-btn w-7 h-7 text-xs border" style="border-color: var(--input-border);">×</button>
+          </div>
+        </div>
+        <!-- Row 2 -->
+        <div class="flex items-center gap-1.5 flex-wrap sm:flex-nowrap">
+          <div class="hidden sm:block shrink-0" style="width: 122px;"></div>
+          <label class="text-xs shrink-0" style="color: var(--text-secondary);">Replace:</label>
+          <input id="origReplaceInput" type="text" class="editor-input h-7 px-2 text-xs flex-1 min-w-[120px]" />
+          <div class="flex items-center gap-1 shrink-0">
+            <button type="button" class="icon-btn h-7 px-3 text-xs border act-replace" style="border-color: var(--input-border); background: var(--win-chrome-alt);">Replace</button>
+            <button type="button" class="icon-btn h-7 px-3 text-xs border act-replace-all" style="border-color: var(--input-border); background: var(--win-chrome-alt);">Replace All</button>
+          </div>
+        </div>
+      </div>
+
+    </div>
+
+    <!-- ================= STATUS BAR ================= -->
+    <div id="statusBar" class="status-bar flex items-center justify-between px-2.5 select-none" style="height: 24px;">
+      <div class="flex items-center gap-2">
+        <span id="statusPos" class="text-[11px] tabular-nums">Ln 1, Col 11</span>
+        <span class="opacity-30">|</span>
+        <span id="statusTabs" class="text-[11px] tabular-nums">1 / 1 tabs</span>
+        <span class="opacity-30">|</span>
+        <button id="statusWrapBtn" type="button" class="status-pill">Wrap</button>
+      </div>
+      <div class="flex items-center gap-1.5">
+        <button id="statusEncodingBtn" type="button" class="status-pill">UTF-8</button>
+        <button id="statusEolBtn" type="button" class="status-pill">CRLF</button>
+        <button id="statusZoomBtn" type="button" class="status-pill tabular-nums">160%</button>
+      </div>
+    </div>
+
+  </div>
+
+  <!-- Compact Summary Footer showing what changed -->
+  <div class="w-full max-w-5xl grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs">
+    <div class="rounded-lg p-3 border" style="background: var(--win-bg); border-color: var(--win-border);">
+      <div class="font-semibold mb-1" style="color: var(--text-primary);">1. Unified Top Bar (-62px)</div>
+      <p style="color: var(--text-secondary); margin: 0;">Merged the Title Bar, Menu Bar, and Tab Bar into one 36px strip. The <code class="font-mono">+</code> button sits right next to active tabs, and all 8 menus live in a clean dropdown (or optional slim bar).</p>
+    </div>
+    <div class="rounded-lg p-3 border" style="background: var(--win-bg); border-color: var(--win-border);">
+      <div class="font-semibold mb-1" style="color: var(--text-primary);">2. Floating Find/Replace (-84px)</div>
+      <p style="color: var(--text-secondary); margin: 0;">Replaced the 2-row bottom dock with a collapsible top-right overlay. Toggles (<code class="font-mono">.*</code> <code class="font-mono">Aa</code> <code class="font-mono">""</code> <code class="font-mono">[]</code>) sit inside the Find field, and Replace expands only when needed.</p>
+    </div>
+    <div class="rounded-lg p-3 border" style="background: var(--win-bg); border-color: var(--win-border);">
+      <div class="font-semibold mb-1" style="color: var(--text-primary);">3. Interactive Slim Status Bar (-4px)</div>
+      <p style="color: var(--text-secondary); margin: 0;">Tightened to 24px with clickable controls for Wrap, Encoding, Line Endings, and Zoom. Try typing, pressing <kbd class="px-1 py-0.5 rounded border text-[10px]" style="border-color: var(--win-border);">Ctrl+F</kbd>, or switching modes above.</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast-banner"></div>
+
+  <script>
+    (function () {
+      const state = {
+        mode: 'floating', // 'floating' | 'docked' | 'original'
+        showClassicMenu: false,
+        theme: 'light',
+        findOpen: true,
+        replaceExpanded: false,
+        findText: '',
+        replaceText: '',
+        opts: {
+          regex: true,
+          matchCase: false,
+          wholeWord: false,
+          inSelection: false,
+          wrapAround: true
+        },
+        wrap: true,
+        encodingIdx: 0,
+        encodings: ['UTF-8', 'UTF-16 LE', 'ANSI'],
+        eolIdx: 0,
+        eols: ['CRLF', 'LF', 'CR'],
+        zoomIdx: 2,
+        zooms: [100, 125, 160, 200],
+        activeTabId: 1,
+        nextTabId: 3,
+        tabs: [
+          { id: 1, title: 'Untitled', content: 'sdsadsafds', dirty: true },
+          { id: 2, title: 'release_notes.txt', content: 'Notepad Blood v2.0 UI Goals:\n- Merge titlebar, menu bar, and tabs into a single 36px strip\n- Move Find & Replace into a collapsible floating overlay\n- Keep all Trackers, Format, and Insert tools 1 click away', dirty: false }
+        ],
+        lastMatchIndex: -1,
+        openMenuKey: null
+      };
+
+      const MENUS = [
+        {
+          key: 'File',
+          items: [
+            { label: 'New Tab', shortcut: 'Ctrl+T', action: () => addNewTab() },
+            { label: 'Save', shortcut: 'Ctrl+S', action: () => saveCurrentTab() },
+            { label: 'Close Tab', shortcut: 'Ctrl+W', action: () => closeTab(state.activeTabId) }
+          ]
+        },
+        {
+          key: 'Edit',
+          items: [
+            { label: 'Select All', shortcut: 'Ctrl+A', action: () => { editorEl.focus(); editorEl.select(); showToast('Selected all text'); } },
+            { label: 'Duplicate Line', shortcut: 'Ctrl+D', action: () => duplicateCurrentLine() },
+            { label: 'Clear Document', shortcut: '', action: () => { updateCurrentContent(''); showToast('Document cleared'); } }
+          ]
+        },
+        {
+          key: 'Search',
+          items: [
+            { label: 'Find', shortcut: 'Ctrl+F', action: () => openFind(false) },
+            { label: 'Replace', shortcut: 'Ctrl+H', action: () => openFind(true) },
+            { label: 'Find All Matches', shortcut: '', action: () => runFindAll() }
+          ]
+        },
+        {
+          key: 'View',
+          items: [
+            { label: 'Zoom In', shortcut: 'Ctrl++', action: () => cycleZoom(1) },
+            { label: 'Reset Zoom (100%)', shortcut: 'Ctrl+0', action: () => { state.zoomIdx = 0; render(); showToast('Zoom set to 100%'); } },
+            { label: 'Toggle Dark Theme', shortcut: '', action: () => toggleTheme() }
+          ]
+        },
+        {
+          key: 'Format',
+          items: [
+            { label: 'Toggle Word Wrap', shortcut: 'Alt+Z', action: () => toggleWrap() },
+            { label: 'Convert to Uppercase', shortcut: '', action: () => transformText('upper') },
+            { label: 'Trim Trailing Spaces', shortcut: '', action: () => transformText('trim') }
+          ]
+        },
+        {
+          key: 'Insert',
+          items: [
+            { label: 'Date & Time', shortcut: 'F5', action: () => insertAtCursor(new Date().toLocaleString()) },
+            { label: 'Separator Line', shortcut: '', action: () => insertAtCursor('\n----------------------------------------\n') }
+          ]
+        },
+        {
+          key: 'Trackers',
+          items: [
+            { label: 'Word & Char Count', shortcut: '', action: () => showWordCount() },
+            { label: 'Toggle Unsaved Marker', shortcut: '', action: () => { const t = getActiveTab(); t.dirty = !t.dirty; render(); } }
+          ]
+        },
+        {
+          key: 'Help',
+          items: [
+            { label: 'About Notepad Blood', shortcut: '', action: () => showToast('Notepad Blood — Compact UI Redesign Mockup') }
+          ]
+        }
+      ];
+
+      // DOM refs
+      const editorEl = document.getElementById('editorTextarea');
+      const redesignedTopBar = document.getElementById('redesignedTopBar');
+      const classicMenuBar = document.getElementById('classicMenuBar');
+      const originalTopChrome = document.getElementById('originalTopChrome');
+      const originalMenuBar = document.getElementById('originalMenuBar');
+      const redesignedTabsEl = document.getElementById('redesignedTabs');
+      const originalTabsEl = document.getElementById('originalTabs');
+      const originalWindowTitle = document.getElementById('originalWindowTitle');
+      const floatingFindWidget = document.getElementById('floatingFindWidget');
+      const floatReplaceRow = document.getElementById('floatReplaceRow');
+      const replaceChevron = document.getElementById('replaceChevron');
+      const dockedCompactFind = document.getElementById('dockedCompactFind');
+      const originalFindPanel = document.getElementById('originalFindPanel');
+      const dropdownHost = document.getElementById('dropdownHost');
+      const statusBar = document.getElementById('statusBar');
+
+      const floatFindInput = document.getElementById('floatFindInput');
+      const floatReplaceInput = document.getElementById('floatReplaceInput');
+      const dockedFindInput = document.getElementById('dockedFindInput');
+      const dockedReplaceInput = document.getElementById('dockedReplaceInput');
+      const origFindInput = document.getElementById('origFindInput');
+      const origReplaceInput = document.getElementById('origReplaceInput');
+
+      const floatMatchCount = document.getElementById('floatMatchCount');
+      const dockedMatchCount = document.getElementById('dockedMatchCount');
+
+      const statusPos = document.getElementById('statusPos');
+      const statusTabs = document.getElementById('statusTabs');
+      const statusWrapBtn = document.getElementById('statusWrapBtn');
+      const statusEncodingBtn = document.getElementById('statusEncodingBtn');
+      const statusEolBtn = document.getElementById('statusEolBtn');
+      const statusZoomBtn = document.getElementById('statusZoomBtn');
+
+      const modeFloatingBtn = document.getElementById('modeFloatingBtn');
+      const modeDockedBtn = document.getElementById('modeDockedBtn');
+      const modeOriginalBtn = document.getElementById('modeOriginalBtn');
+      const toggleClassicMenuBtn = document.getElementById('toggleClassicMenuBtn');
+      const classicMenuState = document.getElementById('classicMenuState');
+      const toggleThemeBtn = document.getElementById('toggleThemeBtn');
+      const themeIcon = document.getElementById('themeIcon');
+      const themeLabel = document.getElementById('themeLabel');
+      const spaceMetricsText = document.getElementById('spaceMetricsText');
+      const spaceDot = document.getElementById('spaceDot');
+      const toastEl = document.getElementById('toast');
+
+      let toastTimer = null;
+      function showToast(msg) {
+        toastEl.textContent = msg;
+        toastEl.classList.add('show');
+        clearTimeout(toastTimer);
+        toastTimer = setTimeout(() => toastEl.classList.remove('show'), 2200);
+      }
+
+      function getActiveTab() {
+        return state.tabs.find(t => t.id === state.activeTabId) || state.tabs[0];
+      }
+
+      function updateCurrentContent(newContent) {
+        const tab = getActiveTab();
+        tab.content = newContent;
+        tab.dirty = true;
+        editorEl.value = newContent;
+        updateCursorStatus();
+        renderTabs();
+        updateMatchCounts();
+      }
+
+      function addNewTab() {
+        const id = state.nextTabId++;
+        state.tabs.push({ id, title: `Untitled ${id - 1}`, content: '', dirty: false });
+        state.activeTabId = id;
+        render();
+        editorEl.focus();
+      }
+
+      function closeTab(id) {
+        if (state.tabs.length === 1) {
+          state.tabs[0].content = '';
+          state.tabs[0].title = 'Untitled';
+          state.tabs[0].dirty = false;
+          render();
+          showToast('Reset last tab');
+          return;
+        }
+        const idx = state.tabs.findIndex(t => t.id === id);
+        state.tabs.splice(idx, 1);
+        if (state.activeTabId === id) {
+          state.activeTabId = state.tabs[Math.max(0, idx - 1)].id;
+        }
+        render();
+      }
+
+      function saveCurrentTab() {
+        const tab = getActiveTab();
+        tab.dirty = false;
+        renderTabs();
+        showToast(`Saved "${tab.title}"`);
+      }
+
+      function duplicateCurrentLine() {
+        const val = editorEl.value;
+        const pos = editorEl.selectionStart;
+        const lineStart = val.lastIndexOf('\n', pos - 1) + 1;
+        let lineEnd = val.indexOf('\n', pos);
+        if (lineEnd === -1) lineEnd = val.length;
+        const line = val.slice(lineStart, lineEnd);
+        const nextVal = val.slice(0, lineEnd) + '\n' + line + val.slice(lineEnd);
+        updateCurrentContent(nextVal);
+        showToast('Line duplicated');
+      }
+
+      function transformText(type) {
+        const val = editorEl.value;
+        if (type === 'upper') {
+          updateCurrentContent(val.toUpperCase());
+          showToast('Converted to uppercase');
+        } else if (type === 'trim') {
+          updateCurrentContent(val.split('\n').map(l => l.replace(/\s+$/, '')).join('\n'));
+          showToast('Trimmed trailing spaces');
+        }
+      }
+
+      function insertAtCursor(str) {
+        const start = editorEl.selectionStart;
+        const end = editorEl.selectionEnd;
+        const val = editorEl.value;
+        const nextVal = val.slice(0, start) + str + val.slice(end);
+        updateCurrentContent(nextVal);
+        editorEl.selectionStart = editorEl.selectionEnd = start + str.length;
+        editorEl.focus();
+      }
+
+      function showWordCount() {
+        const text = editorEl.value.trim();
+        const words = text ? text.split(/\s+/).length : 0;
+        const chars = editorEl.value.length;
+        const lines = editorEl.value.split('\n').length;
+        showToast(`${words} words • ${chars} chars • ${lines} lines`);
+      }
+
+      function openFind(expandReplace) {
+        state.findOpen = true;
+        if (expandReplace) state.replaceExpanded = true;
+        render();
+        const activeInput = state.mode === 'floating' ? floatFindInput : state.mode === 'docked' ? dockedFindInput : origFindInput;
+        activeInput.focus();
+        activeInput.select();
+      }
+
+      function toggleTheme() {
+        state.theme = state.theme === 'light' ? 'dark' : 'light';
+        document.body.classList.toggle('theme-dark', state.theme === 'dark');
+        themeIcon.textContent = state.theme === 'dark' ? '☀️' : '🌙';
+        themeLabel.textContent = state.theme === 'dark' ? 'Light' : 'Dark';
+      }
+
+      function toggleWrap() {
+        state.wrap = !state.wrap;
+        render();
+        showToast(`Word Wrap: ${state.wrap ? 'On' : 'Off'}`);
+      }
+
+      function cycleZoom(step = 1) {
+        state.zoomIdx = (state.zoomIdx + step + state.zooms.length) % state.zooms.length;
+        render();
+      }
+
+      // Search & Replace engine
+      function buildSearchRegex() {
+        if (!state.findText) return null;
+        let pattern = state.findText;
+        if (!state.opts.regex) {
+          pattern = pattern.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        }
+        if (state.opts.wholeWord) {
+          pattern = `\\b${pattern}\\b`;
+        }
+        const flags = state.opts.matchCase ? 'g' : 'gi';
+        try {
+          return new RegExp(pattern, flags);
+        } catch (e) {
+          return null;
+        }
+      }
+
+      function findAllMatches() {
+        const re = buildSearchRegex();
+        if (!re) return [];
+        const text = editorEl.value;
+        const matches = [];
+        let m;
+        let guard = 0;
+        while ((m = re.exec(text)) !== null && guard++ < 500) {
+          if (m[0].length === 0) {
+            re.lastIndex++;
+            continue;
+          }
+          matches.push({ start: m.index, end: m.index + m[0].length });
+        }
+        return matches;
+      }
+
+      function updateMatchCounts() {
+        const matches = findAllMatches();
+        const total = matches.length;
+        let current = 0;
+        if (total > 0 && state.lastMatchIndex >= 0 && state.lastMatchIndex < total) {
+          current = state.lastMatchIndex + 1;
+        }
+        const label = state.findText ? `${current}/${total}` : '0/0';
+        floatMatchCount.textContent = label;
+        dockedMatchCount.textContent = label;
+      }
+
+      function jumpMatch(dir) {
+        const matches = findAllMatches();
+        if (matches.length === 0) {
+          showToast(state.findText ? 'No matches found' : 'Type something to search');
+          updateMatchCounts();
+          return;
+        }
+        if (state.lastMatchIndex === -1) {
+          state.lastMatchIndex = dir > 0 ? 0 : matches.length - 1;
+        } else {
+          let next = state.lastMatchIndex + dir;
+          if (next >= matches.length) {
+            next = state.opts.wrapAround ? 0 : matches.length - 1;
+          } else if (next < 0) {
+            next = state.opts.wrapAround ? matches.length - 1 : 0;
+          }
+          state.lastMatchIndex = next;
+        }
+        const m = matches[state.lastMatchIndex];
+        editorEl.focus();
+        editorEl.setSelectionRange(m.start, m.end);
+        updateCursorStatus();
+        updateMatchCounts();
+      }
+
+      function runFindAll() {
+        const matches = findAllMatches();
+        showToast(`Found ${matches.length} match${matches.length === 1 ? '' : 'es'} in "${getActiveTab().title}"`);
+      }
+
+      function runReplaceOne() {
+        const matches = findAllMatches();
+        if (matches.length === 0) {
+          showToast('No match to replace');
+          return;
+        }
+        const idx = (state.lastMatchIndex >= 0 && state.lastMatchIndex < matches.length) ? state.lastMatchIndex : 0;
+        const m = matches[idx];
+        const val = editorEl.value;
+        const nextVal = val.slice(0, m.start) + state.replaceText + val.slice(m.end);
+        updateCurrentContent(nextVal);
+        editorEl.focus();
+        editorEl.setSelectionRange(m.start, m.start + state.replaceText.length);
+        showToast('Replaced 1 match');
+      }
+
+      function runReplaceAll() {
+        const re = buildSearchRegex();
+        if (!re) {
+          showToast('Enter a valid search pattern');
+          return;
+        }
+        const matches = findAllMatches();
+        if (matches.length === 0) {
+          showToast('No matches to replace');
+          return;
+        }
+        const nextVal = editorEl.value.replace(re, state.replaceText);
+        updateCurrentContent(nextVal);
+        state.lastMatchIndex = -1;
+        updateMatchCounts();
+        showToast(`Replaced ${matches.length} match${matches.length === 1 ? '' : 'es'}`);
+      }
+
+      function updateCursorStatus() {
+        const pos = editorEl.selectionStart || 0;
+        const before = editorEl.value.slice(0, pos);
+        const lines = before.split('\n');
+        const ln = lines.length;
+        const col = lines[lines.length - 1].length + 1;
+        statusPos.textContent = `Ln ${ln}, Col ${col}`;
+      }
+
+      function syncFindInputs(source) {
+        [floatFindInput, dockedFindInput, origFindInput].forEach(inp => {
+          if (inp !== source) inp.value = state.findText;
+        });
+        [floatReplaceInput, dockedReplaceInput, origReplaceInput].forEach(inp => {
+          if (inp !== source) inp.value = state.replaceText;
+        });
+      }
+
+      function renderTabs() {
+        const activeTab = getActiveTab();
+        const activeIdx = state.tabs.findIndex(t => t.id === activeTab.id) + 1;
+        statusTabs.textContent = `${activeIdx} / ${state.tabs.length} tabs`;
+        originalWindowTitle.textContent = `${activeTab.dirty ? '*' : ''}${activeTab.title} - Notepad Blood`;
+
+        // Redesigned tabs
+        redesignedTabsEl.innerHTML = '';
+        state.tabs.forEach(tab => {
+          const isActive = tab.id === state.activeTabId;
+          const el = document.createElement('div');
+          el.className = `tab-item ${isActive ? 'tab-active' : ''}`;
+          el.innerHTML = `
+            <span class="truncate flex-1">${escapeHtml(tab.title)}</span>
+            ${tab.dirty ? '<span class="w-1.5 h-1.5 rounded-full shrink-0" style="background: var(--accent);" title="Unsaved changes"></span>' : ''}
+            <button type="button" class="tab-close-btn w-4 h-4 rounded inline-flex items-center justify-center opacity-60 hover:opacity-100 hover:bg-black/10 shrink-0" title="Close tab">×</button>
+          `;
+          el.addEventListener('click', (e) => {
+            if (e.target.closest('.tab-close-btn')) {
+              e.stopPropagation();
+              closeTab(tab.id);
+              return;
+            }
+            state.activeTabId = tab.id;
+            render();
+          });
+          redesignedTabsEl.appendChild(el);
+        });
+
+        // Original tabs
+        originalTabsEl.innerHTML = '';
+        state.tabs.forEach(tab => {
+          const isActive = tab.id === state.activeTabId;
+          const el = document.createElement('div');
+          el.className = 'original-tab cursor-pointer';
+          if (!isActive) {
+            el.style.background = 'transparent';
+            el.style.borderTopColor = 'transparent';
+            el.style.color = 'var(--text-secondary)';
+          }
+          el.innerHTML = `
+            <span class="truncate">${escapeHtml(tab.title)}</span>
+            <span class="w-2 h-2 rounded-full shrink-0" style="background: ${tab.dirty ? '#2563eb' : 'transparent'};"></span>
+          `;
+          el.addEventListener('click', () => {
+            state.activeTabId = tab.id;
+            render();
+          });
+          originalTabsEl.appendChild(el);
+        });
+      }
+
+      function renderMenuBars() {
+        const buildBar = (container) => {
+          container.innerHTML = '';
+          MENUS.forEach(m => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'icon-btn px-2 h-5 text-[11px] font-medium';
+            btn.textContent = m.key;
+            btn.addEventListener('click', (e) => {
+              e.stopPropagation();
+              const rect = btn.getBoundingClientRect();
+              const stageRect = editorEl.parentElement.getBoundingClientRect();
+              openDropdownForMenu(m.key, Math.max(8, rect.left - stageRect.left));
+            });
+            container.appendChild(btn);
+          });
+        };
+        buildBar(classicMenuBar);
+        buildBar(originalMenuBar);
+      }
+
+      function openCompactAllMenu() {
+        if (state.openMenuKey === '__ALL__') {
+          closeDropdown();
+          return;
+        }
+        state.openMenuKey = '__ALL__';
+        dropdownHost.style.left = '8px';
+        dropdownHost.style.minWidth = '220px';
+        dropdownHost.innerHTML = '';
+        MENUS.forEach(m => {
+          const header = document.createElement('div');
+          header.className = 'px-2.5 pt-1.5 pb-0.5 text-[10px] font-semibold uppercase tracking-wider';
+          header.style.color = 'var(--text-muted)';
+          header.textContent = m.key;
+          dropdownHost.appendChild(header);
+
+          m.items.forEach(item => {
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'dropdown-item';
+            btn.innerHTML = `<span>${escapeHtml(item.label)}</span><span class="text-[10px]" style="color: var(--text-muted);">${escapeHtml(item.shortcut)}</span>`;
+            btn.addEventListener('click', () => {
+              closeDropdown();
+              item.action();
+            });
+            dropdownHost.appendChild(btn);
+          });
+        });
+        dropdownHost.style.maxHeight = '360px';
+        dropdownHost.style.overflowY = 'auto';
+        dropdownHost.classList.remove('hidden');
+      }
+
+      function openDropdownForMenu(menuKey, leftPx) {
+        if (state.openMenuKey === menuKey) {
+          closeDropdown();
+          return;
+        }
+        const menu = MENUS.find(m => m.key === menuKey);
+        if (!menu) return;
+        state.openMenuKey = menuKey;
+        dropdownHost.style.left = `${leftPx}px`;
+        dropdownHost.style.minWidth = '190px';
+        dropdownHost.style.maxHeight = '300px';
+        dropdownHost.style.overflowY = 'auto';
+        dropdownHost.innerHTML = '';
+        menu.items.forEach(item => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'dropdown-item';
+          btn.innerHTML = `<span>${escapeHtml(item.label)}</span><span class="text-[10px]" style="color: var(--text-muted);">${escapeHtml(item.shortcut)}</span>`;
+          btn.addEventListener('click', () => {
+            closeDropdown();
+            item.action();
+          });
+          dropdownHost.appendChild(btn);
+        });
+        dropdownHost.classList.remove('hidden');
+      }
+
+      function closeDropdown() {
+        state.openMenuKey = null;
+        dropdownHost.classList.add('hidden');
+      }
+
+      function updateSpaceMetrics() {
+        const originalChrome = 32 + 28 + 38 + 84 + 28; // 210px
+        let currentChrome = 24; // status bar
+        if (state.mode === 'original') {
+          currentChrome = 32 + 28 + 38 + (state.findOpen ? 84 : 0) + 28;
+        } else {
+          currentChrome = 36 + (state.showClassicMenu ? 26 : 0) + (state.mode === 'docked' && state.findOpen ? 36 : 0) + 24;
+        }
+        const saved = originalChrome - currentChrome;
+        if (saved > 0) {
+          spaceDot.className = 'w-2 h-2 rounded-full bg-emerald-500 inline-block';
+          spaceMetricsText.innerHTML = `Chrome: <strong>${currentChrome}px</strong> vs ${originalChrome}px • <strong class="text-emerald-600">+${saved}px vertical space saved</strong>`;
+        } else {
+          spaceDot.className = 'w-2 h-2 rounded-full bg-amber-500 inline-block';
+          spaceMetricsText.innerHTML = `Chrome: <strong>${currentChrome}px</strong> (Original baseline — 3 top bars + 2-row dock)`;
+        }
+      }
+
+      function renderOptionButtons() {
+        const map = [
+          ['.opt-regex', state.opts.regex],
+          ['.opt-case', state.opts.matchCase],
+          ['.opt-word', state.opts.wholeWord],
+          ['.opt-sel', state.opts.inSelection],
+          ['.opt-wrap', state.opts.wrapAround]
+        ];
+        map.forEach(([sel, active]) => {
+          document.querySelectorAll(sel).forEach(btn => {
+            btn.classList.toggle('toggle-on', active);
+          });
+        });
+      }
+
+      function escapeHtml(s) {
+        return String(s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+      }
+
+      function render() {
+        const tab = getActiveTab();
+        if (editorEl.value !== tab.content) {
+          editorEl.value = tab.content;
+        }
+
+        // Mode toggles
+        modeFloatingBtn.classList.toggle('active', state.mode === 'floating');
+        modeDockedBtn.classList.toggle('active', state.mode === 'docked');
+        modeOriginalBtn.classList.toggle('active', state.mode === 'original');
+
+        const isOrig = state.mode === 'original';
+        redesignedTopBar.classList.toggle('hidden', isOrig);
+        originalTopChrome.classList.toggle('hidden', !isOrig);
+        originalTopChrome.classList.toggle('flex', isOrig);
+
+        // Classic menu bar visibility
+        const showSlimMenu = !isOrig && state.showClassicMenu;
+        classicMenuBar.classList.toggle('hidden', !showSlimMenu);
+        classicMenuBar.classList.toggle('flex', showSlimMenu);
+        toggleClassicMenuBtn.style.opacity = isOrig ? '0.45' : '1';
+        toggleClassicMenuBtn.disabled = isOrig;
+        classicMenuState.textContent = state.showClassicMenu ? 'Visible' : 'Hidden';
+
+        // Find/Replace widget visibility
+        floatingFindWidget.classList.toggle('hidden', !(state.mode === 'floating' && state.findOpen));
+        floatReplaceRow.classList.toggle('hidden', !state.replaceExpanded);
+        floatReplaceRow.classList.toggle('flex', state.replaceExpanded);
+        replaceChevron.style.transform = state.replaceExpanded ? 'rotate(90deg)' : 'rotate(0deg)';
+
+        dockedCompactFind.classList.toggle('hidden', !(state.mode === 'docked' && state.findOpen));
+        dockedCompactFind.classList.toggle('flex', state.mode === 'docked' && state.findOpen);
+
+        originalFindPanel.classList.toggle('hidden', !(state.mode === 'original' && state.findOpen));
+        originalFindPanel.classList.toggle('flex', state.mode === 'original' && state.findOpen);
+
+        // Status bar height
+        statusBar.style.height = isOrig ? '28px' : '24px';
+
+        // Editor wrap & zoom
+        const zoomPct = state.zooms[state.zoomIdx];
+        editorEl.style.fontSize = `${Math.round(13 * (zoomPct / 100))}px`;
+        editorEl.style.whiteSpace = state.wrap ? 'pre-wrap' : 'pre';
+        editorEl.style.overflowX = state.wrap ? 'hidden' : 'auto';
+
+        statusWrapBtn.textContent = state.wrap ? 'Wrap' : 'No Wrap';
+        statusEncodingBtn.textContent = state.encodings[state.encodingIdx];
+        statusEolBtn.textContent = state.eols[state.eolIdx];
+        statusZoomBtn.textContent = `${zoomPct}%`;
+
+        renderTabs();
+        renderOptionButtons();
+        updateCursorStatus();
+        updateMatchCounts();
+        updateSpaceMetrics();
+      }
+
+      // Event Listeners
+      modeFloatingBtn.addEventListener('click', () => { state.mode = 'floating'; state.findOpen = true; render(); });
+      modeDockedBtn.addEventListener('click', () => { state.mode = 'docked'; state.findOpen = true; render(); });
+      modeOriginalBtn.addEventListener('click', () => { state.mode = 'original'; state.findOpen = true; render(); });
+
+      toggleClassicMenuBtn.addEventListener('click', () => {
+        state.showClassicMenu = !state.showClassicMenu;
+        render();
+      });
+
+      toggleThemeBtn.addEventListener('click', toggleTheme);
+
+      document.getElementById('compactMenuBtn').addEventListener('click', (e) => {
+        e.stopPropagation();
+        openCompactAllMenu();
+      });
+
+      document.getElementById('addTabBtn').addEventListener('click', addNewTab);
+      document.getElementById('originalAddTabBtn').addEventListener('click', addNewTab);
+      document.getElementById('quickFindBtn').addEventListener('click', () => {
+        state.findOpen = !state.findOpen;
+        render();
+        if (state.findOpen) openFind(false);
+      });
+
+      document.getElementById('toggleReplaceRowBtn').addEventListener('click', () => {
+        state.replaceExpanded = !state.replaceExpanded;
+        render();
+      });
+
+      document.getElementById('closeFloatFindBtn').addEventListener('click', () => { state.findOpen = false; render(); });
+      document.getElementById('closeDockedFindBtn').addEventListener('click', () => { state.findOpen = false; render(); });
+      document.getElementById('closeOrigFindBtn').addEventListener('click', () => { state.findOpen = false; render(); });
+
+      document.querySelectorAll('.win-action-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const act = btn.getAttribute('data-action');
+          showToast(`Window action: ${act}`);
+        });
+      });
+
+      // Find/Replace input sync
+      [floatFindInput, dockedFindInput, origFindInput].forEach(inp => {
+        inp.addEventListener('input', () => {
+          state.findText = inp.value;
+          state.lastMatchIndex = -1;
+          syncFindInputs(inp);
+          updateMatchCounts();
+        });
+        inp.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            jumpMatch(e.shiftKey ? -1 : 1);
+          } else if (e.key === 'Escape') {
+            state.findOpen = false;
+            render();
+            editorEl.focus();
+          }
+        });
+      });
+
+      [floatReplaceInput, dockedReplaceInput, origReplaceInput].forEach(inp => {
+        inp.addEventListener('input', () => {
+          state.replaceText = inp.value;
+          syncFindInputs(inp);
+        });
+      });
+
+      // Option toggles
+      document.querySelectorAll('.opt-regex').forEach(b => b.addEventListener('click', () => { state.opts.regex = !state.opts.regex; render(); }));
+      document.querySelectorAll('.opt-case').forEach(b => b.addEventListener('click', () => { state.opts.matchCase = !state.opts.matchCase; render(); }));
+      document.querySelectorAll('.opt-word').forEach(b => b.addEventListener('click', () => { state.opts.wholeWord = !state.opts.wholeWord; render(); }));
+      document.querySelectorAll('.opt-sel').forEach(b => b.addEventListener('click', () => { state.opts.inSelection = !state.opts.inSelection; render(); }));
+      document.querySelectorAll('.opt-wrap').forEach(b => b.addEventListener('click', () => { state.opts.wrapAround = !state.opts.wrapAround; render(); }));
+
+      // Action buttons
+      document.querySelectorAll('.act-find-next').forEach(b => b.addEventListener('click', () => jumpMatch(1)));
+      document.querySelectorAll('.act-find-prev').forEach(b => b.addEventListener('click', () => jumpMatch(-1)));
+      document.querySelectorAll('.act-find-all').forEach(b => b.addEventListener('click', runFindAll));
+      document.querySelectorAll('.act-replace').forEach(b => b.addEventListener('click', runReplaceOne));
+      document.querySelectorAll('.act-replace-all').forEach(b => b.addEventListener('click', runReplaceAll));
+
+      // Editor events
+      editorEl.addEventListener('input', () => {
+        const tab = getActiveTab();
+        tab.content = editorEl.value;
+        tab.dirty = true;
+        renderTabs();
+        updateCursorStatus();
+        updateMatchCounts();
+      });
+      editorEl.addEventListener('keyup', updateCursorStatus);
+      editorEl.addEventListener('click', updateCursorStatus);
+
+      // Status bar interactive pills
+      statusWrapBtn.addEventListener('click', toggleWrap);
+      statusEncodingBtn.addEventListener('click', () => {
+        state.encodingIdx = (state.encodingIdx + 1) % state.encodings.length;
+        render();
+        showToast(`Encoding: ${state.encodings[state.encodingIdx]}`);
+      });
+      statusEolBtn.addEventListener('click', () => {
+        state.eolIdx = (state.eolIdx + 1) % state.eols.length;
+        render();
+        showToast(`Line Endings: ${state.eols[state.eolIdx]}`);
+      });
+      statusZoomBtn.addEventListener('click', () => cycleZoom(1));
+
+      // Global shortcuts & click outside dropdown
+      document.addEventListener('click', () => closeDropdown());
+      document.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+          e.preventDefault();
+          openFind(false);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'h') {
+          e.preventDefault();
+          openFind(true);
+        } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+          e.preventDefault();
+          saveCurrentTab();
+        } else if (e.key === 'Escape') {
+          closeDropdown();
+        }
+      });
+
+      // Init
+      renderMenuBars();
+      render();
+      editorEl.setSelectionRange(editorEl.value.length, editorEl.value.length);
+      updateCursorStatus();
+    })();
+  </script>
+</body>
+</html>

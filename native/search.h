@@ -41,7 +41,7 @@ static DWORD search_options = FR_DOWN;
 #include "multi.h"
 
 static const WCHAR *search_path(int tab);
-static int search_regex, search_limited, search_replacing;
+static int search_regex, search_limited, search_replacing, search_wrap = 1;
 static HWND search_origin;
 static CHARRANGE search_scope;
 static void search_pattern(int down, int op);
@@ -135,7 +135,7 @@ static void search_pattern(int down, int op) {
             search_last_edit = editor;
         }
     } else if (op != 2) {
-        if (next.cpMin < 0) next = wrap;
+        if (next.cpMin < 0 && search_wrap) next = wrap;
         if (next.cpMin >= 0) {
             search_select(editor,next);
             search_last_edit = editor;
@@ -180,7 +180,7 @@ static void search_next(int down, int replace) {
         SendMessageW(editor, EM_EXGETSEL, 0, (LPARAM)&r);
     }
     if (search_range(down ? r.cpMax : r.cpMin, down ? -1 : 0, down, &hit)
-        || search_range(down ? 0 : (LONG)search_length(editor), down ? -1 : 0, down, &hit))
+        || (search_wrap && search_range(down ? 0 : (LONG)search_length(editor), down ? -1 : 0, down, &hit)))
         search_select(editor, hit);
     else MessageBeep(MB_ICONINFORMATION);
 }

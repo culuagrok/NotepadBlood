@@ -269,7 +269,6 @@ static INT_PTR CALLBACK pref_keys(HWND dlg,UINT m,WPARAM w,LPARAM l) {
         }
         wcscpy_s(b->key,ARRAYSIZE(b->key),key);
         pref_labels();
-        DrawMenuBar(frame);
         EndDialog(dlg,IDOK);
     } else return FALSE;
     return TRUE;

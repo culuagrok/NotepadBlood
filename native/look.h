@@ -4,17 +4,18 @@
 
 // One place for the colors and the window chrome. Everything here is optional
 // decoration: when Windows lacks a call, the control keeps its stock look.
-typedef struct { COLORREF page, ink, strip, accent; } Colors;
+// The mark is the warm note on the active tab and unsaved documents.
+typedef struct { COLORREF page, ink, strip, accent, mark; } Colors;
 #define HEX(c) RGB((0x##c >> 16), (0x##c >> 8), 0x##c)
 static const Colors palettes[] = {
-    { HEX(ffffff), HEX(1b2839), HEX(edf1f7), HEX(226ad4) },
-    { HEX(202124), HEX(e6e9ed), HEX(303236), HEX(80b4ff) },
-    { HEX(fff4d6), HEX(493821), HEX(efdfbc), HEX(99541f) },
-    { HEX(eafff4), HEX(153b31), HEX(d3f3e3), HEX(007954) },
-    { HEX(353535), HEX(f4f4f4), HEX(262626), HEX(80d0da) },
-    { HEX(101a32), HEX(dfeaff), HEX(202d49), HEX(89afff) },
-    { HEX(312521), HEX(f7dfc5), HEX(483731), HEX(ffbf87) },
-    { HEX(fffae8), HEX(353582), HEX(f3eaca), HEX(984060) }
+    { HEX(ffffff), HEX(181a1f), HEX(f3f4f6), HEX(2563eb), HEX(b91c1c) },
+    { HEX(181a1f), HEX(eceff4), HEX(20232a), HEX(60a5fa), HEX(ef4444) },
+    { HEX(fff4d6), HEX(493821), HEX(efdfbc), HEX(99541f), HEX(99541f) },
+    { HEX(eafff4), HEX(153b31), HEX(d3f3e3), HEX(007954), HEX(007954) },
+    { HEX(353535), HEX(f4f4f4), HEX(262626), HEX(80d0da), HEX(80d0da) },
+    { HEX(101a32), HEX(dfeaff), HEX(202d49), HEX(89afff), HEX(89afff) },
+    { HEX(312521), HEX(f7dfc5), HEX(483731), HEX(ffbf87), HEX(ffbf87) },
+    { HEX(fffae8), HEX(353582), HEX(f3eaca), HEX(984060), HEX(984060) }
 };
 static Colors colors(void) { return palettes[(flags & 4) ? 7 : theme]; }
 static int px(int n) { return MulDiv(n, dpi, 96); }
@@ -38,7 +39,7 @@ static struct {
     void (WINAPI *flush)(void);
     BOOL (WINAPI *allow)(HWND,BOOL);
     HHOOK hook;
-    HFONT font, menu;
+    HFONT font, glyph[16];
 } look;
 
 static HFONT look_font(void) {
@@ -46,7 +47,6 @@ static HFONT look_font(void) {
         NONCLIENTMETRICSW m = {.cbSize=sizeof m};
         SystemParametersInfoW(SPI_GETNONCLIENTMETRICS,sizeof m,&m,0);
         look.font = CreateFontIndirectW(&m.lfMessageFont);
-        look.menu = CreateFontIndirectW(&m.lfMenuFont);
     }
     return look.font ? look.font : GetStockObject(DEFAULT_GUI_FONT);
 }
@@ -73,7 +73,19 @@ static void look_box(HDC dc, RECT r, COLORREF fill, COLORREF edge) {
     RestoreDC(dc,saved);
 }
 
-enum { LookHot=1, LookPressed=2, LookFocus=4, LookDisabled=8, LookDefault=16, LookOn=32 };
+// Symbols of the icon font that ships with Windows 10 and 11.
+static void look_glyph(HDC dc, RECT r, WCHAR glyph, int size, COLORREF ink) {
+    if (size < 1 || size >= ARRAYSIZE(look.glyph)) return;
+    if (!look.glyph[size]) look.glyph[size] = CreateFontW(-px(size),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe MDL2 Assets");
+    HGDIOBJ old = SelectObject(dc,look.glyph[size]);
+    SetBkMode(dc,TRANSPARENT);
+    SetTextColor(dc,ink);
+    DrawTextW(dc,&glyph,1,&r,DT_CENTER|DT_VCENTER|DT_SINGLELINE|DT_NOPREFIX);
+    SelectObject(dc,old);
+}
+
+enum { LookHot=1, LookPressed=2, LookFocus=4, LookDisabled=8, LookDefault=16, LookOn=32, LookFlat=64 };
 static void look_button(HDC dc, RECT r, const WCHAR *label, int state, UINT format) {
     Colors c = colors();
     COLORREF fill = mix(c.ink,c.strip,state&LookPressed ? 22 : state&LookHot ? 14 : 5);
@@ -86,6 +98,7 @@ static void look_button(HDC dc, RECT r, const WCHAR *label, int state, UINT form
         edge = fill;
         text = bright(fill) ? HEX(10161f) : HEX(ffffff);
     }
+    if ((state & LookFlat) && !(state & (LookHot|LookPressed|LookOn))) fill = edge = c.strip;
     if (state & LookDisabled) text = mix(c.ink,c.strip,42);
     else if (state & LookFocus) edge = state&LookDefault ? c.ink : c.accent;
     look_fill(dc,r,c.strip);
@@ -282,7 +295,7 @@ static void look_start(void) {
 static void look_finish(void) {
     if (look.hook) UnhookWindowsHookEx(look.hook);
     if (look.font) DeleteObject(look.font);
-    if (look.menu) DeleteObject(look.menu);
+    for (int i=0; i<ARRAYSIZE(look.glyph); i++) if (look.glyph[i]) DeleteObject(look.glyph[i]);
     memset(&look,0,sizeof look);
 }
 
@@ -290,52 +303,4 @@ static void look_app(HWND h) {
     if (look.mode) look.mode(look_dark() ? 2 : 3);
     if (look.flush) look.flush();
     look_window(h);
-    if (GetMenu(h)) DrawMenuBar(h);
-}
-
-// Windows sends these undocumented messages to draw a themed menu bar.
-typedef struct { HMENU menu; HDC dc; DWORD flags; } LookMenu;
-typedef struct { DRAWITEMSTRUCT item; LookMenu bar; int position; } LookMenuItem;
-
-static int look_menu(HWND h, UINT msg, LPARAM lp) {
-    if (!look.theme || (msg != 0x91 && msg != 0x92)) return 0;
-    Colors c = colors();
-    if (msg == 0x91) {
-        LookMenu *bar = (LookMenu*)lp;
-        MENUBARINFO info = {.cbSize=sizeof info};
-        RECT window;
-        if (!GetMenuBarInfo(h,OBJID_MENU,0,&info) || !GetWindowRect(h,&window)) return 0;
-        OffsetRect(&info.rcBar,-window.left,-window.top);
-        look_fill(bar->dc,info.rcBar,c.strip);
-        return 1;
-    }
-    LookMenuItem *m = (LookMenuItem*)lp;
-    WCHAR label[100] = L"";
-    GetMenuStringW(m->bar.menu,m->position,label,ARRAYSIZE(label),MF_BYPOSITION);
-    UINT state = m->item.itemState;
-    int hot = state & (ODS_HOTLIGHT|ODS_SELECTED);
-    look_fill(m->bar.dc,m->item.rcItem,hot ? mix(c.ink,c.strip,14) : c.strip);
-    HGDIOBJ old = SelectObject(m->bar.dc,look.menu ? look.menu : look_font());
-    SetBkMode(m->bar.dc,TRANSPARENT);
-    SetTextColor(m->bar.dc,state&(ODS_INACTIVE|ODS_GRAYED|ODS_DISABLED) ? mix(c.ink,c.strip,60) : c.ink);
-    DrawTextW(m->bar.dc,label,-1,&m->item.rcItem,DT_CENTER|DT_VCENTER|DT_SINGLELINE|(state&ODS_NOACCEL?DT_HIDEPREFIX:0));
-    SelectObject(m->bar.dc,old);
-    return 1;
-}
-
-// The frame leaves one bright line between the menu bar and the client area.
-static void look_menu_edge(HWND h) {
-    if (!look.theme || !GetMenu(h)) return;
-    RECT window, r;
-    GetClientRect(h,&r);
-    MapWindowPoints(h,NULL,(POINT*)&r,2);
-    GetWindowRect(h,&window);
-    OffsetRect(&r,-window.left,-window.top);
-    r.bottom = r.top;
-    r.top--;
-    HDC dc = GetWindowDC(h);
-    if (dc) {
-        look_fill(dc,r,colors().strip);
-        ReleaseDC(h,dc);
-    }
 }

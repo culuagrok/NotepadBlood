@@ -36,6 +36,12 @@ Use **Format** for selected text or the entire document when nothing is selected
 
 **Insert** adds Markdown task, Kanban, account and subscription tables. The read-only preview supports headings, simple emphasis, lists, checkboxes, quotes, fenced code, rules and basic pipe tables. It does not fetch web content. Sticky mode compacts the current window. Click **Expand** to restore it.
 
+## The window
+
+One strip holds the title bar, the menus and the tabs. **Menu** opens every command, and so does Alt or F10. Alt with a letter goes straight to one menu, such as Alt+F for File. **View → Menu bar** adds a slim row with the menu names, and the choice is remembered. Drag the empty part of the strip to move the window and double-click it to maximize. Tabs shrink as you add more, then scroll with arrows.
+
+Click **Wrap**, the encoding, the line ending or the zoom in the status bar to change it. Below 640 pixels the Menu and Find labels shorten to icons.
+
 ## Recovery and merging
 
 The app keeps a separate plain-text session at `%LOCALAPPDATA%\NotepadBlood\session.json`. Every three seconds when changes are pending, and again on exit, it saves tab state and unsaved text. Dirty file tabs also keep the last saved text for merging. Protect this file as you would your notes. Clean tabs reopen from disk. The last 20 closed documents are recoverable until exit, without the native undo stack.
@@ -44,12 +50,13 @@ When a file has changed on disk, saving offers a merge for review, overwrite or 
 
 ## Search and multiple cursors
 
-Ctrl+F opens a panel at the bottom of the window, and Ctrl+H adds the Replace row. Matches are highlighted and counted as you type. Enter goes to the next match, Shift+Enter to the previous one and Esc closes the panel.
+Ctrl+F or **Find** in the top strip opens one row above the status bar with both the Find and Replace fields. Narrow windows and sticky notes use two rows. Ctrl+H starts in the Replace field when a selection has filled in the search. Matches are highlighted and counted as you type. Enter goes to the next match, Shift+Enter to the previous one and Esc closes the panel.
 
 - **.\*** (Alt+R) uses Windows ICU regular expressions. For example, find `ID-(\d+)` and replace with `item-$1`. Both `$1` and `\1` refer to the first capture.
 - **Aa** (Alt+C) matches case and **" "** (Alt+W) matches whole words.
 - **[ ]** limits the search to the selected text. Editing the text by hand turns the limit off.
-- **Find All** (Alt+Enter) makes the matches editable together.
+- **↑↓** continues from the other end of the text. Turn it off to stop at the last match.
+- **Find All** (Alt+Enter) makes the matches editable together. The button needs a window at least 900 pixels wide.
 
 Counts stop at 100,000 matches and then show a plus sign.
 
@@ -67,7 +74,7 @@ Each additional window has a `window-<number>.json` checkpoint alongside the mai
 
 ## Appearance and Markdown
 
-**View → Theme → System** follows the light or dark setting in Windows and is the default for new sessions. Menus, dialogs and scroll bars follow the theme. Title bar colors need Windows 11; Windows 10 shows a light or dark title bar. Windows' own file, font and color pickers keep their stock look.
+**View → Theme → System** follows the light or dark setting in Windows and is the default for new sessions. The window strip, menus, dialogs and scroll bars follow the theme. Dialog title bar colors need Windows 11; Windows 10 shows a light or dark title bar. Windows' own file, font and color pickers keep their stock look.
 
 Open **File → Preferences** to set the font, size, page color and syntax highlighting. Highlighting follows the file extension. It reads the visible region with a short lookback, so long multiline constructs can lose context. Paper mode uses its own style. **File → Keyboard shortcuts** accepts a single chord per command. A blank entry removes the app binding. Built-in Windows text editing keys can still work. Settings are saved in `%LOCALAPPDATA%\NotepadBlood\preferences.ini` and other windows pick them up on their next launch.
 

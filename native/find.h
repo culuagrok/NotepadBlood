@@ -1,12 +1,11 @@
 #pragma once
 
-// The Find and Replace panel, docked above the status bar. It keeps every
+// The Find and Replace row, docked above the status bar. It keeps every
 // match of the current query so it can count, highlight and step through them.
-enum { FindRegex=900, FindScope=901, FindAll=902, FindPrevious=903, FindMore=904, FindStatus=905,
-       FindLabel=906, FindReplaceLabel=907 };
+enum { FindRegex=900, FindScope=901, FindAll=902, FindPrevious=903, FindWrap=904, FindStatus=905 };
 static struct {
     CHARRANGE *hits;
-    int n, cap, more, stale, replace, loading, note, bad;
+    int n, cap, more, stale, loading, note, bad;
     HWND edit, tips, hot;
     LONG origin;
     WCHAR text[96];
@@ -112,6 +111,7 @@ static int find_go(int down, int typing) {
     if (!search_window) return 0;
     if (find.stale || find.edit != editor) find_collect();
     if (find.more) return 0;
+    find.note = 0;
     if (!find.n) {
         if (!typing) MessageBeep(MB_ICONINFORMATION);
         find_show();
@@ -126,7 +126,15 @@ static int find_go(int down, int typing) {
         if (r.cpMin == r.cpMax && i < find.n && find.hits[i].cpMin == r.cpMin && find.hits[i].cpMax == r.cpMax) i++;
     } else {
         i = find_at(r.cpMin)-1;
-        if (i < 0) i = find.n-1;
+        if (i < 0) i = search_wrap ? find.n-1 : find.n;
+    }
+    if (i >= find.n && !search_wrap) {
+        if (typing) find_show();
+        else {
+            MessageBeep(MB_ICONINFORMATION);
+            find_tell(down ? L"End of text" : L"Start of text",L"Find",MB_ICONINFORMATION);
+        }
+        return 1;
     }
     if (i >= find.n) i = 0;
     search_select(editor,find.hits[i]);
@@ -211,17 +219,13 @@ static void find_paint(HWND h, Colors c) {
     ReleaseDC(h,dc);
 }
 
-// Four rows at most: a sticky note is too narrow for the one-line form.
-static int find_wide(int width) { return width >= px(780); }
-static int find_height(int width) {
-    if (!search_window) return 0;
-    return ((find_wide(width) ? 1 : 2) + find.replace)*px(36) + px(8);
-}
+// One row, or two where the window or sticky note is too narrow for it.
+static int find_wide(int width) { return width >= px(720); }
+static int find_height(int width) { return !search_window ? 0 : px(find_wide(width) ? 36 : 66); }
 
 static void find_move(int id, int x, int row, int w) {
-    int field = id == edt1 || id == edt2, label = id >= FindStatus;
-    int top = px(6)+row*px(36), h = px(28);
-    if (field) {
+    int top = px(6)+row*px(30), h = px(24);
+    if (id == edt1 || id == edt2) {
         // The panel draws the frame around a borderless edit control.
         HDC dc = GetDC(search_window);
         HGDIOBJ old = SelectObject(dc,look_font());
@@ -234,47 +238,33 @@ static void find_move(int id, int x, int row, int w) {
         x += px(8);
         w -= px(16);
     }
-    HWND item = find_item(id);
-    SetWindowPos(item,NULL,x,top,max(0,w),h,SWP_NOZORDER|SWP_NOACTIVATE|(label ? SWP_NOCOPYBITS : 0));
+    SetWindowPos(find_item(id),NULL,x,top,max(0,w),h,SWP_NOZORDER|SWP_NOACTIVATE|(id == FindStatus ? SWP_NOCOPYBITS : 0));
 }
 
 static void find_layout(int width) {
-    static const int second[] = {FindReplaceLabel,edt2,psh1,psh2};
-    int wide = find_wide(width), gap = px(6), x = px(10), toggles[] = {FindRegex,chx2,chx1,FindScope};
-    for (int i=0; i<4; i++) ShowWindow(find_item(second[i]),find.replace ? SW_SHOWNA : SW_HIDE);
-    ShowWindow(find_item(FindLabel),wide ? SW_SHOWNA : SW_HIDE);
-    if (!wide) ShowWindow(find_item(FindReplaceLabel),SW_HIDE);
-    int row = !wide;
-    for (int i=0; i<4; i++, x+=px(34)) find_move(toggles[i],x,row,px(30));
-    int right = width-px(10);
+    static const int toggles[] = {FindRegex,chx2,chx1,FindScope,FindWrap};
+    int wide = find_wide(width), all = width >= px(900), gap = px(5), x = px(8), right = width-px(8), row = !wide;
+    ShowWindow(find_item(FindAll),all ? SW_SHOWNA : SW_HIDE);
+    for (int i=0; i<ARRAYSIZE(toggles); i++, x+=px(28)) find_move(toggles[i],x,row,px(26));
+    x += px(4);
 #define PLACE(id,w) (right -= px(w), find_move(id,right,row,px(w)), right -= gap)
     if (wide) {
-        PLACE(IDCANCEL,30); PLACE(FindMore,30); PLACE(FindAll,72); PLACE(FindPrevious,78); PLACE(IDOK,56);
-        int buttons = right+gap;
-        PLACE(FindStatus,120);
-        find_move(FindLabel,x+gap,0,px(56));
-        x += gap+px(60);
-        find_move(edt1,x,0,right-x);
-        row = 1;
-        find_move(FindReplaceLabel,x-px(60),1,px(56));
-        find_move(edt2,x,1,buttons-gap-x);
-        find_move(psh1,buttons,1,px(76));
-        find_move(psh2,buttons+px(82),1,px(92));
+        PLACE(IDCANCEL,24); PLACE(psh2,36); PLACE(psh1,64);
+        if (all) PLACE(FindAll,62);
+        PLACE(IDOK,46); PLACE(FindPrevious,46); PLACE(FindStatus,104);
+        int field = (right-x-gap)/2;
+        find_move(edt1,x,0,field);
+        find_move(edt2,x+field+gap,0,field);
     } else {
-        PLACE(FindMore,30); PLACE(FindAll,40); PLACE(FindPrevious,48); PLACE(IDOK,48);
         row = 0;
-        right = width-px(10);
-        PLACE(IDCANCEL,30); PLACE(FindStatus,96);
-        find_move(edt1,px(10),0,right-px(10));
-        row = 2;
-        right = width-px(10);
-        PLACE(psh2,48); PLACE(psh1,68);
-        find_move(edt2,px(10),2,right-px(10));
+        PLACE(IDCANCEL,24); PLACE(IDOK,44); PLACE(FindPrevious,44); PLACE(FindStatus,88);
+        find_move(edt1,px(8),0,right-px(8));
+        row = 1;
+        right = width-px(8);
+        PLACE(psh2,36); PLACE(psh1,64);
+        find_move(edt2,x,1,right-x);
     }
 #undef PLACE
-    SetDlgItemTextW(search_window,FindPrevious,wide ? L"Find Prev" : L"Prev");
-    SetDlgItemTextW(search_window,FindAll,wide ? L"Find All" : L"All");
-    SetDlgItemTextW(search_window,psh2,wide ? L"Replace All" : L"All");
     InvalidateRect(search_window,NULL,TRUE);
 }
 
@@ -312,22 +302,22 @@ static void find_create(HWND h) {
     if (find.tips) look_control(find.tips);
     const DWORD button = WS_TABSTOP|BS_OWNERDRAW, field = WS_TABSTOP|ES_AUTOHSCROLL;
     // The first controls are the first Tab stops.
-    find_add(h,L"STATIC",L"Find:",FindLabel,SS_RIGHT|SS_CENTERIMAGE,NULL);
     find_add(h,L"EDIT",search_query,edt1,field,NULL);
-    find_add(h,L"STATIC",L"Replace:",FindReplaceLabel,SS_RIGHT|SS_CENTERIMAGE,NULL);
     find_add(h,L"EDIT",search_replacement,edt2,field,NULL);
     find_add(h,L"BUTTON",L".*",FindRegex,button,L"Regular expression (Alt+R)\nUse $1 or \\1 for groups when replacing");
     find_add(h,L"BUTTON",L"Aa",chx2,button,L"Match case (Alt+C)");
     find_add(h,L"BUTTON",L"\" \"",chx1,button,L"Whole word (Alt+W)");
     find_add(h,L"BUTTON",L"[ ]",FindScope,button,L"In selection");
+    find_add(h,L"BUTTON",L"Wrap around",FindWrap,button,L"Wrap around at the end of the text");
     find_add(h,L"STATIC",L"",FindStatus,SS_CENTER|SS_CENTERIMAGE,NULL);
-    find_add(h,L"BUTTON",L"Find",IDOK,button,L"Find next (Enter or F3)");
-    find_add(h,L"BUTTON",L"Find Prev",FindPrevious,button,L"Find previous (Shift+Enter or Shift+F3)");
+    find_add(h,L"BUTTON",L"Prev",FindPrevious,button,L"Find previous (Shift+Enter or Shift+F3)");
+    find_add(h,L"BUTTON",L"Next",IDOK,button,L"Find next (Enter or F3)");
     find_add(h,L"BUTTON",L"Find All",FindAll,button,L"Select every match (Alt+Enter)");
-    find_add(h,L"BUTTON",L"\x21C5",FindMore,button,L"Show or hide Replace");
-    find_add(h,L"BUTTON",L"\x00D7",IDCANCEL,button,L"Close (Esc)");
     find_add(h,L"BUTTON",L"Replace",psh1,button,L"Replace this match and find the next");
-    find_add(h,L"BUTTON",L"Replace All",psh2,button,L"Replace every match, as one undo");
+    find_add(h,L"BUTTON",L"All",psh2,button,L"Replace every match, as one undo");
+    find_add(h,L"BUTTON",L"Close",IDCANCEL,button,L"Close (Esc)");
+    SendDlgItemMessageW(h,edt1,EM_SETCUEBANNER,TRUE,(LPARAM)L"Find\x2026");
+    SendDlgItemMessageW(h,edt2,EM_SETCUEBANNER,TRUE,(LPARAM)L"Replace\x2026");
     if (find.tips) SendMessageW(find.tips,TTM_SETMAXTIPWIDTH,0,px(360));
     SendDlgItemMessageW(h,edt1,EM_SETLIMITTEXT,ARRAYSIZE(search_query)-1,0);
     SendDlgItemMessageW(h,edt2,EM_SETLIMITTEXT,ARRAYSIZE(search_replacement)-1,0);
@@ -336,7 +326,7 @@ static void find_create(HWND h) {
 static int find_on(int id) {
     return id == FindRegex ? search_regex : id == FindScope ? search_limited :
            id == chx2 ? !!(search_options&FR_MATCHCASE) : id == chx1 ? !!(search_options&FR_WHOLEWORD) :
-           id == FindMore ? find.replace : 0;
+           id == FindWrap ? search_wrap : 0;
 }
 
 static void find_command(int id, int notice) {
@@ -374,10 +364,10 @@ static void find_command(int id, int notice) {
         if (search_limited) find.origin = search_scope.cpMin;
         break;
     }
-    case FindMore:
-        find.replace = !find.replace;
-        layout();
-        SetFocus(find_item(find.replace ? edt2 : edt1));
+    case FindWrap:
+        search_wrap = !search_wrap;
+        InvalidateRect(find_item(id),NULL,FALSE);
+        find_show();
         return;
     case IDOK: case FindPrevious: case psh1:
         if (*search_query) search_next(id != FindPrevious,id == psh1);
@@ -413,14 +403,13 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         GetClientRect(h,&r);
         look_fill(dc,r,c.strip);
         r.bottom = r.top+1;
-        look_fill(dc,r,mix(c.ink,c.strip,20));
+        look_fill(dc,r,mix(c.ink,c.strip,14));
         for (int id=edt1; id<=edt2; id++) {
             HWND field = GetDlgItem(h,id);
-            if (id == edt2 && !find.replace) continue;
             GetWindowRect(field,&r);
             MapWindowPoints(NULL,h,(POINT*)&r,2);
             int middle = (r.top+r.bottom)/2;
-            r = (RECT){r.left-px(8),middle-px(14),r.right+px(8),middle+px(14)};
+            r = (RECT){r.left-px(8),middle-px(12),r.right+px(8),middle+px(12)};
             look_box(dc,r,c.page,GetFocus()==field ? c.accent : mix(c.ink,c.strip,28));
         }
         EndPaint(h,&ps);
@@ -433,7 +422,12 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         int state = (d->itemState&ODS_SELECTED ? LookPressed : 0) | (d->itemState&ODS_FOCUS ? LookFocus : 0) |
                     (find.hot == d->hwndItem ? LookHot : 0) | (find_on(d->CtlID) ? LookOn : 0);
         HGDIOBJ old = SelectObject(d->hDC,look_font());
-        look_button(d->hDC,d->rcItem,label,state,DT_NOPREFIX);
+        // Toggles and Close show a box only when on or in use.
+        int id = d->CtlID, glyph = id == IDCANCEL ? 0xE8BB : 0;
+        if (id == FindWrap) wcscpy_s(label,ARRAYSIZE(label),L"\x2191\x2193");
+        if (glyph || id == FindWrap || (id >= FindRegex && id <= FindScope) || id == chx1 || id == chx2) state |= LookFlat;
+        look_button(d->hDC,d->rcItem,glyph ? L"" : label,state,DT_NOPREFIX);
+        if (glyph) look_glyph(d->hDC,d->rcItem,(WCHAR)glyph,10,c.ink);
         SelectObject(d->hDC,old);
         return TRUE;
     }
@@ -450,9 +444,7 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         search_window = search_origin = NULL;
         search_limited = 0;
         free(find.hits);
-        int replace = find.replace;
         memset(&find,0,sizeof find);
-        find.replace = replace;
         layout();
         if (editor) {
             InvalidateRect(editor,NULL,FALSE);
@@ -466,14 +458,17 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 static void search_open(int replace) {
     CHARRANGE r;
+    int seeded = 0;
     SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&r);
     if (r.cpMax > r.cpMin && r.cpMax-r.cpMin < (LONG)ARRAYSIZE(search_query)) {
         WCHAR selected[ARRAYSIZE(search_query)];
         GETTEXTEX request = {sizeof selected,GT_SELECTION,1200,NULL,NULL};
         SendMessageW(editor,EM_GETTEXTEX,(WPARAM)&request,(LPARAM)selected);
-        if (!wcspbrk(selected,L"\r\n") && !(search_window && search_regex)) lstrcpyW(search_query,selected);
+        if (!wcspbrk(selected,L"\r\n") && !(search_window && search_regex)) {
+            lstrcpyW(search_query,selected);
+            seeded = 1;
+        }
     }
-    find.replace = replace;
     find.origin = r.cpMin;
     find.note = 0;
     if (!search_window) {
@@ -500,8 +495,10 @@ static void search_open(int replace) {
     ShowWindow(search_window,SW_SHOWNA);
     InvalidateRect(search_window,NULL,TRUE);
     find_update();
-    SetFocus(find_item(edt1));
-    SendDlgItemMessageW(search_window,edt1,EM_SETSEL,0,-1);
+    // Replace starts in its own field once the selection has supplied the query.
+    int field = replace && seeded ? edt2 : edt1;
+    SetFocus(find_item(field));
+    SendDlgItemMessageW(search_window,field,EM_SETSEL,0,-1);
     SendMessageW(editor,EM_SCROLLCARET,0,0);
 }
 

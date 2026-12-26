@@ -24,6 +24,7 @@ The source is the sibling `mygo-notepad` checkout. Keep its files and its sessio
 - [x] Tracker actions, dates, calendar, opt-in reminders and peak-hours display.
 - [x] UTF-7 and ISO-2022-JP save, reload and session import.
 - [x] Docked Find and Replace panel with live counts and highlights, themed window chrome, menus and dialogs, a System theme and a command palette with recent commands.
+- [x] Compact window from the 1-row mockup: title, menus and tabs in one 36-pixel strip, a one-row Find and Replace dock, a clickable 24-pixel status bar and an optional menu bar.
 - [x] Portable Windows ZIP and optional checks for signed builds in a local folder.
 
 ## Remaining differences from NotepadGo

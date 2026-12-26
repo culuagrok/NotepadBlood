@@ -70,7 +70,7 @@ static void test_panel(void) {
     for (int i=0;i<3;i++) {
         search_command(commands[i]);
         CHECK(search_window && IsWindowVisible(search_window) && IsWindowVisible(find_item(edt1)));
-        CHECK(!!IsWindowVisible(find_item(edt2))==(commands[i]!=100));
+        CHECK(IsWindowVisible(find_item(edt2)) && find_height(900)==36 && find_height(376)==66);
         CHECK(search_regex==(commands[i]==110));
     }
     click(FindRegex);
@@ -84,6 +84,16 @@ static void test_panel(void) {
     expect_status(L"2 of 3");
     click(FindPrevious);
     click(FindPrevious);
+    expect_status(L"3 of 3");
+    // Without wrapping, the ends hold the selection and say so.
+    click(FindWrap);
+    click(IDOK);
+    expect_range(22,26);
+    expect_status(L"End of text");
+    click(FindPrevious);
+    expect_status(L"2 of 3");
+    click(FindWrap);
+    click(IDOK);
     expect_status(L"3 of 3");
     click(chx2);
     expect_status(L"2 of 2");

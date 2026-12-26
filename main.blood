@@ -57,10 +57,10 @@ fn label(s: Session) needs { Desktop } {
     let name = if doc.path.is_empty() { "Untitled" } else { std.path.file_name_in(.Windows, doc.path) ?? doc.path.clone() }
     let title = if doc.dirty { "*$name" } else { name.clone() }
     let info = doc.encoding.clone()
-    info.push("     ")
+    info.push("\t")
     info.push(doc.eol)
     let zoom = s.zoom
-    info.push("     $zoom%")
+    info.push("\t$zoom%")
     Desktop.tab_path(s.active, wide(doc.path))
     Desktop.label(s.active, wide(title), wide(info))
 }
