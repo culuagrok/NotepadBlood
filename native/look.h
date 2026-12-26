@@ -10,14 +10,8 @@ typedef struct { COLORREF page, ink, strip, accent, mark; } Colors;
 static const Colors palettes[] = {
     { HEX(ffffff), HEX(181a1f), HEX(f3f4f6), HEX(2563eb), HEX(b91c1c) },
     { HEX(181a1f), HEX(eceff4), HEX(20232a), HEX(60a5fa), HEX(ef4444) },
-    { HEX(fff4d6), HEX(493821), HEX(efdfbc), HEX(99541f), HEX(99541f) },
-    { HEX(eafff4), HEX(153b31), HEX(d3f3e3), HEX(007954), HEX(007954) },
-    { HEX(353535), HEX(f4f4f4), HEX(262626), HEX(80d0da), HEX(80d0da) },
-    { HEX(101a32), HEX(dfeaff), HEX(202d49), HEX(89afff), HEX(89afff) },
-    { HEX(312521), HEX(f7dfc5), HEX(483731), HEX(ffbf87), HEX(ffbf87) },
-    { HEX(fffae8), HEX(353582), HEX(f3eaca), HEX(984060), HEX(984060) }
 };
-static Colors colors(void) { return palettes[(flags & 4) ? 7 : theme]; }
+static Colors colors(void) { return palettes[theme]; }
 static int px(int n) { return MulDiv(n, dpi, 96); }
 
 // Percent of a laid over b.
@@ -147,19 +141,6 @@ static void look_control(HWND h) {
     int dark = look_dark();
     if (look.allow) look.allow(h,dark);
     if (!look.theme) return;
-    if (!_wcsicmp(cls,MONTHCAL_CLASSW)) {
-        // Only the unthemed calendar honors custom colors.
-        Colors c = colors();
-        look.theme(h,L"",L"");
-        MonthCal_SetColor(h,MCSC_BACKGROUND,c.strip);
-        MonthCal_SetColor(h,MCSC_MONTHBK,c.page);
-        MonthCal_SetColor(h,MCSC_TEXT,c.ink);
-        // The weekday names share the title's background color.
-        MonthCal_SetColor(h,MCSC_TITLEBK,c.accent);
-        MonthCal_SetColor(h,MCSC_TITLETEXT,bright(c.accent) ? HEX(10161f) : HEX(ffffff));
-        MonthCal_SetColor(h,MCSC_TRAILINGTEXT,mix(c.ink,c.page,45));
-        return;
-    }
     int field = !_wcsicmp(cls,L"COMBOBOX") || !_wcsicmp(cls,L"EDIT");
     look.theme(h,!dark ? NULL : field ? L"DarkMode_CFD" : L"DarkMode_Explorer",NULL);
 }

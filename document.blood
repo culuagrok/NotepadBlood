@@ -7,10 +7,8 @@ struct Document {
     text: str = ""
     dirty: bool = false
     encoding: str = "UTF-8"
-    saved_encoding: str = ""
     eol: str = "CRLF"
     fingerprint: u64 = 0
-    base: Option<str> = .None
 }
 
 fn normalize(s: str) -> str {
@@ -67,8 +65,8 @@ fn decode_as(path: str, raw: [u8], hint: str) -> Document needs { Legacy } fails
     }
     if text.contains("\x00") { fail std.Malformed { at: 0 } }
     let clean = normalize(text)
-    Document { path: path.clone(), text: clean.clone(), base: .Some(clean), eol: ending(text),
-               fingerprint: std.hash.xxh64(raw, 0), saved_encoding: enc.clone(), encoding: enc }
+    Document { path: path.clone(), text: clean, eol: ending(text),
+               fingerprint: std.hash.xxh64(raw, 0), encoding: enc }
 }
 
 fn encoded(doc: Document) -> Vec<u8> needs { Legacy } fails { std.Malformed } {
@@ -97,8 +95,6 @@ fn store_file(mut doc: Document, path: str) needs { std.sys.Fs, Legacy } fails {
     std.sys.Fs.write_atomic(path, bytes)?
     doc.path = path.clone()
     doc.fingerprint = std.hash.xxh64(bytes, 0)
-    doc.base = .Some(doc.text.clone())
-    doc.saved_encoding = doc.encoding.clone()
     doc.dirty = false
 }
 

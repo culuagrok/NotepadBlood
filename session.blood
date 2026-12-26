@@ -4,14 +4,12 @@ namespace notepad
 struct Session {
     tabs: Vec<Document> = []
     active: u64 = 0
-    // 0 to 6 name a theme, 7 follows Windows.
+    // Light (0), dark (1) or follow Windows (7).
     theme: u64 = 7
     zoom: u64 = 100
     wrap: bool = true
     pinned: bool = false
-    paper: bool = false
-    preview: bool = false
-    sticky: bool = false
+    recovered: Vec<u64> = []
 }
 
 fn Session.find(s: Session, path: str) -> Option<u64> {
@@ -35,7 +33,6 @@ fn checkpoint(s: Session, path: str) needs { std.sys.Fs } fails { std.sys.IoErro
     for doc in mut saved.tabs {
         if !doc.dirty {
             doc.text = ""
-            doc.base = .None
         }
     }
     std.sys.Fs.write_atomic(path, std.json.encode(saved))?
@@ -46,7 +43,7 @@ fn restore(path: str) -> Session needs { std.sys.Fs, Legacy } fails { std.sys.Io
     let s = std.json.decode<Session>(std.sys.Fs.read_text(path)?)?
     if s.active >= s.tabs.len() { s.active = 0 }
     s.zoom = std.num.clamp(s.zoom, 50, 300)
-    if s.theme > 7 { s.theme = 7 }
+    if s.theme > 1 { s.theme = 7 }
     let i = 0u64
     loop {
         if i >= s.tabs.len() { break }
@@ -89,3 +86,46 @@ test "round trip session and refresh clean files only" {
 }
 
 
+
+// Old releases kept one checkpoint per detached window. Save the IDs in
+// the same atomic checkpoint as their tabs and leave the originals intact.
+fn recover_windows(mut s: Session, dir: str) needs { std.sys.Fs, Desktop, Legacy } {
+    let files = std.sys.Fs.list(dir) ?? []
+    for file in files {
+        let name = file.name
+        if !(file.kind is .File) || !name.starts_with("window-") || !name.ends_with(".json") || name.len() <= 12 { continue }
+        let id = std.num.parse_u64(name[7..name.len()-5]) ?? 0
+        if id == 0 || "window-$id.json" != name { continue }
+        let seen = false
+        for old in s.recovered { if old == id { seen = true } }
+        if seen { continue }
+        let path = std.path.join(dir, name)
+        let child: Option<Session> = try restore(path)
+        if child is .Some(state) {
+            for doc in state.tabs {
+                if !doc.dirty && (doc.path.is_empty() || s.find(doc.path).is_some()) { continue }
+                let tab = doc.clone()
+                if !tab.path.is_empty() && s.find(tab.path).is_some() { tab.path = "" }
+                s.tabs.push(move tab)
+            }
+            s.recovered.push(id)
+        } else { warn("Cannot recover $path. The original checkpoint is unchanged.") }
+    }
+}
+
+test "old windows recover once, keeping conflicting drafts separate" {
+    provide { std.sys.MemFs, Desktop, Legacy } {
+        std.sys.Fs.make_dir_all("profile")?
+        let old = "{\"sticky\":true,\"preview\":true,\"paper\":true,\"theme\":4,\"tabs\":[{\"path\":\"x.txt\",\"dirty\":true,\"text\":\"draft 📝\",\"base\":\"old\",\"saved_encoding\":\"UTF-8\"}]}"
+        std.sys.write_text("profile/window-23.json", old)?
+        let s = Session {}
+        s.tabs.push(Document { path: "x.txt", dirty: true, text: "main" })
+        recover_windows(mut s, "profile")
+        checkpoint(s, "profile/session.json")?
+        let loaded = restore("profile/session.json")?
+        recover_windows(mut loaded, "profile")
+        assert loaded.tabs.len() == 2 && loaded.tabs[0].text == "main"
+        assert loaded.tabs[1].path.is_empty() && loaded.tabs[1].text == "draft 📝"
+        assert std.sys.Fs.read_text("profile/window-23.json")? == old
+    }
+}

@@ -2,10 +2,10 @@
 
 // The Find and Replace row, docked above the status bar. It keeps every
 // match of the current query so it can count, highlight and step through them.
-enum { FindRegex=900, FindScope=901, FindAll=902, FindPrevious=903, FindWrap=904, FindStatus=905 };
+enum { FindAll=902, FindPrevious=903, FindWrap=904, FindStatus=905 };
 static struct {
     CHARRANGE *hits;
-    int n, cap, more, stale, loading, note, bad;
+    int n, cap, more, stale, loading, note;
     HWND edit, tips, hot;
     LONG origin;
     WCHAR text[96];
@@ -20,37 +20,24 @@ static HWND find_focus(void) {
 }
 
 static void find_collect(void) {
-    find.n = find.more = find.stale = find.bad = 0;
+    find.n = find.more = find.stale = 0;
     find.edit = editor;
     if (!search_window || !editor || !*search_query) return;
-    Pattern p = {0};
-    WCHAR *src = NULL;
-    int ok = pattern_open(&p,search_query,search_regex,search_options) && (src=search_text(editor));
-    if (ok) {
-        CHARRANGE hit;
-        ULONGLONG stop = GetTickCount64()+400;
-        pattern_text(&p,src);
-        while (pattern_next(&p,&hit)) {
-            if (search_limited && (hit.cpMin<search_scope.cpMin || hit.cpMax>search_scope.cpMax)) continue;
-            if (find.n >= 100000 || (!(find.n & 255) && GetTickCount64() > stop)) { find.more=1; break; }
-            if (find.n == find.cap) {
-                int cap = find.cap ? find.cap*2 : 64;
-                CHARRANGE *grown = realloc(find.hits,cap*sizeof hit);
-                if (!grown) { find.more=1; break; }
-                find.hits = grown;
-                find.cap = cap;
-            }
-            find.hits[find.n++] = hit;
+    LONG from=0;
+    CHARRANGE hit;
+    ULONGLONG stop=GetTickCount64()+200;
+    while (search_range(from,-1,1,&hit)) {
+        if (find.n>=100000 || (!(find.n & 255) && GetTickCount64()>stop)) { find.more=1; break; }
+        if (find.n==find.cap) {
+            int cap=find.cap ? find.cap*2 : 64;
+            CHARRANGE *grown=realloc(find.hits,cap*sizeof hit);
+            if (!grown) { find.more=1; break; }
+            find.hits=grown;
+            find.cap=cap;
         }
-        ok = U_SUCCESS(p.status);
+        find.hits[find.n++]=hit;
+        from=hit.cpMax;
     }
-    if (!ok) {
-        find.bad = 1;
-        find.n = 0;
-        wcscpy_s(find.text,ARRAYSIZE(find.text),p.re ? L"Search timed out" : regex_available() ? L"Invalid regex" : L"Needs Windows ICU");
-    }
-    if (p.re) rx.close(p.re);
-    free(src);
 }
 
 // The first match at or after a position.
@@ -67,7 +54,7 @@ static int find_at(LONG at) {
 static void find_show(void) {
     if (!search_window) return;
     WCHAR now[96] = L"";
-    if (find.note || find.bad) wcscpy_s(now,ARRAYSIZE(now),find.text);
+    if (find.note) wcscpy_s(now,ARRAYSIZE(now),find.text);
     else if (*search_query && editor) {
         CHARRANGE r;
         SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&r);
@@ -138,8 +125,6 @@ static int find_go(int down, int typing) {
     }
     if (i >= find.n) i = 0;
     search_select(editor,find.hits[i]);
-    search_last_edit = editor;
-    search_last = find.hits[i];
     find_show();
     InvalidateRect(editor,NULL,FALSE);
     return 1;
@@ -219,7 +204,7 @@ static void find_paint(HWND h, Colors c) {
     ReleaseDC(h,dc);
 }
 
-// One row, or two where the window or sticky note is too narrow for it.
+// One row, or two where the window is too narrow for it.
 static int find_wide(int width) { return width >= px(720); }
 static int find_height(int width) { return !search_window ? 0 : px(find_wide(width) ? 36 : 66); }
 
@@ -242,7 +227,7 @@ static void find_move(int id, int x, int row, int w) {
 }
 
 static void find_layout(int width) {
-    static const int toggles[] = {FindRegex,chx2,chx1,FindScope,FindWrap};
+    static const int toggles[] = {chx2,chx1,FindWrap};
     int wide = find_wide(width), all = width >= px(900), gap = px(5), x = px(8), right = width-px(8), row = !wide;
     ShowWindow(find_item(FindAll),all ? SW_SHOWNA : SW_HIDE);
     for (int i=0; i<ARRAYSIZE(toggles); i++, x+=px(28)) find_move(toggles[i],x,row,px(26));
@@ -304,10 +289,8 @@ static void find_create(HWND h) {
     // The first controls are the first Tab stops.
     find_add(h,L"EDIT",search_query,edt1,field,NULL);
     find_add(h,L"EDIT",search_replacement,edt2,field,NULL);
-    find_add(h,L"BUTTON",L".*",FindRegex,button,L"Regular expression (Alt+R)\nUse $1 or \\1 for groups when replacing");
     find_add(h,L"BUTTON",L"Aa",chx2,button,L"Match case (Alt+C)");
     find_add(h,L"BUTTON",L"\" \"",chx1,button,L"Whole word (Alt+W)");
-    find_add(h,L"BUTTON",L"[ ]",FindScope,button,L"In selection");
     find_add(h,L"BUTTON",L"Wrap around",FindWrap,button,L"Wrap around at the end of the text");
     find_add(h,L"STATIC",L"",FindStatus,SS_CENTER|SS_CENTERIMAGE,NULL);
     find_add(h,L"BUTTON",L"Prev",FindPrevious,button,L"Find previous (Shift+Enter or Shift+F3)");
@@ -324,8 +307,7 @@ static void find_create(HWND h) {
 }
 
 static int find_on(int id) {
-    return id == FindRegex ? search_regex : id == FindScope ? search_limited :
-           id == chx2 ? !!(search_options&FR_MATCHCASE) : id == chx1 ? !!(search_options&FR_WHOLEWORD) :
+    return id == chx2 ? !!(search_options&FR_MATCHCASE) : id == chx1 ? !!(search_options&FR_WHOLEWORD) :
            id == FindWrap ? search_wrap : 0;
 }
 
@@ -333,10 +315,9 @@ static void find_command(int id, int notice) {
     if (find.loading) return;
     if (id == edt1 && notice == EN_CHANGE) {
         GetDlgItemTextW(search_window,edt1,search_query,ARRAYSIZE(search_query));
-        search_last_edit = NULL;
         find.note = 0;
         find_update();
-        if (*search_query && !find.bad) find_go(1,1);
+        if (*search_query) find_go(1,1);
         return;
     }
     if (id == edt2 && notice == EN_CHANGE) {
@@ -347,23 +328,8 @@ static void find_command(int id, int notice) {
     if (id == IDCANCEL) { SendMessageW(search_window,WM_CLOSE,0,0); return; }
     find.note = 0;
     switch (id) {
-    case FindRegex: search_regex = !search_regex; break;
     case chx1: search_options ^= FR_WHOLEWORD; break;
     case chx2: search_options ^= FR_MATCHCASE; break;
-    case FindScope: {
-        CHARRANGE r;
-        SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&r);
-        int ours = search_last_edit == editor && r.cpMin == search_last.cpMin && r.cpMax == search_last.cpMax;
-        if (search_limited) search_limited = 0;
-        else if (r.cpMax > r.cpMin && !ours) {
-            search_scope = r;
-            search_origin = editor;
-            search_limited = 1;
-        } else if (search_origin == editor && search_scope.cpMax > search_scope.cpMin) search_limited = 1;
-        else { find_tell(L"Select text first",L"Find",MB_ICONINFORMATION); return; }
-        if (search_limited) find.origin = search_scope.cpMin;
-        break;
-    }
     case FindWrap:
         search_wrap = !search_wrap;
         InvalidateRect(find_item(id),NULL,FALSE);
@@ -374,16 +340,24 @@ static void find_command(int id, int notice) {
         if (id == psh1 && !find.note) find_update();
         return;
     case FindAll:
-        if (*search_query) search_pattern(1,3);
+        if (find.stale) find_collect();
+        if (find.more) { find_tell(L"Too many hits",L"Find All",MB_ICONWARNING); return; }
+        if (!find.n) return;
+        multi_clear();
+        for (int i=0; i<find.n; i++) {
+            if (!multi_add(find.hits[i],0)) { multi_clear(); MessageBeep(MB_ICONWARNING); return; }
+        }
+        multi.active=0;
+        multi_show();
+        PostMessageW(search_window,WM_CLOSE,0,0);
+        SetFocus(editor);
         return;
     case psh2:
         if (!*search_query) return;
-        if (search_regex || search_limited) search_pattern(1,2);
-        else search_replace_all();
+        search_replace_all();
         return;
     default: return;
     }
-    search_last_edit = NULL;
     InvalidateRect(find_item(id),NULL,FALSE);
     find_update();
 }
@@ -425,7 +399,7 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // Toggles and Close show a box only when on or in use.
         int id = d->CtlID, glyph = id == IDCANCEL ? 0xE8BB : 0;
         if (id == FindWrap) wcscpy_s(label,ARRAYSIZE(label),L"\x2191\x2193");
-        if (glyph || id == FindWrap || (id >= FindRegex && id <= FindScope) || id == chx1 || id == chx2) state |= LookFlat;
+        if (glyph || id == FindWrap || id == chx1 || id == chx2) state |= LookFlat;
         look_button(d->hDC,d->rcItem,glyph ? L"" : label,state,DT_NOPREFIX);
         if (glyph) look_glyph(d->hDC,d->rcItem,(WCHAR)glyph,10,c.ink);
         SelectObject(d->hDC,old);
@@ -434,15 +408,14 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_CTLCOLOREDIT: return look_brush((HDC)wp,c.ink,c.page);
     case WM_CTLCOLORSTATIC: {
         COLORREF ink = mix(c.ink,c.strip,68);
-        if (GetDlgCtrlID((HWND)lp) == FindStatus && !find.note && *search_query && (find.bad || !find.n))
+        if (GetDlgCtrlID((HWND)lp) == FindStatus && !find.note && *search_query && (!find.n))
             ink = look_dark() ? HEX(ff9a8f) : HEX(b3261e);
         return look_brush((HDC)wp,ink,c.strip);
     }
     case WM_DESTROY: {
         HWND focus = GetFocus();
         int ours = focus && IsChild(h,focus);
-        search_window = search_origin = NULL;
-        search_limited = 0;
+        search_window = NULL;
         free(find.hits);
         memset(&find,0,sizeof find);
         layout();
@@ -464,7 +437,7 @@ static void search_open(int replace) {
         WCHAR selected[ARRAYSIZE(search_query)];
         GETTEXTEX request = {sizeof selected,GT_SELECTION,1200,NULL,NULL};
         SendMessageW(editor,EM_GETTEXTEX,(WPARAM)&request,(LPARAM)selected);
-        if (!wcspbrk(selected,L"\r\n") && !(search_window && search_regex)) {
+        if (!wcspbrk(selected,L"\r\n")) {
             lstrcpyW(search_query,selected);
             seeded = 1;
         }
@@ -472,9 +445,6 @@ static void search_open(int replace) {
     find.origin = r.cpMin;
     find.note = 0;
     if (!search_window) {
-        search_scope = r;
-        search_origin = editor;
-        search_limited = 0;
         WNDCLASSW cls = {.lpfnWndProc=find_proc,.hInstance=GetModuleHandleW(NULL),.lpszClassName=L"NotepadBlood.Find",
                          .hCursor=LoadCursorW(NULL,IDC_ARROW)};
         RegisterClassW(&cls);
@@ -507,7 +477,7 @@ static int search_translate(MSG *msg) {
     if (!search_window || (msg->hwnd != search_window && !IsChild(search_window,msg->hwnd))) return 0;
     int key = (int)msg->wParam, id = 0;
     if (msg->message == WM_SYSKEYDOWN)
-        id = key==VK_RETURN ? FindAll : key=='R' ? FindRegex : key=='C' ? chx2 : key=='W' ? chx1 : 0;
+        id = key==VK_RETURN ? FindAll : key=='C' ? chx2 : key=='W' ? chx1 : 0;
     else if (msg->message == WM_KEYDOWN && GetKeyState(VK_CONTROL) >= 0) {
         int shift = GetKeyState(VK_SHIFT) < 0;
         if (key == VK_ESCAPE) id = IDCANCEL;

@@ -14,10 +14,10 @@ test "Windows editor preserves multiline Unicode, edits and tab selection" {
         assert s.tabs[1].text == "new\ntext"
         activate(mut s, 0)
         s.wrap = false
-        s.theme = 2
+        s.theme = 1
         appearance(s)
-        assert fetch(1)? == "Hội An 📝\n中文\n"
-        Desktop.insert(wide("a\nb\n"))
+        assert fetch(0)? == "Hội An 📝\n中文\n"
+        Desktop.replace(wide("a\nb\n"))
         assert fetch(0)? == "a\nb\n"
         Desktop.remove(0)
         Desktop.select(0)
@@ -44,7 +44,7 @@ test "Windows file and session survive atomic replacement and restart" {
         checkpoint(s, path)?
         let loaded = restore(path)?
         assert loaded.tabs[0].text == "unsaved\n"
-        assert loaded.tabs[0].base == .Some("second\n")
+        assert loaded.tabs[0].fingerprint == s.tabs[0].fingerprint
         assert read_file(file)?.text == "second\n"
     }
 }

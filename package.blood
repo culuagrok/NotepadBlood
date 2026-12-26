@@ -6,7 +6,7 @@ Package {
         symbols: ["np_*"]
         windows: Link {
             c_sources: ["native/windows.c", "native/legacy.c"]
-            libs: ["user32", "gdi32", "comctl32", "comdlg32", "shell32", "ole32", "uuid", "oleaut32", "advapi32"]
+            libs: ["user32", "gdi32", "comctl32", "comdlg32", "shell32", "advapi32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

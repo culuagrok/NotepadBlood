@@ -6,6 +6,6 @@ Download the portable ZIP from [Releases](https://github.com/culuagrok/NotepadBl
 
 The portable build runs from a single executable. Markdown files open as plain text.
 
-[Editor guide](docs/guide.md) · [Migration tasks](docs/tasks.md) · [Benchmarks](docs/benchmark.md) · [Work log](logs/2026-12-26.md)
+[Editor guide](docs/guide.md) · [Benchmarks](docs/benchmark.md)
 
 Released under the [MIT License](LICENSE).

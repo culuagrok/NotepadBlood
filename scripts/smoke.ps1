@@ -69,8 +69,8 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
     }
     Get-Content -LiteralPath $session -Raw | ConvertFrom-Json
 }
-$first = Invoke-TestEditor -First -Commands 40,3,1,77,21,10
-if ([IO.File]::ReadAllText($file) -cne "# SMOKE TEST 📝`r`n") { throw 'Unicode save failed.' }
+$first = Invoke-TestEditor -First -Commands 61,3,1,77,21,10
+if ([IO.File]::ReadAllText($file) -cne "# smoke test 📝`n") { throw 'Unicode save failed.' }
 if ($first.tabs.Count -ne 2 -or !$first.tabs[1].dirty -or !$first.tabs[1].text) { throw 'Draft checkpoint failed.' }
 $second = Invoke-TestEditor -Commands 8,10
 if ($second.active -ne 0 -or $second.theme -ne 1 -or $second.tabs[1].text -cne $first.tabs[1].text) { throw 'Restart failed.' }

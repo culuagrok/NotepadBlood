@@ -93,8 +93,6 @@ fn go_tab(dir: str, t: GoTab) -> Option<Document> needs { std.sys.Fs, Legacy } {
             if go_disk(t) is .Some(disk) {
                 doc.path = disk.path.clone()
                 doc.fingerprint = disk.fingerprint
-                doc.base = disk.base.clone()
-                doc.saved_encoding = disk.saved_encoding.clone()
             }
         }
     }
@@ -159,7 +157,7 @@ test "import v1 detaches stale backups and skips missing ones" {
         let attached = go_tab("Session/backup", clean)
         assert attached.is_some()
         if attached is .Some(doc) {
-            assert doc.path == clean.path && doc.base.unwrap_or("") == "disk"
+            assert doc.path == clean.path && doc.fingerprint == std.hash.xxh64(std.bytes.of_str("disk"), 0)
             assert doc.dirty && doc.text == "edited"
         }
     }

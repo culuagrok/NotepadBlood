@@ -4,7 +4,7 @@
 // frame itself. One list of items drives painting, hit tests and tooltips.
 enum { ChromeRule=-1, ChromeText, ChromeIcon, ChromeMenu, ChromeAdd, ChromeFind, ChromeMinimize, ChromeMaximize,
        ChromeClose, ChromeWrap, ChromeEncoding, ChromeEol, ChromeZoom, ChromeBar };
-enum { ChromeMenus=6 };
+enum { ChromeMenus=3 };
 typedef struct { int id; RECT r; WCHAR label[64]; } ChromeItem;
 static struct {
     ChromeItem items[ChromeBar+ChromeMenus+8];
@@ -17,8 +17,8 @@ static struct {
 } chrome;
 static void dispatch_command(int cmd);
 
-static int chrome_top(void) { return px(flags&8 ? 32 : chrome.bar ? 62 : 36); }
-static int chrome_bottom(void) { return flags&8 ? 0 : px(24); }
+static int chrome_top(void) { return px(chrome.bar ? 62 : 36); }
+static int chrome_bottom(void) { return px(24); }
 
 static int chrome_width(HDC dc, const WCHAR *s) {
     SIZE size = {0};
@@ -36,7 +36,6 @@ static ChromeItem *chrome_item(int id) {
     return NULL;
 }
 static int chrome_hit(POINT p) {
-    if (flags&8) return 0;
     for (int i=0; i<chrome.n; i++)
         if (chrome.items[i].id > 0 && PtInRect(&chrome.items[i].r,p)) return chrome.items[i].id;
     return 0;
@@ -69,7 +68,6 @@ static void chrome_tips(void) {
 // Items of the status bar. The text on the left gives way when space runs out.
 static void chrome_status(void) {
     chrome.n = chrome.strip;
-    if (flags&8) return;
     RECT r;
     GetClientRect(frame,&r);
     int top = r.bottom-px(24), right = r.right-px(6), x = px(10);
@@ -86,12 +84,12 @@ static void chrome_status(void) {
         SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&sel);
         int line = (int)SendMessageW(editor,EM_EXLINEFROMCHAR,0,sel.cpMin);
         int start = (int)SendMessageW(editor,EM_LINEINDEX,line,0);
-        WCHAR text[4][64] = {L"",L"",L"",L"Paper"};
+        WCHAR text[3][64];
         if (multi_count() > 1) swprintf_s(text[0],64,L"%d cursors",multi_count());
         else swprintf_s(text[0],64,L"Ln %d, Col %ld",line+1,sel.cpMin-start+1);
         swprintf_s(text[1],64,L"%d / %d tabs",TabCtrl_GetCurSel(tabs)+1,count);
         wcscpy_s(text[2],64,flags&1 ? L"Wrap" : L"No wrap");
-        for (int i=0; i<(flags&4 ? 4 : 3); i++) {
+        for (int i=0; i<3; i++) {
             int pill = i==2 ? px(12) : 0, w = chrome_width(dc,text[i])+pill;
             if (x+px(14)+w > right) break;
             if (i) {
@@ -111,7 +109,6 @@ static void chrome_status(void) {
 static RECT chrome_strip(void) {
     RECT r, room = {0};
     chrome.n = chrome.strip = 0;
-    if (flags&8) return room;
     GetClientRect(frame,&r);
     HDC dc = GetDC(frame);
     HGDIOBJ old = SelectObject(dc,look_font());
@@ -204,7 +201,7 @@ static void chrome_paint(HDC dc, RECT r, Colors c) {
     }
     // Breathing room above the first line of text.
     line = (RECT){0,chrome_top(),r.right,chrome_top()+chrome.pad};
-    look_fill(dc,line,prefs_colors(c).page);
+    look_fill(dc,line,c.page);
     line = (RECT){0,r.bottom-px(24),r.right,r.bottom-px(24)+1};
     look_fill(dc,line,rule);
     for (int i=0; i<chrome.n; i++) chrome_draw(dc,&chrome.items[i],c);
@@ -234,7 +231,7 @@ static void chrome_copy(HMENU to, int id, const WCHAR *current) {
     AppendMenuW(to,MF_STRING|(!wcscmp(label,current) || wcsstr(label,tail) ? MF_CHECKED : 0),id,label);
 }
 static void chrome_pick(int id) {
-    HMENU menu = CreatePopupMenu(), format = GetSubMenu(menu_bar,4);
+    HMENU menu = CreatePopupMenu(), format = format_menu;
     const WCHAR *current = chrome.info[id-ChromeEncoding];
     int first = id == ChromeEncoding ? 63 : id == ChromeEol ? 60 : 30;
     int last = id == ChromeEncoding ? 66 : first+2;
@@ -344,7 +341,6 @@ static int chrome_button(WPARAM hit) {
 
 // Frame messages of the normal window. A sticky note keeps its own strip.
 static int chrome_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT *result) {
-    if (flags&8) return 0;
     *result = 0;
     if (msg == WM_NCCALCSIZE) {
         RECT *r = (RECT*)lp;

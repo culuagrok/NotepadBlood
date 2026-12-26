@@ -3,11 +3,6 @@ namespace notepad
 // Native handles and each undo stack stay in Win32. Borrowed UTF-16
 // strings are NUL-terminated and live only for the duration of the call.
 extern service Desktop {
-    fn file_window() -> i32 = "np_file_window"
-    fn slot() -> u64 = "np_slot"
-    fn fresh_id() -> u64 = "np_fresh_id"
-    fn spawn(id: u64) -> i32 = "np_spawn"
-    fn tab_path(index: u64, path: [u16]) = "np_tab_path"
     fn fullpath(text: [u16], mut buf: [u16]) -> u64 = "np_fullpath"
     fn start(hidden: i32) -> i32 = "np_start"
     fn finish() = "np_finish"
@@ -60,15 +55,12 @@ fn label(s: Session) needs { Desktop } {
     info.push(doc.eol)
     let zoom = s.zoom
     info.push("\t$zoom%")
-    Desktop.tab_path(s.active, wide(doc.path))
     Desktop.label(s.active, wide(title), wide(info))
 }
 
 fn appearance(s: Session) needs { Desktop } {
     let flags = if s.wrap { 1u64 } else { 0u64 }
     if s.pinned { flags += 2 }
-    if s.paper { flags += 4 }
-    if s.sticky { flags += 8 }
     Desktop.style(s.theme, s.zoom, flags)
 }
 
@@ -126,28 +118,8 @@ fn save(mut s: Session, i: u64, save_as: bool) -> bool needs { Desktop, std.sys.
             .Ok(raw) => std.hash.xxh64(raw, 0) != s.tabs[i].fingerprint,
             .Err(_) => true,
         }
-        if changed {
-            if current is .Ok(raw) && s.tabs[i].base is .Some(base) {
-                let disk = try decode_as(path, raw, s.tabs[i].saved_encoding)
-                if disk is .Ok(doc) {
-                    let choice = message(2, "$path changed on disk.\n\nYes — merge and review before saving\nNo — overwrite with this tab\nCancel — leave both unchanged")
-                    if choice == 6 {
-                        let merged = merge(base, s.tabs[i].text, doc.text)
-                        Desktop.replace(wide(merged.text))
-                        s.tabs[i].fingerprint = doc.fingerprint
-                        s.tabs[i].saved_encoding = doc.encoding.clone()
-                        s.tabs[i].base = .Some(doc.text.clone())
-                        s.tabs[i].dirty = true
-                        s.tabs[i].text = merged.text.clone()
-                        if merged.conflicts != 0 { warn("Review the sections marked <<<<<<< yours before saving.") }
-                        return false
-                    }
-                    if choice != 7 { return false }
-                } else {
-                    warn("The changed file cannot be decoded. Use Save As to keep both versions.")
-                    return false
-                }
-            } else if message(1, "$path changed on disk or is unavailable.\nOverwrite it with this tab?") != 6 { return false }
+        if changed && message(1, "$path changed on disk or is unavailable.\nOverwrite it with this tab? Choose No to keep both versions and use Save As.") != 6 {
+            return false
         }
     }
     let written: Option<()> = try store_file(mut s.tabs[i], path)
@@ -168,8 +140,7 @@ pub fn main() {
     provide { std.sys.Host, Desktop, Legacy } {
         let root = std.sys.Env.var("LOCALAPPDATA") ?? "."
         let dir = std.path.join(root, "NotepadBlood")
-        let id = Desktop.slot()
-        let path = window_path(dir, id)
+        let path = std.path.join(dir, "session.json")
         if Desktop.start(0) == 0 { return }
         defer Desktop.finish()
         if (try std.sys.Fs.make_dir_all(dir)).is_err() {
@@ -179,17 +150,8 @@ pub fn main() {
         let saved: Option<Session> = try restore(path)
         if saved is .Some(state) {
             let s = state.clone()
-            if id == 0 {
-                reopen_windows(dir)
-                run(mut s, path, std.os.args())
-            } else {
-                if Desktop.file_window() != 0 { run(mut s, path, std.os.args()) }
-                else { run(mut s, path, []) }
-                // Closing the last tab leaves a single empty placeholder.
-                if s.tabs.len() == 1 && !s.tabs[0].dirty && s.tabs[0].path.is_empty() {
-                    if (try std.sys.Fs.remove(path)).is_err() { warn("Could not remove the empty window session at $path.") }
-                }
-            }
+            recover_windows(mut s, dir)
+            run(mut s, path, std.os.args())
         } else {
             warn("Cannot restore $path. Copy or rename it before restarting to protect your notes.")
         }

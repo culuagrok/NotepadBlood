@@ -1,4 +1,4 @@
-// Integration test for menu dispatch, the Windows Find hook, and drag-out.
+// Integration test for menu dispatch, Find All and window chrome.
 #include "../windows.c"
 #define CHECK(x) do { if (!(x)) {fprintf(stderr,"failed line %d: %s\n",__LINE__,#x); return 1;} } while (0)
 
@@ -9,27 +9,25 @@ int main(void) {
     hidden=1;
     CHECK(pref_command(KeyCtrl,'F')==100);
     CHECK(pref_command(KeyCtrl,'H')==101);
-    CHECK(pref_command(KeyCtrl|KeyAlt,'F')==110);
     CHECK(pref_command(KeyCtrl,'D')==109);
     CHECK(pref_command(KeyCtrl,VK_OEM_COMMA)==130);
-    CHECK(pref_command(KeyCtrl|KeyShift,'N')==14);
-    CHECK(pref_command(KeyCtrl|KeyAlt|KeyShift,'N')==15);
-    CHECK(pref_command(KeyCtrl|KeyShift,'M')==17);
-    const WCHAR sample[]=L"a1 b2 c3";
+    CHECK(!pref_command(KeyCtrl|KeyShift,'N'));
+    CHECK(GetMenuItemCount(menu_bar)==3);
+    WCHAR path[]=L"C:\\test.txt";
+    COPYDATASTRUCT data={1,sizeof path,path};
+    CHECK(SendMessageW(frame,WM_COPYDATA,0,(LPARAM)&data));
+    CHECK(np_next()==11 && !wcscmp(chosen,path));
+    const WCHAR sample[]=L"a1 b1 c3";
     CHECK(np_add(sample,ARRAYSIZE(sample)));
     np_select(0);
-    SendMessageW(editor,EM_SETSEL,0,5);
-    dispatch_command(110);
-    CHECK(search_window && GetDlgItem(search_window,902));
-    CHECK(IsWindowEnabled(GetDlgItem(search_window,901)));
-    SendDlgItemMessageW(search_window,901,BM_CLICK,0,0);
-    CHECK(search_limited && search_regex);
-    SetDlgItemTextW(search_window,edt1,L"\\d");
+    dispatch_command(100);
+    CHECK(search_window && GetDlgItem(search_window,FindAll));
+    SetDlgItemTextW(search_window,edt1,L"1");
     MSG enter={.hwnd=GetDlgItem(search_window,edt1),.message=WM_SYSKEYDOWN,.wParam=VK_RETURN};
     CHECK(search_translate(&enter));
     CHECK(multi_count()==2);
     SendMessageW(search_window,WM_CLOSE,0,0);
-    CHECK(!search_window && !search_limited);
+    CHECK(!search_window);
     SendMessageW(editor,WM_CHAR,'!',0);
     WCHAR actual[64];
     GetWindowTextW(editor,actual,ARRAYSIZE(actual));
@@ -37,11 +35,6 @@ int main(void) {
     dispatch_command(70);
     GetWindowTextW(editor,actual,ARRAYSIZE(actual));
     CHECK(!wcscmp(actual,sample));
-    RECT tab;
-    CHECK(TabCtrl_GetItemRect(tabs,0,&tab));
-    SendMessageW(tabs,WM_LBUTTONDOWN,MK_LBUTTON,MAKELPARAM(tab.left+5,tab.top+5));
-    SendMessageW(tabs,WM_LBUTTONUP,0,MAKELPARAM(-120,-120));
-    CHECK(pending==17);
     // The strip replaces the caption, and Windows still finds its parts there.
     CHECK(!GetMenu(frame));
     np_label(0,L"*note.md",9,L"UTF-8\tCRLF\t100%",16);
@@ -80,10 +73,10 @@ int main(void) {
     CHECK(pending==28);
     int height=chrome_top();
     dispatch_command(133);
-    CHECK(chrome_top()==height+px(26) && chrome_item(ChromeBar+5) && chrome_mnemonic(L'o')==4);
+    CHECK(chrome_top()==height+px(26) && chrome_item(ChromeBar+2) && chrome_mnemonic(L'v')==2);
     dispatch_command(133);
     CHECK(chrome_top()==height && !chrome_item(ChromeBar));
     np_finish();
-    puts("Integrated key bindings, Find All in selection, undo, tab drag and window chrome passed");
+    puts("Integrated key bindings, Find All, undo, file forwarding and window chrome passed");
     return 0;
 }

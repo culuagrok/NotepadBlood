@@ -1,5 +1,23 @@
 #pragma once
 
+typedef struct { WCHAR *text; size_t len, capacity; } EditBuffer;
+static int edit_append(EditBuffer *b, const WCHAR *src, size_t n) {
+    if (n > INT_MAX-1-b->len) return 0;
+    size_t need = b->len+n+1;
+    if (need > b->capacity) {
+        size_t grow = max(need,b->capacity*2+128);
+        WCHAR *tmp = realloc(b->text,grow*sizeof(WCHAR));
+        if (!tmp) return 0;
+        b->text = tmp;
+        b->capacity = grow;
+    }
+    wmemcpy(b->text+b->len,src,n);
+    b->len += n;
+    b->text[b->len] = 0;
+    return 1;
+}
+
+
 // RichEdit owns one selection. Keep the additional ranges in document order,
 // drawing only the extra selections and committing each edit in one undo unit.
 static struct {

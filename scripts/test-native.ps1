@@ -1,5 +1,5 @@
 #requires -Version 7.4
-# Run the editor control tests without using a live profile or consuming a real update.
+# Run the editor control tests without using a live profile.
 $ErrorActionPreference = 'Stop'
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
@@ -8,7 +8,7 @@ try {
     foreach ($test in 'search','syntax','commands') {
         $exe = Join-Path $dir "$test.exe"
         $sources = @("native/tests/$test.c")
-        & $compiler @sources -o $exe -fuse-ld=lld -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -lole32 -luuid -ladvapi32
+        & $compiler @sources -o $exe -fuse-ld=lld -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32
         if ($LASTEXITCODE) { throw "$test compiler error" }
         $proc = Start-Process $exe -WindowStyle Hidden -PassThru -WorkingDirectory $PWD -Environment @{LOCALAPPDATA=$dir.FullName} -RedirectStandardOutput "$dir/$test.out" -RedirectStandardError "$dir/$test.err"
         try {
@@ -18,5 +18,4 @@ try {
             if ($proc.ExitCode) { throw "$test failed with $($proc.ExitCode)" }
         } finally { $proc.Dispose() }
     }
-    & "$PSScriptRoot/test-updates.ps1"
 } finally { Pop-Location }

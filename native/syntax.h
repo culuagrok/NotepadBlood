@@ -108,7 +108,7 @@ static void syntax_tint(DWORD *bits,int stride,RECT r,COLORREF page,COLORREF ink
 }
 
 static int syntax_current(HWND h) {
-    if (!prefs.highlight || (flags&4) || !IsWindowVisible(h)) return SynNone;
+    if (!prefs.highlight || !IsWindowVisible(h)) return SynNone;
     WCHAR title[512];
     TCITEMW item={.mask=TCIF_TEXT,.pszText=title,.cchTextMax=ARRAYSIZE(title)};
     if (!TabCtrl_GetItem(tabs,TabCtrl_GetCurSel(tabs),&item)) return SynNone;
@@ -140,7 +140,7 @@ static void syntax_draw(HWND h,HDC dc,int lang) {
     syntax_scan(text,lang,tokens);
     CHARRANGE selected;
     SendMessageW(h,EM_EXGETSEL,0,(LPARAM)&selected);
-    Colors c=prefs_colors(colors());
+    Colors c=colors();
     HDC buffer=CreateCompatibleDC(dc);
     BITMAPINFO info={.bmiHeader={sizeof(BITMAPINFOHEADER),width,-height,1,32,BI_RGB}};
     DWORD *pixels=NULL;
