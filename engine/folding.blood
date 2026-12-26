@@ -1,0 +1,333 @@
+namespace engine
+
+/// Default tab stop width in columns for indentation guides and folding.
+pub const DEFAULT_TAB_WIDTH: u32 = 4u32
+
+/// Maximum lines scanned when computing automatic fold regions so huge files stay responsive.
+pub const MAX_FOLD_SCAN_LINES: u64 = 20000u64
+
+/// A foldable logical line block `[start_line, end_line]` where `end_line > start_line`.
+/// Folding `start_line` keeps `start_line` visible and hides `(start_line + 1)..=end_line`.
+@derive(Copy, Eq, Show)
+pub struct FoldRegion {
+    pub start_line: u64
+    pub end_line: u64
+}
+
+pub fn FoldRegion.new(start_line: u64, end_line: u64) -> FoldRegion {
+    FoldRegion { start_line: start_line, end_line: end_line }
+}
+
+/// Visual indentation info for a single logical line.
+@derive(Copy, Eq, Show)
+pub struct LineIndent {
+    pub columns: u32
+    pub is_blank: bool
+    pub starts_with_closer: bool
+}
+
+/// Measure leading whitespace columns (expanding `\t` to multiples of `tab_width`) and blank/closer flags.
+pub fn measure_line_indent(b: Buffer, line: u64, tab_width: u32) -> LineIndent {
+    let tw = if tab_width == 0u32 { DEFAULT_TAB_WIDTH } else { tab_width }
+    let r: Option<ByteRange> = try b.line_byte_range(line)
+    let .Some(range) = r else {
+        return LineIndent { columns: 0u32, is_blank: true, starts_with_closer: false }
+    }
+    let pos = range.start.value
+    let end = range.end.value
+    let cols = 0u32
+    while pos < end {
+        let c = (try b.byte_at(pos)).ok() ?? 0u8
+        if c == 32u8 {
+            cols += 1u32
+            pos += 1u64
+        } else if c == 9u8 {
+            let rem = cols % tw
+            cols += tw - rem
+            pos += 1u64
+        } else {
+            let closer = c == 125u8 || c == 93u8 || c == 41u8 // } ] )
+            return LineIndent { columns: cols, is_blank: false, starts_with_closer: closer }
+        }
+    }
+    LineIndent { columns: cols, is_blank: true, starts_with_closer: false }
+}
+
+/// Number of indentation guide levels to draw for `line` (aligned to `tab_width` stops).
+/// Blank lines inherit the minimum indent of their nearest non-blank neighbors so guides stay continuous.
+pub fn line_indent_guide_count(b: Buffer, line: u64, tab_width: u32) -> u32 {
+    let tw = if tab_width == 0u32 { DEFAULT_TAB_WIDTH } else { tab_width }
+    let info = measure_line_indent(b, line, tw)
+    let cols = if !info.is_blank {
+        info.columns
+    } else {
+        let total = b.line_count()
+        let prev_cols = 0u32
+        let p = line
+        let scanned = 0u64
+        while p > 0u64 && scanned < 64u64 {
+            p -= 1u64
+            scanned += 1u64
+            let pi = measure_line_indent(b, p, tw)
+            if !pi.is_blank {
+                prev_cols = pi.columns
+                break
+            }
+        }
+        let next_cols = 0u32
+        let n = line + 1u64
+        scanned = 0u64
+        while n < total && scanned < 64u64 {
+            let ni = measure_line_indent(b, n, tw)
+            if !ni.is_blank {
+                next_cols = ni.columns
+                break
+            }
+            n += 1u64
+            scanned += 1u64
+        }
+        std.num.min(prev_cols, next_cols)
+    }
+    cols / tw
+}
+
+/// Compute foldable regions in `b` using indentation hierarchy (works for brace languages and indentation languages).
+/// Closing delimiter lines (`}`, `]`, `)`) at the header's indent remain visible outside the hidden interior.
+pub fn compute_fold_regions(b: Buffer, tab_width: u32) -> Vec<FoldRegion> {
+    let total = b.line_count()
+    let limit = std.num.min(total, MAX_FOLD_SCAN_LINES)
+    let out = Vec.new<FoldRegion>()
+    if limit < 2u64 { return out }
+
+    let indents = Vec.with_capacity<LineIndent>(limit)
+    for l in 0u64..limit {
+        indents.push(measure_line_indent(b, l, tab_width))
+    }
+
+    for l in 0u64..(limit - 1u64) {
+        if indents[l].is_blank { continue }
+        let base_col = indents[l].columns
+        // Find next non-blank line; it must be strictly more indented to open a foldable block.
+        let next = l + 1u64
+        while next < limit && indents[next].is_blank { next += 1u64 }
+        if next >= limit || indents[next].columns <= base_col { continue }
+
+        let last_in_block = next
+        let k = next + 1u64
+        while k < limit {
+            if !indents[k].is_blank {
+                if indents[k].columns <= base_col { break }
+                last_in_block = k
+            }
+            k += 1u64
+        }
+        if last_in_block > l {
+            out.push(FoldRegion { start_line: l, end_line: last_in_block })
+        }
+    }
+    out
+}
+
+/// View-only folding state per tab. Folding never mutates `Buffer` or saved bytes.
+pub struct FoldState {
+    // Sorted by `start_line` ascending; collapsed regions may be nested or disjoint.
+    priv collapsed: Vec<FoldRegion>
+}
+
+pub fn FoldState.new() -> FoldState {
+    FoldState { collapsed: Vec.new<FoldRegion>() }
+}
+
+pub fn FoldState.is_empty(f: FoldState) -> bool { f.collapsed.is_empty() }
+pub fn FoldState.collapsed_count(f: FoldState) -> u64 { f.collapsed.len() }
+pub fn FoldState.regions(f: FoldState) -> [FoldRegion] { f.collapsed.view_of() }
+
+pub fn FoldState.clear(mut f: FoldState) {
+    f.collapsed.clear()
+}
+
+/// True when `line` is hidden inside any collapsed fold region (`r.start_line < line <= r.end_line`).
+pub fn FoldState.is_line_hidden(f: FoldState, line: u64) -> bool {
+    for r in f.collapsed {
+        if line > r.start_line && line <= r.end_line { return true }
+        if r.start_line >= line { break }
+    }
+    false
+}
+
+/// True when `line` is the visible header of a collapsed fold region.
+pub fn FoldState.is_line_folded(f: FoldState, line: u64) -> bool {
+    for r in f.collapsed {
+        if r.start_line == line { return true }
+        if r.start_line > line { break }
+    }
+    false
+}
+
+/// Find the visible line at or after `line` (skipping hidden folded lines).
+pub fn FoldState.next_visible_line(f: FoldState, line: u64, total_lines: u64) -> Option<u64> {
+    if total_lines == 0u64 || line >= total_lines { return .None }
+    let cur = line
+    loop {
+        if cur >= total_lines { return .None }
+        let jumped = false
+        for r in f.collapsed {
+            if cur > r.start_line && cur <= r.end_line {
+                cur = r.end_line + 1u64
+                jumped = true
+                break
+            }
+            if r.start_line >= cur { break }
+        }
+        if !jumped { return .Some(cur) }
+    }
+}
+
+/// Find the visible line at or before `line` (jumping back to the header of any enclosing fold).
+pub fn FoldState.prev_visible_line(f: FoldState, line: u64) -> u64 {
+    let cur = line
+    loop {
+        let jumped = false
+        for r in f.collapsed {
+            if cur > r.start_line && cur <= r.end_line {
+                cur = r.start_line
+                jumped = true
+                break
+            }
+            if r.start_line >= cur { break }
+        }
+        if !jumped { return cur }
+    }
+}
+
+/// Collect up to `max_count` visible logical line indices starting at `first_line`, skipping folded interiors.
+pub fn FoldState.collect_visible_lines(f: FoldState, first_line: u64, max_count: u64, total_lines: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(max_count)
+    if total_lines == 0u64 || max_count == 0u64 { return out }
+    let cur = f.prev_visible_line(if first_line >= total_lines { total_lines - 1u64 } else { first_line })
+    while out.len() < max_count && cur < total_lines {
+        out.push(cur)
+        let .Some(next) = f.next_visible_line(cur + 1u64, total_lines) else { break }
+        cur = next
+    }
+    out
+}
+
+/// Insert a collapsed region keeping `collapsed` sorted by `start_line`.
+fn FoldState.insert_region(mut f: FoldState, reg: FoldRegion) -> bool {
+    if reg.end_line <= reg.start_line { return false }
+    for i in 0u64..f.collapsed.len() {
+        if f.collapsed[i].start_line == reg.start_line {
+            f.collapsed[i] = reg
+            return true
+        }
+        if f.collapsed[i].start_line > reg.start_line {
+            let next = Vec.with_capacity<FoldRegion>(f.collapsed.len() + 1u64)
+            for j in 0u64..i { next.push(f.collapsed[j]) }
+            next.push(reg)
+            for j in i..f.collapsed.len() { next.push(f.collapsed[j]) }
+            f.collapsed = move next
+            return true
+        }
+    }
+    f.collapsed.push(reg)
+    true
+}
+
+/// Unfold any collapsed region starting at `start_line`. Returns `true` if unfolded.
+pub fn FoldState.unfold_at(mut f: FoldState, start_line: u64) -> bool {
+    let out = Vec.with_capacity<FoldRegion>(f.collapsed.len())
+    let removed = false
+    for r in f.collapsed {
+        if r.start_line == start_line { removed = true } else { out.push(r) }
+    }
+    if removed { f.collapsed = move out }
+    removed
+}
+
+/// Reveal `line` by unfolding every collapsed region that hides `line`. Returns `true` if any fold opened.
+pub fn FoldState.reveal_line(mut f: FoldState, line: u64) -> bool {
+    if f.collapsed.is_empty() { return false }
+    let out = Vec.with_capacity<FoldRegion>(f.collapsed.len())
+    let opened = false
+    for r in f.collapsed {
+        if line > r.start_line && line <= r.end_line {
+            opened = true
+        } else {
+            out.push(r)
+        }
+    }
+    if opened { f.collapsed = move out }
+    opened
+}
+
+/// Toggle folding on `line` (or the innermost foldable block containing `line`).
+pub fn FoldState.toggle_at(mut f: FoldState, b: Buffer, line: u64, tab_width: u32) -> bool {
+    // 1. If `line` itself is folded, unfold it.
+    if f.unfold_at(line) { return true }
+    // 2. If `line` is hidden inside a fold, reveal it.
+    if f.reveal_line(line) { return true }
+    // 3. Otherwise find exact region starting at `line`, or innermost region enclosing `line`.
+    let regions = compute_fold_regions(b, tab_width)
+    let best: Option<FoldRegion> = .None
+    for r in regions {
+        if r.start_line == line {
+            return f.insert_region(r)
+        }
+        if r.start_line < line && line <= r.end_line {
+            best = .Some(r) // Later start_line is strictly more nested.
+        }
+    }
+    if best is .Some(enclosing) {
+        return f.insert_region(enclosing)
+    }
+    false
+}
+
+/// Fold all foldable regions in `b`.
+pub fn FoldState.fold_all(mut f: FoldState, b: Buffer, tab_width: u32) -> u64 {
+    let regions = compute_fold_regions(b, tab_width)
+    f.collapsed.clear()
+    let count = 0u64
+    for r in regions {
+        if f.insert_region(r) { count += 1u64 }
+    }
+    count
+}
+
+/// Update collapsed folds after an edit spanning `[edit_lo_line..=edit_hi_line]` with signed `line_delta`.
+/// Any fold touched at or near its boundaries unfolds safely; subsequent folds shift cleanly.
+pub fn FoldState.adjust_for_edit(mut f: FoldState, edit_lo_line: u64, edit_hi_line: u64, line_delta: i64, new_line_count: u64) {
+    if f.collapsed.is_empty() { return }
+    let out = Vec.with_capacity<FoldRegion>(f.collapsed.len())
+    for r in f.collapsed {
+        // Edit overlaps or touches the fold header/interior/boundary -> unfold safely.
+        if edit_hi_line >= r.start_line && edit_lo_line <= r.end_line + 1u64 {
+            continue
+        }
+        if r.start_line > edit_hi_line {
+            let ns_i = r.start_line.to_i64() + line_delta
+            let ne_i = r.end_line.to_i64() + line_delta
+            if ns_i >= 0i64 && ne_i > ns_i && ne_i.to_u64() < new_line_count {
+                out.push(FoldRegion { start_line: ns_i.to_u64(), end_line: ne_i.to_u64() })
+            }
+        } else if r.end_line < new_line_count {
+            out.push(r)
+        }
+    }
+    f.collapsed = move out
+}
+
+/// Return fold marker for `line`: `2` if collapsed, `1` if foldable (expanded), `0` otherwise.
+pub fn fold_marker_for_line(f: FoldState, regions: [FoldRegion], line: u64) -> i32 {
+    if f.is_line_folded(line) { return 2i32 }
+    // Binary search `regions` (sorted by `start_line`).
+    let lo = 0u64
+    let hi = regions.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2u64
+        if regions[mid].start_line < line { lo = mid + 1u64 }
+        else { hi = mid }
+    }
+    if lo < regions.len() && regions[lo].start_line == line { 1i32 } else { 0i32 }
+}

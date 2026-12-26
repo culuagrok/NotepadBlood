@@ -1,0 +1,233 @@
+namespace engine
+
+test "Phase 12 move and duplicate lines deduplicate overlapping cursors, preserve final newline, and undo atomically" {
+    // 1. Overlapping cursors on line 1 ("Hội An 📝"): duplicate & move apply ONCE per line!
+    let ed = Editor.from_str("first\nHội An 📝\nthird\n")
+    let l1_start = ed.buffer().line_start_byte(1u64)?.value
+    let l1_mid = l1_start + "Hội".len()
+    ed.set_selections(SelectionSet.from_vec([
+        Selection.new(l1_start, l1_mid),
+        Selection.caret(l1_mid + 1u64),
+    ], 1u64))?
+    let sels_before = ed.selections().to_owned()
+
+    assert ed.duplicate_lines(true)?
+    assert ed.text() == "first\nHội An 📝\nHội An 📝\nthird\n"
+    // Final newline preserved; ONE undo restores both text AND selections!
+    assert ed.undo()?
+    assert ed.text() == "first\nHội An 📝\nthird\n"
+    assert ed.selections() == sels_before
+    assert ed.redo()?
+    assert ed.text() == "first\nHội An 📝\nHội An 📝\nthird\n"
+    assert ed.undo()?
+
+    // 2. Move line 1 up, then down, preserving trailing newline; moving bottommost real line down is a no-op.
+    assert ed.move_lines(false)?
+    assert ed.text() == "Hội An 📝\nfirst\nthird\n"
+    assert ed.undo()?
+    assert ed.text() == "first\nHội An 📝\nthird\n"
+    assert ed.selections() == sels_before
+
+    assert ed.move_lines(true)?
+    assert ed.text() == "first\nthird\nHội An 📝\n"
+    // Already at last movable line before trailing '\n': move down must keep trailing '\n' untouched!
+    assert !ed.move_lines(true)?
+    assert ed.text() == "first\nthird\nHội An 📝\n"
+
+    // 3. Document WITHOUT trailing newline stays without trailing newline on move and duplicate.
+    let no_nl = Editor.from_str("alpha\nbeta")
+    let b_start = no_nl.buffer().line_start_byte(1u64)?.value
+    no_nl.set_caret(b_start)?
+    assert no_nl.move_lines(false)?
+    assert no_nl.text() == "beta\nalpha"
+    assert no_nl.duplicate_lines(false)?
+    assert no_nl.text() == "beta\nbeta\nalpha"
+    assert no_nl.undo()?
+    assert no_nl.text() == "beta\nalpha"
+    assert no_nl.undo()?
+    assert no_nl.text() == "alpha\nbeta"
+}
+
+test "Phase 12 auto-close wraps selections, skips paired closers, deletes empty pairs, and leaves IME alone" {
+    let ed = Editor.from_str("hello Hội")
+    // 1. Wrap selected text with '(' -> '(Hội)' keeping inner text selected.
+    let s = "hello ".len()
+    let end = ed.byte_len()
+    ed.set_selections(SelectionSet.single(Selection.new(s, end)))?
+    assert ed.insert_auto_pair("(")?
+    assert ed.text() == "hello (Hội)"
+    assert ed.selected_text()? == "Hội"
+    assert ed.undo()?
+    assert ed.text() == "hello Hội"
+
+    // 2. Auto-close empty pair, skip closer, and delete empty pair together on Backspace.
+    let e2 = Editor.from_str("fn ")
+    e2.set_caret(3u64)?
+    assert e2.insert_auto_pair("(")?
+    assert e2.text() == "fn ()"
+    assert e2.primary_selection().head == 4u64
+    // Backspace deletes both '(' and ')' together!
+    assert e2.backspace_auto_pair()?
+    assert e2.text() == "fn "
+    assert e2.primary_selection().head == 3u64
+
+    // Re-insert pair, type ')', skips over existing ')' without duplicating.
+    assert e2.insert_auto_pair("[")?
+    assert e2.text() == "fn []"
+    assert e2.insert_auto_pair("]")?
+    assert e2.text() == "fn []"
+    assert e2.primary_selection().head == 5u64
+
+    // Quotes: auto-close after space, skip on matching quote, do not auto-pair after word char ("don't").
+    let e3 = Editor.from_str("don")
+    e3.set_caret(3u64)?
+    assert !e3.insert_auto_pair("'")?
+    e3.insert_text("'t ")?
+    assert e3.insert_auto_pair("\"")?
+    assert e3.text() == "don't \"\""
+    assert e3.insert_auto_pair("\"")?
+    assert e3.text() == "don't \"\""
+    assert e3.primary_selection().head == 8u64
+
+    // 3. Active IME composition MUST be left completely alone!
+    let e4 = Editor.from_str("abc")
+    e4.set_caret(3u64)?
+    e4.ime_start()?
+    e4.ime_update("(", 1u64)?
+    assert !e4.insert_auto_pair("(")?
+    assert !e4.backspace_auto_pair()?
+    assert e4.is_composing()
+    e4.ime_cancel()?
+    assert e4.text() == "abc"
+}
+
+test "Phase 12 indentation guides and folding handle nested blocks, edits near boundaries, reveal, and leave text unchanged" {
+    let src = "fn outer() {\n    if ok {\n        let x = 1\n\n        let y = 2\n    }\n    return 0\n}\nfn after() {\n    run()\n}\n"
+    let ed = Editor.from_str(src.clone())
+    let b = ed.buffer()
+
+    // 1. Indentation guides align with 4-column tab stops and stay continuous across blank line 3.
+    assert line_indent_guide_count(b, 0u64, 4u32) == 0u32
+    assert line_indent_guide_count(b, 1u64, 4u32) == 1u32
+    assert line_indent_guide_count(b, 2u64, 4u32) == 2u32
+    assert line_indent_guide_count(b, 3u64, 4u32) == 2u32 // blank line inherits min(8, 8) / 4 = 2!
+    assert line_indent_guide_count(b, 4u64, 4u32) == 2u32
+
+    // Tab stops expand '\t' cleanly to next multiple of 4.
+    let tabbed = Editor.from_str("\t  code\n  \tmore")
+    assert measure_line_indent(tabbed.buffer(), 0u64, 4u32).columns == 6u32
+    assert measure_line_indent(tabbed.buffer(), 1u64, 4u32).columns == 4u32
+
+    // 2. Nested fold regions: outer (0..6), inner (1..4), after (8..9).
+    let regions = compute_fold_regions(b, 4u32)
+    assert regions.len() == 3u64
+    assert regions[0u64] == FoldRegion { start_line: 0u64, end_line: 6u64 }
+    assert regions[1u64] == FoldRegion { start_line: 1u64, end_line: 4u64 }
+    assert regions[2u64] == FoldRegion { start_line: 8u64, end_line: 9u64 }
+
+    let folds = FoldState.new()
+    assert folds.toggle_at(b, 1u64, 4u32) // fold inner block (lines 2..4 hidden)
+    assert !folds.is_line_hidden(1u64) && folds.is_line_folded(1u64)
+    assert folds.is_line_hidden(2u64) && folds.is_line_hidden(4u64)
+    assert !folds.is_line_hidden(5u64)
+    assert folds.toggle_at(b, 8u64, 4u32) // fold `after` block (line 9 hidden)
+    assert folds.is_line_hidden(9u64)
+
+    // Folding MUST NEVER change buffer text or dirty flag!
+    assert ed.text() == src && !ed.is_dirty()
+
+    // 3. Reveal hidden match on Find / Go to Line.
+    let found = ed.find_next("let y", SearchOptions.default())?
+    let .Some(m) = found else { assert false; return }
+    let match_line = ed.buffer().byte_to_line_col(ByteOffset.new(m.start))?.line
+    assert match_line == 4u64
+    assert folds.reveal_line(match_line)
+    assert !folds.is_line_hidden(4u64)
+    assert !folds.is_line_folded(1u64)
+    // Unrelated fold at line 8 stays collapsed!
+    assert folds.is_line_hidden(9u64)
+
+    // 4. Editing above fold 8 shifts fold 8 down cleanly; editing near its boundary unfolds it safely.
+    folds.adjust_for_edit(0u64, 0u64, 2i64, ed.line_count() + 2u64)
+    assert folds.is_line_folded(10u64) && folds.is_line_hidden(11u64)
+    folds.adjust_for_edit(10u64, 10u64, 0i64, ed.line_count() + 2u64)
+    assert !folds.is_line_folded(10u64) && !folds.is_line_hidden(11u64)
+}
+
+test "Phase 12 regex search and replace handles captures, invalid syntax, zero-length matches, Unicode, step bounds, and single-step undo" {
+    // Default search remains literal!
+    assert !SearchOptions.default().use_regex
+
+    // 1. Invalid regex validation returns clean errors.
+    let r_opts = SearchOptions { case_sensitive: false, whole_word: false, wrap_around: true, use_regex: true }
+    assert validate_search_query("(unclosed", r_opts).is_some()
+    assert validate_search_query("[a-z", r_opts).is_some()
+    assert validate_search_query("*bad", r_opts).is_some()
+    assert validate_search_query("a{5,2}", r_opts).is_some()
+    assert validate_search_query("(\\w+)=(\\d+)", r_opts).is_none()
+
+    // 2. Capture substitutions ($1, $2, $0, $$) + single-step Undo of Replace All + Unicode!
+    let ed = Editor.from_str("Hội=12 and An=34 📝")
+    let orig = ed.text()
+    let replaced = ed.replace_all("(\\w+)=(\\d+)", "[$2:$1/$$]", r_opts)?
+    assert replaced == 2u64
+    assert ed.text() == "[12:Hội/$] and [34:An/$] 📝"
+    assert ed.undo()?
+    assert ed.text() == orig
+    assert ed.redo()?
+    assert ed.text() == "[12:Hội/$] and [34:An/$] 📝"
+
+    // 3. Zero-length regex matches (`^` line-start anchor) terminate cleanly without infinite loops.
+    let e2 = Editor.from_str("one\ntwo\nthree")
+    let zcount = e2.replace_all("^", "> ", r_opts)?
+    assert zcount == 3u64
+    assert e2.text() == "> one\n> two\n> three"
+    assert e2.undo()?
+    assert e2.text() == "one\ntwo\nthree"
+
+    // 4. Case-insensitive Unicode regex matching.
+    let e3 = Editor.from_str("Xin chào HỘI AN")
+    let hit = e3.find_next("hội\\s+an", r_opts)?
+    let .Some(m) = hit else { assert false; return }
+    assert e3.buffer().slice(m.start, m.end)? == "HỘI AN"
+
+    // 5. Bounded execution stops catastrophic backtracking `(a+)+b` cleanly without freezing!
+    let evil = Regex.compile("(a+)+b", true)?
+    let trap = std.text.repeat("a", 30u64)
+    trap.push("c")
+    let steps = REGEX_MAX_STEPS_PER_SCAN
+    let res = try evil.match_at(trap, 0u64, mut steps)
+    assert res.is_err()
+}
+
+test "Phase 12 word completion suggests document words, suppresses during IME, and accepts in one undo" {
+    let ed = Editor.from_str("function calculateTotal() {\n    const calculateTax = 1;\n    const hộiNghị = 2;\n    return calc")
+    ed.set_caret(ed.byte_len())?
+
+    // 1. Suggests matching words ranked by proximity (calculateTax is closer than calculateTotal).
+    let list = ed.word_completions(8u64)
+    let .Some(cl) = move list else { assert false; return }
+    assert cl.prefix == "calc"
+    assert cl.items.len() == 2u64
+    assert cl.items[0u64].word == "calculateTax"
+    assert cl.items[1u64].word == "calculateTotal"
+
+    // 2. Suppressed completely during active IME composition!
+    ed.ime_start()?
+    ed.ime_update("a", 1u64)?
+    assert ed.word_completions(8u64).is_none()
+    assert !ed.accept_completion("calculateTax", cl.prefix_start, cl.prefix_end)?
+    ed.ime_cancel()?
+
+    // 3. Accept completion in ONE undoable edit!
+    assert ed.accept_completion(cl.items[0u64].word.clone(), cl.prefix_start, cl.prefix_end)?
+    assert ed.text().ends_with("return calculateTax")
+    assert ed.undo()?
+    assert ed.text().ends_with("return calc")
+
+    // 4. Unicode Vietnamese prefix completion works too.
+    ed.set_caret(ed.byte_len())?
+    ed.insert_text("\n    hội")?
+    let vn_list = ed.word_completions(8u64)
+    assert vn_list is .Some(vcl) && vcl.items.len() == 1u64 && vcl.items[0u64].word == "hộiNghị"
+}

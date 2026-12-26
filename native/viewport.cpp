@@ -39,6 +39,11 @@ typedef struct VpPalette {
     D2D1_COLOR_F bracket_bg;
     D2D1_COLOR_F match_bg;
     D2D1_COLOR_F active_match_bg;
+    D2D1_COLOR_F indent_guide;
+    D2D1_COLOR_F fold_badge_bg;
+    D2D1_COLOR_F popup_bg;
+    D2D1_COLOR_F popup_border;
+    D2D1_COLOR_F popup_sel_bg;
 } VpPalette;
 
 static D2D1_COLOR_F rgb_f(uint32_t hex, float a) {
@@ -68,6 +73,11 @@ static VpPalette vp_palette(int dark) {
         p.bracket_bg = rgb_f(0x2563eb, 0.18f);
         p.match_bg = rgb_f(0xf59e0b, 0.30f);
         p.active_match_bg = rgb_f(0xf97316, 0.55f);
+        p.indent_guide = rgb_f(0x181a1f, 0.12f);
+        p.fold_badge_bg = rgb_f(0x2563eb, 0.14f);
+        p.popup_bg = rgb_f(0xf8f9fa, 1.0f);
+        p.popup_border = rgb_f(0x9ca3af, 1.0f);
+        p.popup_sel_bg = rgb_f(0x2563eb, 0.22f);
     } else {
         p.page = rgb_f(0x181a1f, 1.0f);
         p.styles[NP_STYLE_PLAIN]   = rgb_f(0xeceff4, 1.0f);
@@ -84,6 +94,11 @@ static VpPalette vp_palette(int dark) {
         p.bracket_bg = rgb_f(0x60a5fa, 0.28f);
         p.match_bg = rgb_f(0xfbbf24, 0.28f);
         p.active_match_bg = rgb_f(0xfb923c, 0.52f);
+        p.indent_guide = rgb_f(0xeceff4, 0.14f);
+        p.fold_badge_bg = rgb_f(0x60a5fa, 0.22f);
+        p.popup_bg = rgb_f(0x232731, 1.0f);
+        p.popup_border = rgb_f(0x4b5563, 1.0f);
+        p.popup_sel_bg = rgb_f(0x60a5fa, 0.30f);
     }
     return p;
 }
@@ -166,6 +181,8 @@ typedef struct ActiveLine {
     uint32_t extra_caret_count;
     NpHighlightSpan *highlights;
     uint32_t highlight_count;
+    uint32_t indent_guides;
+    int32_t fold_marker; // 0 = none, 1 = foldable/expanded, 2 = collapsed
 } ActiveLine;
 
 typedef struct BrushSet {
@@ -179,6 +196,11 @@ typedef struct BrushSet {
     ID2D1SolidColorBrush *bracket_bg;
     ID2D1SolidColorBrush *match_bg;
     ID2D1SolidColorBrush *active_match_bg;
+    ID2D1SolidColorBrush *indent_guide;
+    ID2D1SolidColorBrush *fold_badge_bg;
+    ID2D1SolidColorBrush *popup_bg;
+    ID2D1SolidColorBrush *popup_border;
+    ID2D1SolidColorBrush *popup_sel_bg;
     int dark;
 } BrushSet;
 
@@ -286,6 +308,11 @@ struct NpViewport {
     uint64_t window_create_us;
     uint64_t gfx_init_us;
     uint64_t first_paint_us;
+
+    // Phase 12: inline word-completion popup overlay anchored to active caret.
+    wchar_t comp_items[8][128];
+    uint32_t comp_item_count;
+    int32_t comp_selected;
 };
 
 static uint64_t vp_qpc_now(void) {
@@ -402,6 +429,11 @@ static void release_brushes(BrushSet *bs) {
     if (bs->bracket_bg) { bs->bracket_bg->Release(); bs->bracket_bg = NULL; }
     if (bs->match_bg) { bs->match_bg->Release(); bs->match_bg = NULL; }
     if (bs->active_match_bg) { bs->active_match_bg->Release(); bs->active_match_bg = NULL; }
+    if (bs->indent_guide) { bs->indent_guide->Release(); bs->indent_guide = NULL; }
+    if (bs->fold_badge_bg) { bs->fold_badge_bg->Release(); bs->fold_badge_bg = NULL; }
+    if (bs->popup_bg) { bs->popup_bg->Release(); bs->popup_bg = NULL; }
+    if (bs->popup_border) { bs->popup_border->Release(); bs->popup_border = NULL; }
+    if (bs->popup_sel_bg) { bs->popup_sel_bg->Release(); bs->popup_sel_bg = NULL; }
 }
 
 static void clear_cached_brushes(NpViewport *vp, ID2D1RenderTarget *rt);
@@ -430,7 +462,12 @@ static int ensure_brushes(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs, i
         FAILED(rt->CreateSolidColorBrush(pal.current_line, &bs->current_line)) ||
         FAILED(rt->CreateSolidColorBrush(pal.bracket_bg, &bs->bracket_bg)) ||
         FAILED(rt->CreateSolidColorBrush(pal.match_bg, &bs->match_bg)) ||
-        FAILED(rt->CreateSolidColorBrush(pal.active_match_bg, &bs->active_match_bg))) {
+        FAILED(rt->CreateSolidColorBrush(pal.active_match_bg, &bs->active_match_bg)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.indent_guide, &bs->indent_guide)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.fold_badge_bg, &bs->fold_badge_bg)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.popup_bg, &bs->popup_bg)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.popup_border, &bs->popup_border)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.popup_sel_bg, &bs->popup_sel_bg))) {
         release_brushes(bs);
         return 0;
     }
@@ -495,7 +532,7 @@ float np_vp_gutter_width_dip(const NpViewport *vp) {
     while (n >= 10) { n /= 10; digits++; }
     if (digits < 2) digits = 2;
     float cw = vp->base_char_width_dip > 1.0f ? vp->base_char_width_dip : 8.0f;
-    return (float)(digits + 2) * cw + 8.0f;
+    return (float)(digits + 2) * cw + 16.0f;
 }
 
 static float vp_text_origin_x(const NpViewport *vp) {
@@ -794,18 +831,37 @@ static void draw_line_item(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs,
         rt->FillRectangle(cl, bs->current_line);
     }
 
-    // 0b. Line number in gutter (aligned to first visual row of wrapped line).
+    // 0b. Line number + fold chevron marker in gutter (aligned to first visual row of wrapped line).
     if (gutter_w > 0.0f && vp->format) {
         wchar_t num_buf[32];
         int nlen = swprintf(num_buf, 32, L"%llu", (unsigned long long)(al->line_index + 1));
         if (nlen > 0) {
-            D2D1_RECT_F nr = D2D1::RectF(4.0f, draw_y, gutter_w - 8.0f, draw_y + vp->base_line_height_dip);
+            D2D1_RECT_F nr = D2D1::RectF(4.0f, draw_y, gutter_w - 14.0f, draw_y + vp->base_line_height_dip);
             rt->DrawText(num_buf, (UINT32)nlen, vp->format, nr, bs->gutter_ink);
+        }
+        if (al->fold_marker > 0) {
+            const wchar_t ch = al->fold_marker == 2 ? L'\x25B8' : L'\x25BE'; // ▸ collapsed / ▾ expanded
+            D2D1_RECT_F fr = D2D1::RectF(gutter_w - 13.0f, draw_y, gutter_w - 1.0f, draw_y + vp->base_line_height_dip);
+            rt->DrawText(&ch, 1, vp->format, fr, al->fold_marker == 2 ? bs->styles[NP_STYLE_KEYWORD] : bs->gutter_ink);
         }
     }
 
     if (gutter_w > 0.0f)
         rt->PushAxisAlignedClip(D2D1::RectF(gutter_w, 0, view_w, view_h), D2D1_ANTIALIAS_MODE_ALIASED);
+
+    // 0b2. Indentation guides aligned with 4-column tab stops behind text.
+    if (al->indent_guides > 0 && vp->base_char_width_dip > 1.0f) {
+        float tab_dip = vp->base_char_width_dip * 4.0f;
+        uint32_t max_g = al->indent_guides > 32 ? 32 : al->indent_guides;
+        for (uint32_t g = 0; g < max_g; ++g) {
+            float gx = floorf(origin_x + (float)g * tab_dip) + 0.5f;
+            if (gx >= gutter_w && gx < view_w) {
+                D2D1_RECT_F gr = D2D1::RectF(gx, draw_y, gx + 1.0f, draw_y + al->height_dip);
+                rt->FillRectangle(gr, bs->indent_guide);
+            }
+        }
+    }
+
     // 0c. Bracket-match and search-match highlight boxes behind text.
     for (uint32_t h = 0; h < al->highlight_count; ++h) {
         uint32_t h_start = al->highlights[h].start_u16;
@@ -934,7 +990,57 @@ static void draw_line_item(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs,
             rt->FillRectangle(cr, bs->caret);
         }
     }
+    // 4. Folded-block ellipsis badge at end of collapsed header line.
+    if (al->fold_marker == 2 && vp->format) {
+        float bx = origin_x + al->width_dip + 6.0f;
+        float bw = vp->base_char_width_dip * 3.0f + 6.0f;
+        float bh = vp->base_line_height_dip - 2.0f;
+        if (bx < view_w) {
+            D2D1_RECT_F badge = D2D1::RectF(bx, draw_y + 1.0f, bx + bw, draw_y + 1.0f + bh);
+            rt->FillRectangle(badge, bs->fold_badge_bg);
+            D2D1_RECT_F tr = D2D1::RectF(bx + 3.0f, draw_y, bx + bw, draw_y + vp->base_line_height_dip);
+            rt->DrawText(L"\x2026", 1, vp->format, tr, bs->gutter_ink);
+        }
+    }
     if (gutter_w > 0.0f) rt->PopAxisAlignedClip();
+}
+
+static void draw_completion_popup(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs) {
+    if (!vp || vp->comp_item_count == 0 || !vp->format) return;
+    NpCaretRect cr;
+    if (!np_vp_caret_rect(vp, vp->active_caret_line, vp->active_caret_col_u16, &cr) || !cr.valid) {
+        cr.x_dip = vp_text_origin_x(vp);
+        cr.y_dip = vp->padding_y_dip;
+        cr.height_dip = vp->base_line_height_dip;
+    }
+    float view_w = vp_width_dip(vp);
+    float view_h = vp_height_dip(vp);
+    float row_h = vp->base_line_height_dip + 4.0f;
+    uint32_t max_chars = 12;
+    for (uint32_t i = 0; i < vp->comp_item_count; ++i) {
+        uint32_t l = (uint32_t)wcslen(vp->comp_items[i]);
+        if (l > max_chars) max_chars = l;
+    }
+    if (max_chars > 36) max_chars = 36;
+    float pop_w = (float)max_chars * vp->base_char_width_dip + 20.0f;
+    if (pop_w > view_w - 16.0f) pop_w = fmaxf(80.0f, view_w - 16.0f);
+    float pop_h = (float)vp->comp_item_count * row_h + 6.0f;
+    float px = cr.x_dip;
+    if (px + pop_w > view_w - 6.0f) px = fmaxf(6.0f, view_w - pop_w - 6.0f);
+    float py = cr.y_dip + cr.height_dip + 2.0f;
+    if (py + pop_h > view_h - 4.0f && cr.y_dip > pop_h + 4.0f) {
+        py = cr.y_dip - pop_h - 2.0f;
+    }
+    D2D1_RECT_F box = D2D1::RectF(px, py, px + pop_w, py + pop_h);
+    rt->FillRectangle(box, bs->popup_bg);
+    rt->DrawRectangle(box, bs->popup_border, 1.0f);
+    for (uint32_t i = 0; i < vp->comp_item_count; ++i) {
+        float ry = py + 3.0f + (float)i * row_h;
+        D2D1_RECT_F rr = D2D1::RectF(px + 2.0f, ry, px + pop_w - 2.0f, ry + row_h);
+        if ((int32_t)i == vp->comp_selected) rt->FillRectangle(rr, bs->popup_sel_bg);
+        D2D1_RECT_F tr = D2D1::RectF(px + 8.0f, ry + 2.0f, px + pop_w - 6.0f, ry + row_h);
+        rt->DrawText(vp->comp_items[i], (UINT32)wcslen(vp->comp_items[i]), vp->format, tr, bs->styles[NP_STYLE_PLAIN]);
+    }
 }
 
 static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs) {
@@ -959,6 +1065,7 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
         if (draw_y > view_h) break;
         draw_line_item(vp, rt, bs, al, draw_y, view_w, view_h, gutter_w, origin_x);
     }
+    draw_completion_popup(vp, rt, bs);
 }
 
 static uint64_t vp_env_hash(const NpViewport *vp, uint32_t w, uint32_t h) {
@@ -978,6 +1085,15 @@ static uint64_t vp_env_hash(const NpViewport *vp, uint32_t w, uint32_t h) {
     hv = fnv1a_bytes(&vp->scroll_x_dip, sizeof(vp->scroll_x_dip), hv);
     hv = fnv1a_bytes(&vp->padding_x_dip, sizeof(vp->padding_x_dip), hv);
     hv = fnv1a_bytes(&vp->padding_y_dip, sizeof(vp->padding_y_dip), hv);
+    hv = fnv1a_bytes(&vp->comp_item_count, sizeof(vp->comp_item_count), hv);
+    if (vp->comp_item_count > 0) {
+        hv = fnv1a_bytes(&vp->comp_selected, sizeof(vp->comp_selected), hv);
+        hv = fnv1a_bytes(&vp->active_caret_line, sizeof(vp->active_caret_line), hv);
+        hv = fnv1a_bytes(&vp->active_caret_col_u16, sizeof(vp->active_caret_col_u16), hv);
+        for (uint32_t i = 0; i < vp->comp_item_count; ++i) {
+            hv = fnv1a_bytes(vp->comp_items[i], wcslen(vp->comp_items[i]) * sizeof(wchar_t), hv);
+        }
+    }
     return hv;
 }
 
@@ -993,6 +1109,8 @@ static uint64_t vp_line_content_hash(const NpViewport *vp, const ActiveLine *al)
     hv = fnv1a_bytes(&al->visual_rows, sizeof(al->visual_rows), hv);
     hv = fnv1a_bytes(&al->caret_u16, sizeof(al->caret_u16), hv);
     hv = fnv1a_bytes(&al->is_current_line, sizeof(al->is_current_line), hv);
+    hv = fnv1a_bytes(&al->indent_guides, sizeof(al->indent_guides), hv);
+    hv = fnv1a_bytes(&al->fold_marker, sizeof(al->fold_marker), hv);
     hv = fnv1a_bytes(&al->style_count, sizeof(al->style_count), hv);
     if (al->style_count > 0 && al->styles)
         hv = fnv1a_bytes(al->styles, sizeof(NpStyleSpan) * al->style_count, hv);
@@ -1174,7 +1292,7 @@ static int render_back_buffer(NpViewport *vp, uint32_t w, uint32_t h) {
 
     RECT rc = { 0, 0, (LONG)w, (LONG)h };
     int ok = 1;
-    if (!vp->back_valid || vp->back_env_hash != env_hash) {
+    if (!vp->back_valid || vp->back_env_hash != env_hash || vp->comp_item_count > 0) {
         if (FAILED(vp->dc_rt->BindDC(vp->back_dc, &rc))) {
             ok = 0;
         } else {
@@ -1387,6 +1505,25 @@ static void vp_handle_mouse_click(NpViewport *vp, HWND hwnd, LPARAM lp, int is_d
     vp->last_click_pt.x = x_px;
     vp->last_click_pt.y = y_px;
 
+    // Clicking a fold chevron in the gutter toggles folding for that logical line.
+    float gw = np_vp_gutter_width_dip(vp);
+    if (!is_dblclk && gw > 0.0f && x_dip < gw && vp->active_count > 0) {
+        float doc_y = y_dip + vp->scroll_y_dip;
+        for (uint32_t i = 0; i < vp->active_count; ++i) {
+            if (doc_y >= vp->active[i].y_dip && doc_y < vp->active[i].y_dip + vp->active[i].height_dip) {
+                if (vp->active[i].fold_marker > 0) {
+                    NpInputEvent ev;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.kind = NP_IN_TOGGLE_FOLD;
+                    ev.line_index = vp->active[i].line_index;
+                    vp_emit_input(vp, &ev);
+                    return;
+                }
+                break;
+            }
+        }
+    }
+
     NpHitTest ht;
     if (np_vp_hit_test(vp, x_dip, y_dip, &ht)) {
         NpInputEvent ev;
@@ -1444,6 +1581,13 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             NpInputEvent ev;
             memset(&ev, 0, sizeof(ev));
             ev.modifiers = mods;
+
+            if (vp->comp_item_count > 0 && !ctrl && !alt) {
+                if (wp == VK_UP)     { ev.kind = NP_IN_COMPLETE_MOVE; ev.motion = 0; vp_emit_input(vp, &ev); return 0; }
+                if (wp == VK_DOWN)   { ev.kind = NP_IN_COMPLETE_MOVE; ev.motion = 1; vp_emit_input(vp, &ev); return 0; }
+                if (wp == VK_RETURN || wp == VK_TAB) { ev.kind = NP_IN_COMPLETE_ACCEPT; vp_emit_input(vp, &ev); return 0; }
+                if (wp == VK_ESCAPE) { ev.kind = NP_IN_COMPLETE_DISMISS; vp_emit_input(vp, &ev); return 0; }
+            }
 
             if (ctrl && !alt) {
                 switch (wp) {
@@ -1558,6 +1702,15 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_IME_STARTCOMPOSITION:
         if (vp) {
+            if (vp->comp_item_count > 0) {
+                vp->comp_item_count = 0;
+                vp->comp_selected = 0;
+                vp->back_dirty = 1;
+                NpInputEvent dim;
+                memset(&dim, 0, sizeof(dim));
+                dim.kind = NP_IN_COMPLETE_DISMISS;
+                vp_emit_input(vp, &dim);
+            }
             vp->ime_composing = 1;
             vp_update_ime_window(vp);
             NpInputEvent ev;
@@ -3146,6 +3299,55 @@ int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_li
     }
     vp->back_dirty = 1;
     return 1;
+}
+
+int np_vp_set_line_guides_fold(NpViewport *vp, uint64_t line_index, uint32_t indent_guides, int32_t fold_marker) {
+    if (!vp || !vp->active) return 0;
+    for (uint32_t i = 0; i < vp->active_count; ++i) {
+        if (vp->active[i].line_index == line_index) {
+            vp->active[i].indent_guides = indent_guides;
+            vp->active[i].fold_marker = fold_marker;
+            vp->back_dirty = 1;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void np_vp_set_completions(NpViewport *vp, const wchar_t *joined_items, uint32_t len, int32_t selected_idx) {
+    if (!vp) return;
+    vp->comp_item_count = 0;
+    vp->comp_selected = 0;
+    if (joined_items && len > 0) {
+        uint32_t pos = 0;
+        while (pos < len && vp->comp_item_count < 8) {
+            uint32_t start = pos;
+            while (pos < len && joined_items[pos] != L'\n') ++pos;
+            uint32_t n = pos - start;
+            if (n > 0) {
+                if (n > 127) n = 127;
+                memcpy(vp->comp_items[vp->comp_item_count], joined_items + start, sizeof(wchar_t) * n);
+                vp->comp_items[vp->comp_item_count][n] = 0;
+                vp->comp_item_count++;
+            }
+            if (pos < len && joined_items[pos] == L'\n') ++pos;
+        }
+        if (vp->comp_item_count > 0) {
+            if (selected_idx < 0) selected_idx = 0;
+            if ((uint32_t)selected_idx >= vp->comp_item_count) selected_idx = (int32_t)(vp->comp_item_count - 1);
+            vp->comp_selected = selected_idx;
+        }
+    }
+    vp->back_dirty = 1;
+    if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
+}
+
+int32_t np_vp_line_guides_fold_ffi(uint64_t handle, uint64_t line_index, uint32_t indent_guides, int32_t fold_marker) {
+    return np_vp_set_line_guides_fold((NpViewport *)(uintptr_t)handle, line_index, indent_guides, fold_marker);
+}
+
+void np_vp_completions_ffi(uint64_t handle, const uint16_t *joined_items, size_t len, int32_t selected_idx) {
+    np_vp_set_completions((NpViewport *)(uintptr_t)handle, (const wchar_t *)joined_items, (uint32_t)len, selected_idx);
 }
 
 void np_vp_chrome_ffi(uint64_t handle, int32_t show_line_numbers, int32_t highlight_current_line, uint64_t total_lines) {

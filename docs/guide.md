@@ -18,6 +18,11 @@ Edited notes come from the old backups. If the original file is missing, has cha
 | Add the next occurrence or select all occurrences | Ctrl+D, Alt+F3 |
 | Add caret above or below | Ctrl+Alt+Up, Ctrl+Alt+Down |
 | Select line or split selection into lines | Ctrl+L, Ctrl+Shift+L |
+| Move selected lines up or down | Alt+Up, Alt+Down |
+| Duplicate selected lines up or down | Shift+Alt+Up, Shift+Alt+Down |
+| Word completion | Ctrl+Space |
+| Toggle fold, fold all or unfold all | Ctrl+Shift+[, Ctrl+Alt+[, Ctrl+Shift+] |
+| Command palette or quick switch tab | Ctrl+Shift+P, Ctrl+P |
 | Find or replace | Ctrl+F, Ctrl+H |
 | Next or previous match | F3, Shift+F3 |
 | Go to line | Ctrl+G |
@@ -49,11 +54,19 @@ One window holds all tabs. Launching the app with more file paths opens those fi
 
 Ctrl+F or **Find** in the top strip opens one row above the status bar with both the Find and Replace fields. Narrow windows use two rows. Ctrl+H starts in the Replace field when a selection has filled in the search. Literal matches are highlighted and counted as you type. Enter goes to the next match, Shift+Enter to the previous one and Esc closes the panel.
 
-- **Aa** (Alt+C) matches case and **" "** (Alt+W) matches whole words.
+- **Aa** (Alt+C) matches case, **" "** (Alt+W) matches whole words, and **.\*** (Alt+R, Blood engine) enables regular expressions (literal search remains the default).
 - **↑↓** continues from the other end of the text. Turn it off to stop at the last match.
 - **Find All** (Alt+Enter) makes the matches editable together. The button needs a window at least 900 pixels wide.
 
-Counts stop at 100,000 matches and then show a plus sign.
+Regular-expression replacement supports `$0` / `$&` (full match), `$1`–`$9` (capture groups), `$$`, `\n`, and `\t`, and **Replace All** undoes in one step. Regex execution enforces a bounded NFA step limit so pathological patterns report cleanly without freezing the window. Counts stop at 100,000 matches and then show a plus sign.
+
+## Code editing and navigation
+
+- **Command palette** (`Ctrl+Shift+P`) searches all menu commands, displays shortcuts, respects disabled commands, and returns focus to the editor on Escape. **Quick switch tab** (`Ctrl+P`) filters open tabs by name or path (including untitled drafts), disambiguates duplicate filenames using parent paths, and cancels without changing the active tab or caret.
+- **Auto-close brackets and quotes** (`()`, `[]`, `{}`, `""`, `''`, `` `` ``) wrap selected text, skip an existing paired closer, delete empty pairs together on Backspace, and leave active IME composition untouched.
+- **Indentation guides and folding** draw tab-stop guides (4 columns) and clickable fold chevrons in the gutter. Folding is view-only and never modifies saved text or draft checkpoints; Find and Go to Line automatically reveal hidden folded matches.
+- **Word completion** (`Ctrl+Space`) suggests matching words from a bounded window around the caret, suppresses suggestions during IME composition, accepts on Enter or Tab in one undoable edit, and dismisses on Esc without changing text.
+- Blood-only code editing commands (`Alt+Up/Down`, `Shift+Alt+Up/Down`, `Ctrl+Space`, folding, and regex search) remain disabled in the `--richedit` fallback.
 
 Alt+click adds or removes carets. Alt+Shift+drag makes a column. Type, delete, cut, copy or paste across the selections. A paste with one line per selection distributes the lines. Press Esc to return to one caret. Undo reverts a combined edit in one step.
 

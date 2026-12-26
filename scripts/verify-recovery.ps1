@@ -311,6 +311,49 @@ try {
     }
     Write-Host "[PASS] Scenario 3 (after checkpoint): matched 3-tab sustained checkpoint in Blood & RichEdit"
 
+    # -------------------------------------------------------------------------
+    # Scenario 4 (Phase 12): Folded + edited document forced-exit recovery
+    # Open a multi-block indented file, fold block 0 (cmd 145), duplicate line
+    # (cmd 143) and edit, wait for checkpoint, force-kill, reopen in both
+    # Blood and --richedit, and compare the FULL text including folded lines!
+    # -------------------------------------------------------------------------
+    $p4 = Join-Path $work 's4-folded'
+    $s4Path = Join-Path $p4 'NotepadBlood\session.json'
+    New-Item -ItemType Directory -Path $p4 | Out-Null
+    $foldFile = Join-Path $p4 'folded.ts'
+    $foldContent = @(
+        'export function outer() {'
+        '    const secret = "Hội An 📝";'
+        '    return secret;'
+        '}'
+        'export const after = 1;'
+    ) -join "`r`n"
+    [IO.File]::WriteAllText($foldFile, $foldContent, [Text.UTF8Encoding]::new($false))
+    $app4 = Start-Editor -profileRoot $p4 -ArgList @($foldFile)
+    try {
+        Send-Cmd $app4.frame 145 # Fold block at line 0 (hides lines 1..2)
+        Send-Text $app4.edit '// '
+        $cp4 = Wait-Checkpoint $s4Path { param($s) @($s.tabs).Count -eq 1 -and $s.tabs[0].dirty -and $s.tabs[0].text.StartsWith('// export function outer()') }
+        $exp4Text = [string]$cp4.tabs[0].text
+        if (!$exp4Text.Contains('const secret = "Hội An 📝";')) {
+            throw 'Folded hidden text missing from checkpoint!'
+        }
+        $app4.proc.Kill()
+        $app4.proc.WaitForExit()
+    } finally {
+        if (!$app4.proc.HasExited) { $app4.proc.Kill() }
+        $app4.proc.Dispose()
+    }
+    $re4 = Verify-ReopenBothBackends -profileRoot $p4 -sessionPath $s4Path -ExpectedTexts @($exp4Text) -ExpectedActive 0
+    $results.scenarios += [ordered]@{
+        name = 'forced-exit-folded-document'
+        last_checkpoint_tabs = @($exp4Text)
+        recovered_matches_checkpoint = $true
+        blood_recovered = $re4.blood_tabs
+        richedit_recovered = $re4.richedit_tabs
+    }
+    Write-Host "[PASS] Scenario 4 (folded + edited): full text including hidden folded lines recovered identically in Blood & RichEdit"
+
     $results | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $logPath -Encoding utf8
     Write-Host "All Phase 11 P0 recovery scenarios passed (seed=$Seed). Evidence: $logPath"
 } finally {

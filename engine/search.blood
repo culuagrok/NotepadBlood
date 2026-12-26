@@ -2,16 +2,31 @@ namespace engine
 
 const SEARCH_WINDOW_BYTES: u64 = 65536u64
 
-/// Options controlling literal document search and replacement.
+/// Options controlling literal or regular-expression document search and replacement.
+/// Literal search (`use_regex: false`) is the default.
 @derive(Copy, Eq, Show)
 pub struct SearchOptions {
     pub case_sensitive: bool = false
     pub whole_word: bool = false
     pub wrap_around: bool = true
+    pub use_regex: bool = false
 }
 
 pub fn SearchOptions.default() -> SearchOptions {
-    SearchOptions { case_sensitive: false, whole_word: false, wrap_around: true }
+    SearchOptions { case_sensitive: false, whole_word: false, wrap_around: true, use_regex: false }
+}
+
+/// Validate a search pattern (returns `.Some(err_message)` for invalid regex syntax; `.None` when valid or literal).
+pub fn validate_search_query(needle: str, opts: SearchOptions) -> Option<str> {
+    if !opts.use_regex || needle.is_empty() { return .None }
+    match try Regex.compile(needle, opts.case_sensitive) {
+        .Ok(_) => .None
+        .Err(err) => match err {
+            .InvalidSyntax { message, .. } => .Some(message)
+            .PatternTooComplex => .Some("Regex too complex")
+            .StepBudgetExceeded => .Some("Regex timed out")
+        }
+    }
 }
 
 /// Half-open UTF-8 byte range `[start, end)` of a search match in `Buffer`.
@@ -220,19 +235,130 @@ priv fn scan_matches(
     out
 }
 
+/// Bounded regex scan across `[range_start, range_end)` in `b`.
+/// Returns `(matches, budget_exceeded)`. Invalid regex returns empty hits cleanly.
+priv fn scan_regex_matches(
+    b: Buffer,
+    range_start: u64,
+    range_end: u64,
+    pattern: str,
+    opts: SearchOptions,
+    max_hits: u64,
+) -> (Vec<RegexMatch>, bool) fails { BufferError } {
+    let out = Vec.new<RegexMatch>()
+    if pattern.is_empty() || range_start > range_end { return (move out, false) }
+    let compiled = try Regex.compile(pattern, opts.case_sensitive)
+    let .Ok(re) = move compiled else { return (move out, false) }
+
+    let total = b.byte_len()
+    if range_end > total {
+        fail BufferError.InvalidRange { start: range_start, end: range_end, len: total }
+    }
+    let remaining_steps = REGEX_MAX_STEPS_PER_SCAN
+    let budget_hit = false
+
+    // For single-line patterns scan line-by-line (zero full-doc copy); for multiline patterns use bounded 64 KiB windows.
+    if !re.multiline_possible {
+        let s_line = b.byte_to_line_col(ByteOffset.new(range_start))?.line
+        let e_line = b.byte_to_line_col(ByteOffset.new(range_end))?.line
+        for l in s_line..=e_line {
+            let lr = b.line_byte_range(l)?
+            let lo = std.num.max(lr.start.value, range_start)
+            let hi = std.num.min(lr.end.value, range_end)
+            if hi < lo { continue }
+            let seg = b.slice(lo, hi)?
+            match try re.find_all_str(seg, mut remaining_steps) {
+                .Ok(hits) => {
+                    for m in move hits {
+                        let abs_s = lo + m.start
+                        let abs_e = lo + m.end
+                        if opts.whole_word && !is_whole_word_match(b, abs_s, abs_e) { continue }
+                        let abs_caps = Vec.with_capacity<Option<SearchMatch>>(m.captures.len())
+                        for c in m.captures {
+                            match c {
+                                .Some(cm) => abs_caps.push(.Some(SearchMatch { start: lo + cm.start, end: lo + cm.end }))
+                                .None => abs_caps.push(.None)
+                            }
+                        }
+                        out.push(RegexMatch { start: abs_s, end: abs_e, captures: move abs_caps })
+                        if max_hits > 0u64 && out.len() >= max_hits { return (move out, false) }
+                    }
+                }
+                .Err(_) => {
+                    budget_hit = true
+                    break
+                }
+            }
+        }
+        return (move out, budget_hit)
+    }
+
+    // Multiline regex: scan bounded slices (up to 64 KiB per chunk).
+    let cursor = range_start
+    while cursor <= range_end {
+        let win_end = if range_end - cursor > SEARCH_WINDOW_BYTES { cursor + SEARCH_WINDOW_BYTES } else { range_end }
+        while win_end < range_end && !b.is_char_boundary(win_end) { win_end -= 1u64 }
+        if win_end < cursor { win_end = range_end }
+        let seg = b.slice(cursor, win_end)?
+        match try re.find_all_str(seg, mut remaining_steps) {
+            .Ok(hits) => {
+                for m in move hits {
+                    let abs_s = cursor + m.start
+                    let abs_e = cursor + m.end
+                    if opts.whole_word && !is_whole_word_match(b, abs_s, abs_e) { continue }
+                    let abs_caps = Vec.with_capacity<Option<SearchMatch>>(m.captures.len())
+                    for c in m.captures {
+                        match c {
+                            .Some(cm) => abs_caps.push(.Some(SearchMatch { start: cursor + cm.start, end: cursor + cm.end }))
+                            .None => abs_caps.push(.None)
+                        }
+                    }
+                    out.push(RegexMatch { start: abs_s, end: abs_e, captures: move abs_caps })
+                    if max_hits > 0u64 && out.len() >= max_hits { return (move out, false) }
+                }
+            }
+            .Err(_) => {
+                budget_hit = true
+                break
+            }
+        }
+        if win_end >= range_end { break }
+        cursor = win_end
+    }
+    (move out, budget_hit)
+}
+
 /// Return the displayed count and 1-based selected match without storing hit ranges.
 /// A count of 100001 indicates that the display limit was exceeded.
 pub fn search_counts(b: Buffer, needle: str, opts: SearchOptions, sel: Selection) -> (u64, u64) fails { BufferError } {
+    if opts.use_regex {
+        let (hits, _) = scan_regex_matches(b, 0u64, b.byte_len(), needle, opts, 100001u64)?
+        let selected = SearchMatch { start: sel.start(), end: sel.end() }
+        let cur = 0u64
+        for idx in 0u64..hits.len() {
+            if hits[idx].start == selected.start && hits[idx].end == selected.end {
+                cur = idx + 1u64
+                break
+            }
+        }
+        return (hits.len(), cur)
+    }
     let selected = SearchMatch { start: sel.start(), end: sel.end() }
     let result = scan_matches(.Count { selected: selected }, b, 0u64, b.byte_len(), needle, opts)?
     (result.count, result.current)
 }
 
 pub fn find_all_in_range(b: Buffer, range_start: u64, range_end: u64, needle: str, opts: SearchOptions) -> Vec<SearchMatch> fails { BufferError } {
+    if opts.use_regex {
+        let (rhits, _) = scan_regex_matches(b, range_start, range_end, needle, opts, 100001u64)?
+        let out = Vec.with_capacity<SearchMatch>(rhits.len())
+        for m in rhits { out.push(SearchMatch { start: m.start, end: m.end }) }
+        return out
+    }
     scan_matches(.All, b, range_start, range_end, needle, opts)?.hits
 }
 
-/// Find all non-overlapping literal matches in the entire buffer.
+/// Find all non-overlapping matches in the entire buffer.
 pub fn find_all(b: Buffer, needle: str, opts: SearchOptions) -> Vec<SearchMatch> fails { BufferError } {
     find_all_in_range(b, 0u64, b.byte_len(), needle, opts)?
 }
@@ -243,11 +369,24 @@ pub fn find_matches_in_line(b: Buffer, line: u64, needle: str, opts: SearchOptio
     find_all_in_range(b, r.start.value, r.end.value, needle, opts)?
 }
 
-/// Find the next literal match at or after `from_offset` (wrapping to 0 if `opts.wrap_around`).
+/// Find the next match at or after `from_offset` (wrapping to 0 if `opts.wrap_around`).
 pub fn find_next_match(b: Buffer, needle: str, from_offset: u64, opts: SearchOptions) -> Option<SearchMatch> fails { BufferError } {
     let total = b.byte_len()
     let clamped = if from_offset > total { total } else { from_offset }
     let start = snap_to_grapheme_boundary(b, clamped)
+    if opts.use_regex {
+        let (after, _) = scan_regex_matches(b, start, total, needle, opts, 1u64)?
+        if !after.is_empty() {
+            return .Some(SearchMatch { start: after[0u64].start, end: after[0u64].end })
+        }
+        if opts.wrap_around && start > 0u64 {
+            let (before, _) = scan_regex_matches(b, 0u64, total, needle, opts, 1u64)?
+            if !before.is_empty() {
+                return .Some(SearchMatch { start: before[0u64].start, end: before[0u64].end })
+            }
+        }
+        return .None
+    }
     let after = scan_matches(.First, b, start, total, needle, opts)?.hits
     if !after.is_empty() {
         return .Some(after[0u64])
@@ -261,11 +400,26 @@ pub fn find_next_match(b: Buffer, needle: str, from_offset: u64, opts: SearchOpt
     .None
 }
 
-/// Find the previous literal match ending at or before `before_offset` (wrapping to EOF if `opts.wrap_around`).
+/// Find the previous match ending at or before `before_offset` (wrapping to EOF if `opts.wrap_around`).
 pub fn find_prev_match(b: Buffer, needle: str, before_offset: u64, opts: SearchOptions) -> Option<SearchMatch> fails { BufferError } {
     let total = b.byte_len()
     let clamped = if before_offset > total { total } else { before_offset }
     let stop = floor_boundary_in_buffer(b, clamped)
+    if opts.use_regex {
+        let (before, _) = scan_regex_matches(b, 0u64, stop, needle, opts, 100001u64)?
+        if !before.is_empty() {
+            let last = before[before.len() - 1u64]
+            return .Some(SearchMatch { start: last.start, end: last.end })
+        }
+        if opts.wrap_around && stop < total {
+            let (all, _) = scan_regex_matches(b, 0u64, total, needle, opts, 100001u64)?
+            if !all.is_empty() {
+                let last = all[all.len() - 1u64]
+                return .Some(SearchMatch { start: last.start, end: last.end })
+            }
+        }
+        return .None
+    }
     let before = scan_matches(.Last, b, 0u64, stop, needle, opts)?.hits
     if !before.is_empty() { return .Some(before[0u64]) }
     if opts.wrap_around && stop < total {
@@ -279,21 +433,40 @@ pub fn find_prev_match(b: Buffer, needle: str, before_offset: u64, opts: SearchO
 // Editor Search, Replace, Replace All (single-step undo), and Go to Line
 // ---------------------------------------------------------------------------
 
-/// Find the next literal match from the primary selection end and select it.
+/// Find the next match from the primary selection end and select it.
+/// Advances past a zero-length match at the caret so repeated Find Next makes progress.
 pub fn Editor.find_next(mut e: Editor, needle: str, opts: SearchOptions) -> Option<SearchMatch> fails { EditError } {
     if e.is_composing() { e.ime_cancel()? }
-    let from = e.primary_selection().end()
+    let prim = e.primary_selection()
+    let from = prim.end()
     let found = try { find_next_match(e.buffer(), needle, from, opts)? } catch { err => fail EditError.Buffer { err: err } }
+    // If regex produced a zero-length match right at the current caret, step past 1 scalar.
+    if opts.use_regex && prim.is_empty() && found is .Some(m0) && m0.start == prim.head && m0.end == prim.head {
+        let next_pos = if prim.head < e.byte_len() {
+            (try next_grapheme_offset(e.buffer(), prim.head)).ok() ?? e.byte_len()
+        } else { 0u64 }
+        if next_pos > prim.head {
+            found = try { find_next_match(e.buffer(), needle, next_pos, opts)? } catch { err => fail EditError.Buffer { err: err } }
+        } else if opts.wrap_around {
+            found = try { find_next_match(e.buffer(), needle, 0u64, opts)? } catch { err => fail EditError.Buffer { err: err } }
+        } else {
+            found = .None
+        }
+    }
     if found is .Some(m) {
         e.set_selections(SelectionSet.single(Selection.new(m.start, m.end)))?
     }
     found
 }
 
-/// Find the previous literal match before the primary selection start and select it.
+/// Find the previous match before the primary selection start and select it.
 pub fn Editor.find_prev(mut e: Editor, needle: str, opts: SearchOptions) -> Option<SearchMatch> fails { EditError } {
     if e.is_composing() { e.ime_cancel()? }
-    let before = e.primary_selection().start()
+    let prim = e.primary_selection()
+    let before = prim.start()
+    if opts.use_regex && prim.is_empty() && before > 0u64 {
+        before = (try prev_grapheme_offset(e.buffer(), before)).ok() ?? 0u64
+    }
     let found = try { find_prev_match(e.buffer(), needle, before, opts)? } catch { err => fail EditError.Buffer { err: err } }
     if found is .Some(m) {
         e.set_selections(SelectionSet.single(Selection.new(m.start, m.end)))?
@@ -301,11 +474,41 @@ pub fn Editor.find_prev(mut e: Editor, needle: str, opts: SearchOptions) -> Opti
     found
 }
 
-/// Replace the currently selected match with `replacement` (if it matches `needle`) and advance to the next match;
-/// otherwise select the next match without modifying text. Returns `true` if a replacement occurred.
+/// Replace the currently selected match with `replacement` (expanding capture groups when `opts.use_regex`)
+/// and advance to the next match; otherwise select the next match without modifying text.
 pub fn Editor.replace_next(mut e: Editor, needle: str, replacement: str, opts: SearchOptions) -> bool fails { EditError } {
     if e.is_composing() { e.ime_cancel()? }
+    if needle.is_empty() { return false }
     let prim = e.primary_selection()
+
+    if opts.use_regex {
+        let compiled = try Regex.compile(needle, opts.case_sensitive)
+        let .Ok(re) = move compiled else { return false }
+        let cur = try { e.buffer().slice(prim.start(), prim.end())? } catch { err => fail EditError.Buffer { err: err } }
+        let rem = REGEX_MAX_STEPS_PER_MATCH
+        let matched = (try re.match_at(cur, 0u64, mut rem)).ok() ?? .None
+        let expanded: Option<str> = match move matched {
+            .Some(m) if m.start == 0u64 && m.end == cur.len() && (!opts.whole_word || is_whole_word_match(e.buffer(), prim.start(), prim.end())) => {
+                .Some(expand_regex_replacement(replacement, cur, m))
+            }
+            _ => .None
+        }
+        if move expanded is .Some(repl_text) {
+            e.break_undo_group()
+            e.apply_transaction(Transaction {
+                base_revision: .Some(e.revision()),
+                edits: [EditSpec.replace(prim.start(), prim.end(), move repl_text)],
+                selection_after: .None,
+                group: .Isolated,
+            })?
+            e.break_undo_group()
+            let _ = e.find_next(needle, opts)?
+            return true
+        }
+        let _ = e.find_next(needle, opts)?
+        return false
+    }
+
     let clean_needle = normalize_lf(needle.clone())
     if clean_needle.is_empty() { return false }
 
@@ -338,9 +541,38 @@ pub fn Editor.replace_next(mut e: Editor, needle: str, replacement: str, opts: S
 }
 
 /// Replace ALL non-overlapping matches of `needle` with `replacement` in ONE atomic undoable transaction.
-/// Returns the number of replaced occurrences.
+/// Supports capture substitutions (`$0`, `$1`..`$9`, `$$`) when `opts.use_regex` is true.
 pub fn Editor.replace_all(mut e: Editor, needle: str, replacement: str, opts: SearchOptions) -> u64 fails { EditError } {
     if e.is_composing() { e.ime_cancel()? }
+    if opts.use_regex {
+        let (rhits, _) = try { scan_regex_matches(e.buffer(), 0u64, e.byte_len(), needle, opts, 100001u64)? } catch { err => fail EditError.Buffer { err: err } }
+        if rhits.is_empty() { return 0u64 }
+        let count = rhits.len()
+        let edits = Vec.with_capacity<EditSpec>(count)
+        for m in move rhits {
+            let slice = try { e.buffer().slice(m.start, m.end)? } catch { err => fail EditError.Buffer { err: err } }
+            let rel_caps = Vec.with_capacity<Option<SearchMatch>>(m.captures.len())
+            for c in m.captures {
+                match c {
+                    .Some(cm) => rel_caps.push(.Some(SearchMatch { start: cm.start - m.start, end: cm.end - m.start }))
+                    .None => rel_caps.push(.None)
+                }
+            }
+            let rel_m = RegexMatch { start: 0u64, end: slice.len(), captures: move rel_caps }
+            let expanded = expand_regex_replacement(replacement, slice, rel_m)
+            edits.push(EditSpec.replace(m.start, m.end, move expanded))
+        }
+        e.break_undo_group()
+        e.apply_transaction(Transaction {
+            base_revision: .Some(e.revision()),
+            edits: move edits,
+            selection_after: .None,
+            group: .Isolated,
+        })?
+        e.break_undo_group()
+        return count
+    }
+
     let matches = try { find_all(e.buffer(), needle, opts)? } catch { err => fail EditError.Buffer { err: err } }
     if matches.is_empty() { return 0u64 }
 

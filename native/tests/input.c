@@ -274,6 +274,37 @@ static void verify_uia_screen_reader_access(NpViewport *vp, HWND hwnd) {
     prov->lpVtbl->Release(prov);
 }
 
+static void verify_fold_click_and_completion_keys(NpViewport *vp, HWND hwnd) {
+    np_vp_clear_input(vp);
+    np_vp_set_chrome_options(vp, 1, 1, 10);
+    assert(np_vp_set_line_guides_fold(vp, 0, 0, 1));
+    // Click inside gutter on line 0 -> emits NP_IN_TOGGLE_FOLD for line 0!
+    SendMessageW(hwnd, WM_LBUTTONDOWN, MK_LBUTTON, MAKELPARAM(8, 12));
+    SendMessageW(hwnd, WM_LBUTTONUP, 0, MAKELPARAM(8, 12));
+    NpInputEvent ev;
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_TOGGLE_FOLD && ev.line_index == 0);
+
+    // Completion popup keyboard routing + IME suppression.
+    const wchar_t *items = L"alpha\nbeta";
+    np_vp_set_completions(vp, items, (uint32_t)wcslen(items), 0);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_DOWN, 0);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_UP, 0);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_TAB, 0);
+    SendMessageW(hwnd, WM_KEYDOWN, VK_ESCAPE, 0);
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_COMPLETE_MOVE && ev.motion == 1);
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_COMPLETE_MOVE && ev.motion == 0);
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_COMPLETE_ACCEPT);
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_COMPLETE_DISMISS);
+
+    // Starting IME composition automatically dismisses open completions!
+    SendMessageW(hwnd, WM_IME_STARTCOMPOSITION, 0, 0);
+    SendMessageW(hwnd, WM_IME_ENDCOMPOSITION, 0, 0);
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_COMPLETE_DISMISS);
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_IME_START);
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_IME_CANCEL);
+    np_vp_set_completions(vp, NULL, 0, 0);
+}
+
 int main(void) {
     CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
 
@@ -303,10 +334,11 @@ int main(void) {
     // Explicit opt-in only. This smoke check replaces the system clipboard.
     if (GetEnvironmentVariableW(L"NP_TEST_SYSTEM_CLIPBOARD", NULL, 0)) verify_clipboard_unicode(child);
     verify_uia_screen_reader_access(vp, child);
+    verify_fold_click_and_completion_keys(vp, child);
 
     np_vp_destroy(vp);
     DestroyWindow(parent);
     CoUninitialize();
-    puts("Phase 4 input, Vietnamese/surrogate WM_CHAR, mouse, IME and UIA accessibility passed");
+    puts("Phase 4 & 12 input, Vietnamese/surrogate WM_CHAR, mouse, IME, fold click, completion keys and UIA passed");
     return 0;
 }

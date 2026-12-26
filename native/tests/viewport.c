@@ -552,6 +552,50 @@ static void verify_incremental_matches_full_redraw(void) {
     DestroyWindow(parent);
 }
 
+static void verify_indent_guides_folds_and_completion_popup(void) {
+    const uint32_t W = 420, H = 160;
+    const wchar_t *l0 = L"fn demo() {";
+    const wchar_t *l1 = L"        return calc";
+    NpLineInput lines[2] = {
+        { 0, l0, (uint32_t)wcslen(l0), NULL, 0, NULL, 0, -1 },
+        { 1, l1, (uint32_t)wcslen(l1), NULL, 0, NULL, 0, 19 },
+    };
+    NpViewport *vp = np_vp_create(1);
+    assert(vp != NULL);
+    np_vp_set_style(vp, L"Consolas", 12.0f, 100, 96, 1, 0);
+    np_vp_set_chrome_options(vp, 1, 1, 20);
+    np_vp_set_viewport_size(vp, W, H);
+    assert(np_vp_set_lines(vp, 1, lines, 2));
+    np_vp_set_active_caret(vp, 1, 19);
+
+    uint32_t *plain_px = (uint32_t *)calloc((size_t)W * H, sizeof(uint32_t));
+    uint32_t *guided_px = (uint32_t *)calloc((size_t)W * H, sizeof(uint32_t));
+    uint32_t *popup_px = (uint32_t *)calloc((size_t)W * H, sizeof(uint32_t));
+    assert(plain_px && guided_px && popup_px);
+
+    assert(np_vp_render_to_dib(vp, plain_px, W, H));
+    assert(np_vp_set_line_guides_fold(vp, 0, 0, 2)); // collapsed fold marker + ellipsis badge
+    assert(np_vp_set_line_guides_fold(vp, 1, 2, 0)); // 2 indentation guide bars
+    assert(np_vp_render_to_dib(vp, guided_px, W, H));
+
+    int diff_gf = 0;
+    for (size_t i = 0; i < (size_t)W * H; ++i) if (plain_px[i] != guided_px[i]) diff_gf++;
+    assert(diff_gf > 80);
+
+    // Render completion popup overlay and verify visible pixels change!
+    const wchar_t *items = L"calculateTax\ncalculateTotal";
+    np_vp_set_completions(vp, items, (uint32_t)wcslen(items), 0);
+    assert(np_vp_render_to_dib(vp, popup_px, W, H));
+    int diff_pop = 0;
+    for (size_t i = 0; i < (size_t)W * H; ++i) if (guided_px[i] != popup_px[i]) diff_pop++;
+    assert(diff_pop > 500);
+
+    free(plain_px);
+    free(guided_px);
+    free(popup_px);
+    np_vp_destroy(vp);
+}
+
 int main(void) {
     verify_evicted_layout_reapplies_colors();
     verify_themes_colors_and_dpi();
@@ -561,6 +605,7 @@ int main(void) {
     verify_gutter_current_line_brackets_and_wrapped_carets();
     verify_mixed_script_zoom_levels();
     verify_incremental_matches_full_redraw();
+    verify_indent_guides_folds_and_completion_popup();
     puts("DirectWrite/Direct2D viewport glyphs, colors, themes, DPI, wrap, zoom, scroll and hit testing passed");
     return 0;
 }

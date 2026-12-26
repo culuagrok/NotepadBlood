@@ -1,0 +1,744 @@
+namespace engine
+
+/// Maximum capture groups supported (`$0` full match + `$1`..`$9`).
+pub const REGEX_MAX_GROUPS: u64 = 10u64
+
+/// Maximum NFA execution steps per match attempt to guarantee UI responsiveness against ReDoS.
+pub const REGEX_MAX_STEPS_PER_MATCH: u64 = 50000u64
+
+/// Maximum total NFA execution steps across an entire document scan.
+pub const REGEX_MAX_STEPS_PER_SCAN: u64 = 1000000u64
+
+/// Maximum compiled bytecode instructions per expression.
+const REGEX_MAX_INSTS: u64 = 2048u64
+
+/// Regex compilation or bounded-execution errors.
+@derive(Eq, Show)
+pub enum RegexError {
+    InvalidSyntax { message: str, at: u64 }
+    PatternTooComplex
+    StepBudgetExceeded
+}
+
+/// Byte span of one regex match plus optional capture groups `0..10` (`captures[0]` is the full match).
+@derive(Eq, Show)
+pub struct RegexMatch {
+    pub start: u64
+    pub end: u64
+    pub captures: Vec<Option<SearchMatch>>
+}
+
+@derive(Copy, Eq)
+priv enum AnchorKind {
+    LineStart
+    LineEnd
+    WordBoundary
+    NonWordBoundary
+}
+
+@derive(Copy, Eq)
+priv struct CharRange {
+    lo: u32
+    hi: u32
+}
+
+priv struct CharClass {
+    negated: bool
+    ranges: Vec<CharRange>
+    digits: bool
+    words: bool
+    spaces: bool
+    non_digits: bool
+    non_words: bool
+    non_spaces: bool
+}
+
+@derive(Copy, Eq)
+priv enum Inst {
+    Lit { ch: u32 }
+    Any
+    Class { idx: u64 }
+    Anchor { kind: AnchorKind }
+    Split { a: u64, b: u64 }
+    Jump { target: u64 }
+    Save { slot: u64 }
+    Match
+}
+
+/// Compiled bounded regular expression (zero external dependencies, full UTF-8 scalar semantics).
+pub struct Regex {
+    priv insts: Vec<Inst>
+    priv classes: Vec<CharClass>
+    priv group_count: u64
+    priv case_sensitive: bool
+    pub multiline_possible: bool
+}
+
+priv struct Parser {
+    src: str
+    raw: [u8]
+    pos: u64
+    insts: Vec<Inst>
+    classes: Vec<CharClass>
+    group_count: u64
+    case_sensitive: bool
+    multiline_possible: bool
+}
+
+priv fn is_regex_word_char(c: std.text.Char) -> bool {
+    c == 95u32 || std.text.is_alphanumeric(c)
+}
+
+priv fn is_regex_space_char(c: u32) -> bool {
+    c == 32u32 || c == 9u32 || c == 10u32 || c == 13u32 || c == 11u32 || c == 12u32
+}
+
+priv fn is_regex_digit_char(c: u32) -> bool {
+    c >= 48u32 && c <= 57u32
+}
+
+priv fn fold_u32(c: u32) -> u32 {
+    if std.text.Char.check(c) is .Some(sc) { std.text.fold_char(sc) } else { c }
+}
+
+priv fn class_matches(cls: CharClass, ch: std.text.Char, case_sensitive: bool) -> bool {
+    let hit = false
+    if cls.digits && is_regex_digit_char(ch) { hit = true }
+    if !hit && cls.non_digits && !is_regex_digit_char(ch) { hit = true }
+    if !hit && cls.words && is_regex_word_char(ch) { hit = true }
+    if !hit && cls.non_words && !is_regex_word_char(ch) { hit = true }
+    if !hit && cls.spaces && is_regex_space_char(ch) { hit = true }
+    if !hit && cls.non_spaces && !is_regex_space_char(ch) { hit = true }
+    if !hit {
+        let fc = if case_sensitive { ch } else { std.text.fold_char(ch) }
+        for r in cls.ranges {
+            if case_sensitive {
+                if ch >= r.lo && ch <= r.hi { hit = true; break }
+            } else {
+                let flo = fold_u32(r.lo)
+                let fhi = fold_u32(r.hi)
+                if (ch >= r.lo && ch <= r.hi) || (fc >= flo && fc <= fhi) {
+                    hit = true
+                    break
+                }
+            }
+        }
+    }
+    if cls.negated { !hit } else { hit }
+}
+
+priv fn Parser.emit(mut p: Parser, inst: Inst) -> u64 fails { RegexError } {
+    if p.insts.len() >= REGEX_MAX_INSTS { fail RegexError.PatternTooComplex }
+    let idx = p.insts.len()
+    p.insts.push(inst)
+    idx
+}
+
+priv fn Parser.peek_byte(p: Parser) -> Option<u8> {
+    if p.pos < p.raw.len() { .Some(p.raw[p.pos]) } else { .None }
+}
+
+priv fn Parser.next_scalar(mut p: Parser) -> Option<u32> {
+    if p.pos >= p.raw.len() { return .None }
+    let dec = std.text.decode_char(p.src, p.pos)
+    p.pos += dec.len
+    .Some(dec.c)
+}
+
+priv fn Parser.add_class(mut p: Parser, move cls: CharClass) -> u64 {
+    let idx = p.classes.len()
+    p.classes.push(move cls)
+    idx
+}
+
+priv fn make_shorthand_class(code: u8) -> Option<CharClass> {
+    let empty = CharClass {
+        negated: false, ranges: Vec.new<CharRange>(),
+        digits: false, words: false, spaces: false,
+        non_digits: false, non_words: false, non_spaces: false,
+    }
+    match code {
+        100u8 => { empty.digits = true; .Some(move empty) }     // \d
+        68u8  => { empty.non_digits = true; .Some(move empty) } // \D
+        119u8 => { empty.words = true; .Some(move empty) }      // \w
+        87u8  => { empty.non_words = true; .Some(move empty) }  // \W
+        115u8 => { empty.spaces = true; .Some(move empty) }     // \s
+        83u8  => { empty.non_spaces = true; .Some(move empty) } // \S
+        _ => .None
+    }
+}
+
+priv fn Parser.parse_escape_char(mut p: Parser) -> u32 fails { RegexError } {
+    let at = p.pos
+    let .Some(ch) = p.next_scalar() else {
+        fail RegexError.InvalidSyntax { message: "trailing backslash", at: at }
+    }
+    match ch {
+        110u32 => { p.multiline_possible = true; 10u32 } // \n
+        114u32 => 13u32                                   // \r
+        116u32 => 9u32                                    // \t
+        _ => ch
+    }
+}
+
+priv fn Parser.parse_class(mut p: Parser) -> u64 fails { RegexError } {
+    let start_pos = p.pos
+    p.pos += 1u64 // consume '['
+    let cls = CharClass {
+        negated: false, ranges: Vec.new<CharRange>(),
+        digits: false, words: false, spaces: false,
+        non_digits: false, non_words: false, non_spaces: false,
+    }
+    if p.peek_byte() == .Some(94u8) { // '^'
+        cls.negated = true
+        p.multiline_possible = true
+        p.pos += 1u64
+    }
+    let first = true
+    let closed = false
+    while p.pos < p.raw.len() {
+        let b = p.raw[p.pos]
+        if b == 93u8 && !first { // ']'
+            p.pos += 1u64
+            closed = true
+            break
+        }
+        first = false
+        if b == 92u8 { // '\'
+            p.pos += 1u64
+            if p.pos >= p.raw.len() {
+                fail RegexError.InvalidSyntax { message: "unterminated character class", at: start_pos }
+            }
+            let esc = p.raw[p.pos]
+            if esc == 100u8 { cls.digits = true; p.pos += 1u64; continue }
+            if esc == 68u8  { cls.non_digits = true; p.multiline_possible = true; p.pos += 1u64; continue }
+            if esc == 119u8 { cls.words = true; p.pos += 1u64; continue }
+            if esc == 87u8  { cls.non_words = true; p.multiline_possible = true; p.pos += 1u64; continue }
+            if esc == 115u8 { cls.spaces = true; p.multiline_possible = true; p.pos += 1u64; continue }
+            if esc == 83u8  { cls.non_spaces = true; p.pos += 1u64; continue }
+            let c1 = p.parse_escape_char()?
+            if p.pos + 1u64 < p.raw.len() && p.raw[p.pos] == 45u8 && p.raw[p.pos + 1u64] != 93u8 {
+                p.pos += 1u64
+                let c2 = if p.peek_byte() == .Some(92u8) { p.pos += 1u64; p.parse_escape_char()? }
+                         else { p.next_scalar() ?? c1 }
+                if c2 < c1 { fail RegexError.InvalidSyntax { message: "invalid character range", at: p.pos } }
+                cls.ranges.push(CharRange { lo: c1, hi: c2 })
+            } else {
+                cls.ranges.push(CharRange { lo: c1, hi: c1 })
+            }
+            continue
+        }
+        let .Some(c1) = p.next_scalar() else { break }
+        if p.pos + 1u64 < p.raw.len() && p.raw[p.pos] == 45u8 && p.raw[p.pos + 1u64] != 93u8 {
+            p.pos += 1u64
+            let c2 = if p.peek_byte() == .Some(92u8) { p.pos += 1u64; p.parse_escape_char()? }
+                     else { p.next_scalar() ?? c1 }
+            if c2 < c1 { fail RegexError.InvalidSyntax { message: "invalid character range", at: p.pos } }
+            cls.ranges.push(CharRange { lo: c1, hi: c2 })
+        } else {
+            cls.ranges.push(CharRange { lo: c1, hi: c1 })
+        }
+    }
+    if !closed {
+        fail RegexError.InvalidSyntax { message: "unclosed character class", at: start_pos }
+    }
+    p.add_class(move cls)
+}
+
+priv fn Parser.parse_brace_quant(mut p: Parser) -> (u64, Option<u64>) fails { RegexError } {
+    let start = p.pos
+    p.pos += 1u64 // consume '{'
+    let min_v = 0u64
+    let has_min = false
+    while p.pos < p.raw.len() && p.raw[p.pos] >= 48u8 && p.raw[p.pos] <= 57u8 {
+        min_v = min_v * 10u64 + (p.raw[p.pos] - 48u8).to_u64()
+        if min_v > 64u64 { fail RegexError.PatternTooComplex }
+        has_min = true
+        p.pos += 1u64
+    }
+    if !has_min { fail RegexError.InvalidSyntax { message: "invalid quantifier", at: start } }
+    if p.peek_byte() == .Some(125u8) { // '}'
+        p.pos += 1u64
+        return (min_v, .Some(min_v))
+    }
+    if p.peek_byte() != .Some(44u8) { // ','
+        fail RegexError.InvalidSyntax { message: "expected ',' or '}' in quantifier", at: p.pos }
+    }
+    p.pos += 1u64
+    if p.peek_byte() == .Some(125u8) {
+        p.pos += 1u64
+        return (min_v, .None)
+    }
+    let max_v = 0u64
+    let has_max = false
+    while p.pos < p.raw.len() && p.raw[p.pos] >= 48u8 && p.raw[p.pos] <= 57u8 {
+        max_v = max_v * 10u64 + (p.raw[p.pos] - 48u8).to_u64()
+        if max_v > 64u64 { fail RegexError.PatternTooComplex }
+        has_max = true
+        p.pos += 1u64
+    }
+    if !has_max || p.peek_byte() != .Some(125u8) || max_v < min_v {
+        fail RegexError.InvalidSyntax { message: "invalid quantifier bounds", at: start }
+    }
+    p.pos += 1u64
+    (min_v, .Some(max_v))
+}
+
+priv fn clone_inst_slice(insts: [Inst], start: u64, end: u64, delta: i64) -> Vec<Inst> {
+    let out = Vec.with_capacity<Inst>(end - start)
+    for i in start..end {
+        let ins = match insts[i] {
+            .Split { a, b } => Inst.Split { a: (a.to_i64() + delta).to_u64(), b: (b.to_i64() + delta).to_u64() }
+            .Jump { target } => Inst.Jump { target: (target.to_i64() + delta).to_u64() }
+            other => other
+        }
+        out.push(ins)
+    }
+    out
+}
+
+priv fn Parser.parse_atom(mut p: Parser) -> bool fails { RegexError } {
+    let .Some(b) = p.peek_byte() else { return false }
+    if b == 41u8 || b == 124u8 { return false } // ')' or '|'
+    if b == 42u8 || b == 43u8 || b == 63u8 || b == 123u8 {
+        fail RegexError.InvalidSyntax { message: "nothing to repeat", at: p.pos }
+    }
+    let atom_start = p.insts.len()
+    let repeatable = true
+    if b == 40u8 { // '('
+        let open_pos = p.pos
+        p.pos += 1u64
+        let capturing = true
+        if p.pos + 1u64 < p.raw.len() && p.raw[p.pos] == 63u8 && p.raw[p.pos + 1u64] == 58u8 {
+            capturing = false
+            p.pos += 2u64
+        }
+        let g = 0u64
+        if capturing && p.group_count < REGEX_MAX_GROUPS {
+            g = p.group_count
+            p.group_count += 1u64
+            let _ = p.emit(.Save { slot: g * 2u64 })?
+        } else {
+            capturing = false
+        }
+        p.parse_alt()?
+        if p.peek_byte() != .Some(41u8) {
+            fail RegexError.InvalidSyntax { message: "unclosed group", at: open_pos }
+        }
+        p.pos += 1u64
+        if capturing {
+            let _ = p.emit(.Save { slot: g * 2u64 + 1u64 })?
+        }
+    } else if b == 91u8 { // '['
+        let idx = p.parse_class()?
+        let _ = p.emit(.Class { idx: idx })?
+    } else if b == 46u8 { // '.'
+        p.pos += 1u64
+        let _ = p.emit(.Any)?
+    } else if b == 94u8 { // '^'
+        p.pos += 1u64
+        repeatable = false
+        let _ = p.emit(.Anchor { kind: .LineStart })?
+    } else if b == 36u8 { // '$'
+        p.pos += 1u64
+        repeatable = false
+        let _ = p.emit(.Anchor { kind: .LineEnd })?
+    } else if b == 92u8 { // '\'
+        p.pos += 1u64
+        let .Some(esc) = p.peek_byte() else {
+            fail RegexError.InvalidSyntax { message: "trailing backslash", at: p.pos }
+        }
+        if esc == 98u8 { // \b
+            p.pos += 1u64
+            repeatable = false
+            let _ = p.emit(.Anchor { kind: .WordBoundary })?
+        } else if esc == 66u8 { // \B
+            p.pos += 1u64
+            repeatable = false
+            let _ = p.emit(.Anchor { kind: .NonWordBoundary })?
+        } else if make_shorthand_class(esc) is .Some(cls) {
+            if esc == 115u8 || esc == 68u8 || esc == 87u8 { p.multiline_possible = true }
+            p.pos += 1u64
+            let idx = p.add_class(move cls)
+            let _ = p.emit(.Class { idx: idx })?
+        } else {
+            let ch = p.parse_escape_char()?
+            let _ = p.emit(.Lit { ch: ch })?
+        }
+    } else {
+        let .Some(ch) = p.next_scalar() else { return false }
+        if ch == 10u32 { p.multiline_possible = true }
+        let _ = p.emit(.Lit { ch: ch })?
+    }
+
+    // Parse optional quantifier (*, +, ?, {m,n}) + optional lazy '?'
+    if p.peek_byte() is .Some(qb) {
+        if qb == 42u8 || qb == 43u8 || qb == 63u8 || qb == 123u8 {
+            if !repeatable {
+                fail RegexError.InvalidSyntax { message: "cannot quantify anchor", at: p.pos }
+            }
+            let atom_end = p.insts.len()
+            let saved = clone_inst_slice(p.insts.view_of(), atom_start, atom_end, 0i64)
+            let lazy = false
+            if qb == 42u8 || qb == 43u8 || qb == 63u8 {
+                p.pos += 1u64
+                if p.peek_byte() == .Some(63u8) { lazy = true; p.pos += 1u64 }
+                // Truncate back to `atom_start` and emit quantified form.
+                while p.insts.len() > atom_start { let _ = try p.insts.pop() }
+                if qb == 42u8 { // *
+                    let sp_idx = p.emit(.Split { a: 0u64, b: 0u64 })?
+                    let body_start = p.insts.len()
+                    let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (body_start.to_i64() - atom_start.to_i64()))
+                    for ins in shifted { let _ = p.emit(ins)? }
+                    let _ = p.emit(.Jump { target: sp_idx })?
+                    let after = p.insts.len()
+                    p.insts[sp_idx] = if lazy { .Split { a: after, b: body_start } } else { .Split { a: body_start, b: after } }
+                } else if qb == 43u8 { // +
+                    let body_start = p.insts.len()
+                    let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (body_start.to_i64() - atom_start.to_i64()))
+                    for ins in shifted { let _ = p.emit(ins)? }
+                    let after = p.insts.len() + 1u64
+                    let _ = p.emit(if lazy { .Split { a: after, b: body_start } } else { .Split { a: body_start, b: after } })?
+                } else { // ?
+                    let sp_idx = p.emit(.Split { a: 0u64, b: 0u64 })?
+                    let body_start = p.insts.len()
+                    let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (body_start.to_i64() - atom_start.to_i64()))
+                    for ins in shifted { let _ = p.emit(ins)? }
+                    let after = p.insts.len()
+                    p.insts[sp_idx] = if lazy { .Split { a: after, b: body_start } } else { .Split { a: body_start, b: after } }
+                }
+            } else { // {m,n}
+                let (min_v, max_opt) = p.parse_brace_quant()?
+                if p.peek_byte() == .Some(63u8) { lazy = true; p.pos += 1u64 }
+                while p.insts.len() > atom_start { let _ = try p.insts.pop() }
+                for _ in 0u64..min_v {
+                    let bs = p.insts.len()
+                    let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (bs.to_i64() - atom_start.to_i64()))
+                    for ins in shifted { let _ = p.emit(ins)? }
+                }
+                match max_opt {
+                    .Some(max_v) => {
+                        for _ in min_v..max_v {
+                            let sp_idx = p.emit(.Split { a: 0u64, b: 0u64 })?
+                            let bs = p.insts.len()
+                            let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (bs.to_i64() - atom_start.to_i64()))
+                            for ins in shifted { let _ = p.emit(ins)? }
+                            let after = p.insts.len()
+                            p.insts[sp_idx] = if lazy { .Split { a: after, b: bs } } else { .Split { a: bs, b: after } }
+                        }
+                    }
+                    .None => {
+                        let sp_idx = p.emit(.Split { a: 0u64, b: 0u64 })?
+                        let bs = p.insts.len()
+                        let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (bs.to_i64() - atom_start.to_i64()))
+                        for ins in shifted { let _ = p.emit(ins)? }
+                        let _ = p.emit(.Jump { target: sp_idx })?
+                        let after = p.insts.len()
+                        p.insts[sp_idx] = if lazy { .Split { a: after, b: bs } } else { .Split { a: bs, b: after } }
+                    }
+                }
+            }
+        }
+    }
+    true
+}
+
+priv fn Parser.parse_concat(mut p: Parser) fails { RegexError } {
+    while p.parse_atom()? {}
+}
+
+priv fn Parser.parse_alt(mut p: Parser) fails { RegexError } {
+    let branch_starts = Vec.new<u64>()
+    let branch_jumps = Vec.new<u64>()
+    let alt_start = p.insts.len()
+    p.parse_concat()?
+    if p.peek_byte() != .Some(124u8) { return }
+
+    // Rebuild branches cleanly with Split/Jump chain.
+    let branches = Vec.new<Vec<Inst>>()
+    let first_end = p.insts.len()
+    branches.push(clone_inst_slice(p.insts.view_of(), alt_start, first_end, 0i64))
+    while p.insts.len() > alt_start { let _ = try p.insts.pop() }
+
+    while p.peek_byte() == .Some(124u8) {
+        p.pos += 1u64
+        let bs = p.insts.len()
+        p.parse_concat()?
+        let be = p.insts.len()
+        branches.push(clone_inst_slice(p.insts.view_of(), bs, be, 0i64))
+        while p.insts.len() > bs { let _ = try p.insts.pop() }
+    }
+
+    let n = branches.len()
+    let split_sites = Vec.new<u64>()
+    let jump_sites = Vec.new<u64>()
+    for i in 0u64..n {
+        if i + 1u64 < n {
+            let sp = p.emit(.Split { a: 0u64, b: 0u64 })?
+            split_sites.push(sp)
+        }
+        let body_pos = p.insts.len()
+        branch_starts.push(body_pos)
+        let shifted = clone_inst_slice(branches[i].view_of(), 0u64, branches[i].len(), (body_pos.to_i64() - alt_start.to_i64()))
+        for ins in shifted { let _ = p.emit(ins)? }
+        if i + 1u64 < n {
+            let jp = p.emit(.Jump { target: 0u64 })?
+            jump_sites.push(jp)
+        }
+    }
+    let after = p.insts.len()
+    for i in 0u64..split_sites.len() {
+        let sp = split_sites[i]
+        let next_alt = if i + 1u64 < split_sites.len() { split_sites[i + 1u64] } else { branch_starts[i + 1u64] }
+        p.insts[sp] = .Split { a: branch_starts[i], b: next_alt }
+    }
+    for jp in jump_sites {
+        p.insts[jp] = .Jump { target: after }
+    }
+    let _ = branch_jumps.len()
+}
+
+/// Compile a regular expression pattern with explicit case sensitivity.
+pub fn Regex.compile(pattern: str, case_sensitive: bool) -> Regex fails { RegexError } {
+    let raw: [u8] = pattern
+    let p = Parser {
+        src: pattern.clone(),
+        raw: raw,
+        pos: 0u64,
+        insts: Vec.new<Inst>(),
+        classes: Vec.new<CharClass>(),
+        group_count: 1u64,
+        case_sensitive: case_sensitive,
+        multiline_possible: false,
+    }
+    let _ = p.emit(.Save { slot: 0u64 })?
+    p.parse_alt()?
+    if p.pos < p.raw.len() {
+        fail RegexError.InvalidSyntax { message: "unexpected closing parenthesis", at: p.pos }
+    }
+    let _ = p.emit(.Save { slot: 1u64 })?
+    let _ = p.emit(.Match)?
+    Regex {
+        insts: move p.insts,
+        classes: move p.classes,
+        group_count: p.group_count,
+        case_sensitive: case_sensitive,
+        multiline_possible: p.multiline_possible,
+    }
+}
+
+priv fn prev_scalar_in_str(s: str, offset: u64) -> Option<std.text.Char> {
+    if offset == 0u64 { return .None }
+    let p = std.text.floor_char_boundary(s, offset - 1u64)
+    .Some(std.text.decode_char(s, p).c)
+}
+
+priv fn check_anchor(kind: AnchorKind, hay: str, hraw: [u8], pos: u64) -> bool {
+    let hlen = hraw.len()
+    match kind {
+        .LineStart => pos == 0u64 || hraw[pos - 1u64] == 10u8
+        .LineEnd => pos == hlen || hraw[pos] == 10u8
+        .WordBoundary => {
+            let left_w = match prev_scalar_in_str(hay, pos) {
+                .Some(c) => is_regex_word_char(c)
+                .None => false
+            }
+            let right_w = if pos < hlen {
+                is_regex_word_char(std.text.decode_char(hay, pos).c)
+            } else { false }
+            left_w != right_w
+        }
+        .NonWordBoundary => {
+            let left_w = match prev_scalar_in_str(hay, pos) {
+                .Some(c) => is_regex_word_char(c)
+                .None => false
+            }
+            let right_w = if pos < hlen {
+                is_regex_word_char(std.text.decode_char(hay, pos).c)
+            } else { false }
+            left_w == right_w
+        }
+    }
+}
+
+priv struct Frame {
+    pc: u64
+    pos: u64
+    slots: Vec<i64>
+}
+
+/// Attempt to match `re` anchored at exact byte offset `start_pos` inside `hay`.
+/// Strictly bounded by `step_budget` so pathological expressions never stall the UI.
+pub fn Regex.match_at(re: Regex, hay: str, start_pos: u64, mut remaining_steps: u64) -> Option<RegexMatch> fails { RegexError } {
+    let hraw: [u8] = hay
+    let hlen = hraw.len()
+    let nslots = re.group_count * 2u64
+    let init_slots = Vec.filled<i64>(nslots, -1i64)
+    let stack = Vec.with_capacity<Frame>(32u64)
+    stack.push(Frame { pc: 0u64, pos: start_pos, slots: move init_slots })
+
+    let local_steps = 0u64
+    let last_zero_pc = std.u64.MAX
+    let last_zero_pos = std.u64.MAX
+
+    while !stack.is_empty() {
+        let .Some(fr) = (try stack.pop()).ok() else { break }
+        let pc = fr.pc
+        let pos = fr.pos
+        let slots = move fr.slots
+
+        loop {
+            local_steps += 1u64
+            if local_steps > REGEX_MAX_STEPS_PER_MATCH || remaining_steps == 0u64 {
+                fail RegexError.StepBudgetExceeded
+            }
+            remaining_steps -= 1u64
+
+            match re.insts[pc] {
+                .Match => {
+                    let s0 = if nslots >= 2u64 && slots[0u64] >= 0i64 { slots[0u64].to_u64() } else { start_pos }
+                    let e0 = if nslots >= 2u64 && slots[1u64] >= 0i64 { slots[1u64].to_u64() } else { pos }
+                    let caps = Vec.with_capacity<Option<SearchMatch>>(re.group_count)
+                    for g in 0u64..re.group_count {
+                        let gs = slots[g * 2u64]
+                        let ge = slots[g * 2u64 + 1u64]
+                        if gs >= 0i64 && ge >= gs {
+                            caps.push(.Some(SearchMatch { start: gs.to_u64(), end: ge.to_u64() }))
+                        } else {
+                            caps.push(.None)
+                        }
+                    }
+                    return .Some(RegexMatch { start: s0, end: e0, captures: move caps })
+                }
+                .Lit { ch } => {
+                    if pos >= hlen { break }
+                    let dec = std.text.decode_char(hay, pos)
+                    let ok = if re.case_sensitive { dec.c == ch }
+                             else { std.text.fold_char(dec.c) == fold_u32(ch) }
+                    if !ok { break }
+                    pos += dec.len
+                    pc += 1u64
+                }
+                .Any => {
+                    if pos >= hlen || hraw[pos] == 10u8 { break }
+                    let dec = std.text.decode_char(hay, pos)
+                    pos += dec.len
+                    pc += 1u64
+                }
+                .Class { idx } => {
+                    if pos >= hlen { break }
+                    let dec = std.text.decode_char(hay, pos)
+                    if !class_matches(re.classes[idx], dec.c, re.case_sensitive) { break }
+                    pos += dec.len
+                    pc += 1u64
+                }
+                .Anchor { kind } => {
+                    if !check_anchor(kind, hay, hraw, pos) { break }
+                    pc += 1u64
+                }
+                .Jump { target } => {
+                    // Guard against zero-width infinite loops like `(?:a*)*`.
+                    if target <= pc && pos == last_zero_pos && target == last_zero_pc { break }
+                    if target <= pc {
+                        last_zero_pc = target
+                        last_zero_pos = pos
+                    }
+                    pc = target
+                }
+                .Split { a, b } => {
+                    // Push secondary branch `b` first so primary branch `a` runs immediately.
+                    if stack.len() < 4096u64 {
+                        stack.push(Frame { pc: b, pos: pos, slots: slots.clone() })
+                    }
+                    pc = a
+                }
+                .Save { slot } => {
+                    if slot < nslots { slots[slot] = pos.to_i64() }
+                    pc += 1u64
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Find all non-overlapping regex matches inside `hay` within `[0, hay.len())`, handling zero-length matches safely.
+pub fn Regex.find_all_str(re: Regex, hay: str, mut remaining_steps: u64) -> Vec<RegexMatch> fails { RegexError } {
+    let out = Vec.new<RegexMatch>()
+    let hraw: [u8] = hay
+    let hlen = hraw.len()
+    let pos = 0u64
+    let last_empty_end = std.u64.MAX
+    while pos <= hlen {
+        let hit = re.match_at(hay, pos, mut remaining_steps)?
+        if move hit is .Some(m) {
+            if m.start == m.end && m.end == last_empty_end {
+                // Prevent duplicate zero-length match at the exact end of a non-empty match.
+                if pos >= hlen { break }
+                let dec = std.text.decode_char(hay, pos)
+                pos += dec.len
+                continue
+            }
+            let m_end = m.end
+            let is_empty = m.start == m.end
+            out.push(move m)
+            if is_empty {
+                last_empty_end = m_end
+                if pos >= hlen { break }
+                let dec = std.text.decode_char(hay, pos)
+                pos += dec.len
+            } else {
+                last_empty_end = m_end
+                pos = m_end
+            }
+        } else {
+            if pos >= hlen { break }
+            let dec = std.text.decode_char(hay, pos)
+            pos += dec.len
+        }
+    }
+    out
+}
+
+/// Expand a regex replacement template (`$0`, `$&`, `$1`..`$9`, `$$`, `\n`, `\t`) against `hay` and `m`.
+pub fn expand_regex_replacement(template: str, hay: str, m: RegexMatch) -> str {
+    let raw: [u8] = template
+    let len = raw.len()
+    let out = std.bytes.Bytes.with_capacity(len)
+    let i = 0u64
+    while i < len {
+        let c = raw[i]
+        if c == 36u8 && i + 1u64 < len { // '$'
+            let nxt = raw[i + 1u64]
+            if nxt == 36u8 { // '$$'
+                out.push_byte(36u8)
+                i += 2u64
+                continue
+            }
+            if nxt == 38u8 { // '$&' -> group 0
+                if !m.captures.is_empty() && m.captures[0u64] is .Some(g0) {
+                    out.push_str(hay[g0.start..g0.end])
+                }
+                i += 2u64
+                continue
+            }
+            if nxt >= 48u8 && nxt <= 57u8 { // '$0'..'$9'
+                let gidx = (nxt - 48u8).to_u64()
+                if gidx < m.captures.len() && m.captures[gidx] is .Some(gi) {
+                    out.push_str(hay[gi.start..gi.end])
+                }
+                i += 2u64
+                continue
+            }
+        }
+        if c == 92u8 && i + 1u64 < len { // '\'
+            let nxt = raw[i + 1u64]
+            if nxt == 110u8 { out.push_byte(10u8); i += 2u64; continue } // \n
+            if nxt == 116u8 { out.push_byte(9u8); i += 2u64; continue }  // \t
+            if nxt == 92u8  { out.push_byte(92u8); i += 2u64; continue } // \\
+        }
+        out.push_byte(c)
+        i += 1u64
+    }
+    (try out.to_str()).ok() ?? ""
+}

@@ -1,0 +1,153 @@
+namespace engine
+
+/// Maximum bytes scanned around the caret for document word completion (128 KiB each side).
+const COMPLETION_WINDOW_RADIUS: u64 = 131072u64
+
+/// One suggested document word completion candidate.
+@derive(Eq, Show)
+pub struct CompletionItem {
+    pub word: str
+    pub distance: u64
+    pub exact_case: bool
+}
+
+/// Active word completion menu model anchored to the prefix `[prefix_start, prefix_end)`.
+@derive(Eq, Show)
+pub struct CompletionList {
+    pub prefix_start: u64
+    pub prefix_end: u64
+    pub prefix: str
+    pub items: Vec<CompletionItem>
+}
+
+priv fn is_completion_word_char(c: std.text.Char) -> bool {
+    c == 95u32 || std.text.is_alphanumeric(c)
+}
+
+priv fn prefix_matches_word(word: str, prefix: str) -> (bool, bool) {
+    if word.len() <= prefix.len() { return (false, false) }
+    if word.starts_with(prefix) { return (true, true) }
+    let wi = 0u64
+    let pi = 0u64
+    while pi < prefix.len() {
+        if wi >= word.len() { return (false, false) }
+        let wd = std.text.decode_char(word, wi)
+        let pd = std.text.decode_char(prefix, pi)
+        if std.text.fold_char(wd.c) != std.text.fold_char(pd.c) {
+            return (false, false)
+        }
+        wi += wd.len
+        pi += pd.len
+    }
+    // Strictly longer than the prefix in scalars.
+    (wi < word.len(), false)
+}
+
+priv fn completion_cmp(a: CompletionItem, b: CompletionItem) -> std.Ordering {
+    if a.exact_case && !b.exact_case { return .Less }
+    if !a.exact_case && b.exact_case { return .Greater }
+    if a.distance < b.distance { return .Less }
+    if a.distance > b.distance { return .Greater }
+    if a.word.len() < b.word.len() { return .Less }
+    if a.word.len() > b.word.len() { return .Greater }
+    if a.word < b.word { .Less } else if a.word > b.word { .Greater } else { .Equal }
+}
+
+/// Suggest document words matching the identifier prefix directly before the primary caret.
+/// Returns `.None` during active IME composition, when text is selected, or when no candidates exist.
+pub fn Editor.word_completions(e: Editor, max_items: u64) -> Option<CompletionList> {
+    if e.is_composing() { return .None }
+    let prim = e.primary_selection()
+    if !prim.is_empty() { return .None }
+    let caret = prim.head
+    let b = e.buffer()
+    let total = b.byte_len()
+    if caret == 0u64 || caret > total { return .None }
+
+    // Walk backward from caret to locate the start of the identifier prefix.
+    let prefix_start = caret
+    while prefix_start > 0u64 {
+        let prev = (try prev_grapheme_offset(b, prefix_start)).ok() ?? 0u64
+        let seg = (try b.slice(prev, prefix_start)).ok() ?? ""
+        if seg.is_empty() { break }
+        let dec = std.text.decode_char(seg, 0u64)
+        if !is_completion_word_char(dec.c) { break }
+        prefix_start = prev
+    }
+    if prefix_start == caret { return .None }
+    let prefix = (try b.slice(prefix_start, caret)).ok() ?? ""
+    if prefix.is_empty() { return .None }
+
+    // Scan a bounded window around the caret for candidate document words.
+    let win_start = if caret > COMPLETION_WINDOW_RADIUS { caret - COMPLETION_WINDOW_RADIUS } else { 0u64 }
+    let win_end = if total - caret > COMPLETION_WINDOW_RADIUS { caret + COMPLETION_WINDOW_RADIUS } else { total }
+    while win_start < total && !b.is_char_boundary(win_start) { win_start += 1u64 }
+    while win_end > win_start && !b.is_char_boundary(win_end) { win_end -= 1u64 }
+
+    let text = (try b.slice(win_start, win_end)).ok() ?? ""
+    let len = text.len()
+    let best = Map.new<str, CompletionItem>()
+    let i = 0u64
+    while i < len {
+        let dec = std.text.decode_char(text, i)
+        if !is_completion_word_char(dec.c) {
+            i += dec.len
+            continue
+        }
+        let wstart = i
+        i += dec.len
+        while i < len {
+            let d2 = std.text.decode_char(text, i)
+            if !is_completion_word_char(d2.c) { break }
+            i += d2.len
+        }
+        let abs_start = win_start + wstart
+        let abs_end = win_start + i
+        // Skip the exact token currently being typed at the caret.
+        if abs_start == prefix_start && abs_end == caret { continue }
+        let word = text[wstart..i].clone()
+        let (matched, exact) = prefix_matches_word(word, prefix)
+        if !matched { continue }
+        let dist = if abs_start >= caret { abs_start - caret } else { caret - abs_start }
+        let keep = match best.lookup(word) {
+            .Some(prev_item) => dist < prev_item.distance
+            .None => true
+        }
+        if keep {
+            best.insert(word.clone(), CompletionItem { word: move word, distance: dist, exact_case: exact })
+        }
+    }
+
+    if best.is_empty() { return .None }
+    let ranked = Vec.with_capacity<CompletionItem>(best.len())
+    best.for_each { _, item => ranked.push(item.clone()) }
+    ranked.sort_by { a, b => completion_cmp(a, b) }
+    let limit = if max_items == 0u64 { 8u64 } else { max_items }
+    let items = Vec.with_capacity<CompletionItem>(std.num.min(limit, ranked.len()))
+    for idx in 0u64..std.num.min(limit, ranked.len()) {
+        items.push(ranked[idx].clone())
+    }
+    .Some(CompletionList {
+        prefix_start: prefix_start,
+        prefix_end: caret,
+        prefix: move prefix,
+        items: move items,
+    })
+}
+
+/// Accept a completion suggestion by replacing `[prefix_start, prefix_end)` with `word` in one undoable edit.
+/// Suppressed during active IME composition.
+pub fn Editor.accept_completion(mut e: Editor, word: str, prefix_start: u64, prefix_end: u64) -> bool fails { EditError } {
+    if e.is_composing() { return false }
+    if prefix_start > prefix_end || prefix_end > e.byte_len() { return false }
+    let caret_after = prefix_start + word.len()
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: [EditSpec.replace(prefix_start, prefix_end, word.clone())],
+        selection_after: .Some(SelectionSet.caret(caret_after)),
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+    true
+}

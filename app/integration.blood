@@ -489,3 +489,45 @@ test "Phase 11 sustained editing checkpoints exclude IME and recover identically
         }
     }
 }
+
+test "Phase 12 folded document preserves full saved text, reveals Find/GoToLine, and recovers across backends" {
+    provide { std.sys.Host, native.Desktop, native.ViewportHost, native.Legacy } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+
+        let tmp = std.r#test.TempDir.with_prefix("notepad-p12-fold")?
+        defer tmp.close_quiet()
+        let src_path = tmp.join("folded.ts")?
+        let sess_path = tmp.join("session.json")?
+        let code = "export function calc() {\n    const hidden_vn = \"Hội An 📝\";\n    return hidden_vn;\n}\nexport const tail = 1;\n"
+
+        let es = engine_session_from_restored(Session {})
+        engine_appearance(es)
+        assert engine_append_tab(mut es, Document { text: code.clone(), dirty: true })
+
+        // Fold line 0 (hides lines 1..2).
+        assert es.tabs[0].folds.toggle_at(es.tabs[0].ed.buffer(), 0u64, engine.DEFAULT_TAB_WIDTH)
+        assert es.tabs[0].folds.is_line_hidden(1u64) && es.tabs[0].folds.is_line_hidden(2u64)
+        engine_sync_viewport(mut es)
+
+        // Saving while folded MUST write the full unmodified text including hidden lines!
+        store_engine_tab(mut es.tabs[0], src_path)?
+        assert read_file(src_path)?.text == code
+
+        // Edit line 4 (below fold) while lines 1..2 stay folded, checkpoint, and verify full text recovery!
+        let _ = es.tabs[0].ed.go_to_line(5u64)?
+        assert engine_apply_command(mut es, .InsertText { text: "// edited\n" })
+        assert es.tabs[0].folds.is_line_hidden(1u64)
+        let full_edited = es.tabs[0].ed.text()
+        checkpoint_engine(es, sess_path)?
+        let restored = restore(sess_path)?
+        assert restored.tabs[0].text == full_edited
+
+        // Find inside folded block + engine_sync_viewport reveals the hidden line!
+        let r_opts = engine.SearchOptions { case_sensitive: false, whole_word: false, wrap_around: true, use_regex: true }
+        let hit = es.tabs[0].ed.find_next("Hội\\s+An", r_opts)?
+        assert hit.is_some()
+        engine_sync_viewport(mut es)
+        assert !es.tabs[0].folds.is_line_hidden(1u64)
+    }
+}

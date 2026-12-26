@@ -53,6 +53,7 @@ uint64_t np_search_state(int which) {
     if (search_options & FR_MATCHCASE) bits |= 1;
     if (search_options & FR_WHOLEWORD) bits |= 2;
     if (search_wrap) bits |= 4;
+    if (engine_mode && search_regex) bits |= 8;
     return bits;
 }
 
@@ -93,6 +94,7 @@ int32_t np_prefs_highlight(void) {
     return prefs.highlight ? 1 : 0;
 }
 #include "chrome.h"
+#include "palette.h"
 static HMENU build_menu(void) {
     // Never attached to the window: the Menu button and the painted bar open its parts.
     HMENU bar = CreatePopupMenu(), m = submenu(bar,L"&File");
@@ -124,6 +126,17 @@ static HMENU build_menu(void) {
     item(m,114,L"Expand selection to line\tCtrl+L");
     item(m,115,L"Add caret above\tCtrl+Alt+Up");
     item(m,116,L"Add caret below\tCtrl+Alt+Down");
+    item(m,0,NULL);
+    item(m,140,L"Move line &up\tAlt+Up");
+    item(m,141,L"Move line d&own\tAlt+Down");
+    item(m,142,L"Duplicate line up\tShift+Alt+Up");
+    item(m,143,L"Duplicate line down\tShift+Alt+Down");
+    item(m,144,L"Word co&mpletion\tCtrl+Space");
+    item(m,0,NULL);
+    item(m,145,L"Toggle &fold\tCtrl+Shift+[");
+    item(m,147,L"Fold a&ll\tCtrl+Alt+[");
+    item(m,146,L"Unfold &all\tCtrl+Shift+]");
+    item(m,0,NULL);
     item(m,77,L"Time and date\tF5");
     item(m,0,NULL);
     item(m,100,L"&Find...\tCtrl+F");
@@ -132,6 +145,9 @@ static HMENU build_menu(void) {
     item(m,103,L"Find &previous\tShift+F3");
     item(m,104,L"&Go to line...\tCtrl+G");
     m = submenu(bar,L"&View");
+    item(m,148,L"Command &palette...\tCtrl+Shift+P");
+    item(m,149,L"&Quick switch tab...\tCtrl+P");
+    item(m,0,NULL);
     HMENU t = submenu(m,L"T&heme");
     item(t,36,L"System");
     item(t,20,L"Light");
@@ -158,6 +174,9 @@ static HMENU build_menu(void) {
     item(t,65,L"UTF-16 LE");
     item(t,66,L"UTF-16 BE");
     legacy_menus(m);
+    if (!engine_mode) {
+        for (int id = 140; id <= 147; ++id) EnableMenuItem(bar, (UINT)id, MF_BYCOMMAND | MF_GRAYED);
+    }
     return bar;
 }
 
@@ -268,6 +287,7 @@ static void layout(void) {
     chrome_status();
     if (editor) MoveWindow(editor,0,h,width,height,TRUE);
     if (bar) MoveWindow(search_window,0,h+height,r.right,bar,TRUE);
+    if (palette.win) palette_layout();
     InvalidateRect(frame,NULL,FALSE);
 }
 
@@ -582,6 +602,11 @@ void np_remove(uint64_t index) {
     TabCtrl_DeleteItem(tabs,(int)index);
     count--;
     memmove(edits+index,edits+index+1,(count-index)*sizeof *edits);
+    tab_path_remove((int)index, count);
+}
+void np_tab_path(uint64_t index, const WCHAR *path, size_t len) {
+    (void)len;
+    tab_path_set((int)index, path);
 }
 void np_label(uint64_t index, const WCHAR *caption, size_t len, const WCHAR *info, size_t n) {
     if (index >= (uint64_t)count || !len || !n) return;
@@ -660,11 +685,14 @@ static void dispatch_command(int cmd) {
         return;
     }
     if (cmd==130) { preferences_dialog(); return; }
+    if (cmd==148) { palette_open(PaletteCommands); return; }
+    if (cmd==149) { palette_open(PaletteTabs); return; }
     if (engine_mode) {
         if (cmd == 100 || cmd == 101 || cmd == 104) { search_command(cmd); return; }
         pending = cmd == 10 ? 0 : cmd;
         return;
     }
+    if (cmd >= 140 && cmd <= 147) return; // Blood-engine only commands remain disabled in RichEdit.
     if (cmd >= 100 && cmd <= 116) { search_command(cmd); return; }
     HWND target = find_focus() ? find_focus() : editor;
     if (cmd >= 70 && cmd <= 75) {
@@ -768,6 +796,7 @@ int np_next(void) {
         // Releasing Alt after an Alt+click must not open the menu.
         if (msg.message==WM_SYSKEYDOWN && msg.wParam==VK_MENU && !(msg.lParam&(1<<30))) chrome.clicked = 0;
         if (msg.message==WM_LBUTTONDOWN || msg.message==WM_MOUSEWHEEL) chrome.clicked = 1;
+        if (palette_translate(&msg)) continue;
         if (search_translate(&msg)) continue;
         int cmd = preferences_shortcut(&msg);
         // The search fields handle their own clipboard and undo keys.
@@ -783,6 +812,8 @@ int np_next(void) {
 void np_finish(void) {
     while (dequeue_file()) {}
     multi_clear();
+    palette_close(0);
+    tab_paths_free();
     if (search_window) DestroyWindow(search_window);
     if (drop) DragFinish(drop);
     drop = NULL;

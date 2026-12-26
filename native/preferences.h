@@ -97,7 +97,9 @@ static int preferences_shortcut(MSG *msg) {
              (GetKeyState(VK_SHIFT)<0?KeyShift:0);
     if ((mods&KeyCtrl) && GetKeyState(VK_RMENU)<0) return 0;
     int key=(int)msg->wParam;
-    return pref_command(mods,key);
+    int id=pref_command(mods,key);
+    if (id && menu_bar && (GetMenuState(menu_bar,(UINT)id,MF_BYCOMMAND) & (MF_GRAYED|MF_DISABLED))) return 0;
+    return id;
 }
 
 static void pref_warning(HWND dlg,const WCHAR *message) {

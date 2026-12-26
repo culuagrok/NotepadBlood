@@ -154,7 +154,11 @@ enum NpInputKind {
     NP_IN_IME_UPDATE     = 19,
     NP_IN_IME_COMMIT     = 20,
     NP_IN_IME_CANCEL     = 21,
-    NP_IN_SET_VALUE      = 22
+    NP_IN_SET_VALUE      = 22,
+    NP_IN_TOGGLE_FOLD    = 23,
+    NP_IN_COMPLETE_MOVE  = 24,
+    NP_IN_COMPLETE_ACCEPT = 25,
+    NP_IN_COMPLETE_DISMISS = 26
 };
 
 enum NpMotionKind {
@@ -241,6 +245,8 @@ float np_vp_gutter_width_dip(const NpViewport *vp);
 int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_line,
                           const uint32_t *carets_u16, uint32_t caret_count,
                           const NpHighlightSpan *highlights, uint32_t highlight_count);
+int np_vp_set_line_guides_fold(NpViewport *vp, uint64_t line_index, uint32_t indent_guides, int32_t fold_marker);
+void np_vp_set_completions(NpViewport *vp, const wchar_t *joined_items, uint32_t len, int32_t selected_idx);
 int np_vp_take_sync(NpViewport *vp);
 void np_vp_set_hosted(NpViewport *vp, int hosted);
 

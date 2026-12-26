@@ -2,7 +2,7 @@
 
 // The Find and Replace row, docked above the status bar. It keeps every
 // match of the current query so it can count, highlight and step through them.
-enum { FindAll=902, FindPrevious=903, FindWrap=904, FindStatus=905 };
+enum { FindAll=902, FindPrevious=903, FindWrap=904, FindStatus=905, FindRegex=906 };
 static struct {
     CHARRANGE *hits;
     int n, cap, more, stale, loading, note;
@@ -228,10 +228,15 @@ static void find_move(int id, int x, int row, int w) {
 }
 
 static void find_layout(int width) {
-    static const int toggles[] = {chx2,chx1,FindWrap};
+    static const int toggles[] = {chx2,chx1,FindRegex,FindWrap};
     int wide = find_wide(width), all = width >= px(900), gap = px(5), x = px(8), right = width-px(8), row = !wide;
     ShowWindow(find_item(FindAll),all ? SW_SHOWNA : SW_HIDE);
-    for (int i=0; i<ARRAYSIZE(toggles); i++, x+=px(28)) find_move(toggles[i],x,row,px(26));
+    ShowWindow(find_item(FindRegex),engine_mode ? SW_SHOWNA : SW_HIDE);
+    for (int i=0; i<ARRAYSIZE(toggles); i++) {
+        if (toggles[i] == FindRegex && !engine_mode) continue;
+        find_move(toggles[i],x,row,px(26));
+        x += px(28);
+    }
     x += px(4);
 #define PLACE(id,w) (right -= px(w), find_move(id,right,row,px(w)), right -= gap)
     if (wide) {
@@ -292,6 +297,7 @@ static void find_create(HWND h) {
     find_add(h,L"EDIT",search_replacement,edt2,field,NULL);
     find_add(h,L"BUTTON",L"Aa",chx2,button,L"Match case (Alt+C)");
     find_add(h,L"BUTTON",L"\" \"",chx1,button,L"Whole word (Alt+W)");
+    find_add(h,L"BUTTON",L".*",FindRegex,button,L"Use regular expression (Alt+R)");
     find_add(h,L"BUTTON",L"Wrap around",FindWrap,button,L"Wrap around at the end of the text");
     find_add(h,L"STATIC",L"",FindStatus,SS_CENTER|SS_CENTERIMAGE,NULL);
     find_add(h,L"BUTTON",L"Prev",FindPrevious,button,L"Find previous (Shift+Enter or Shift+F3)");
@@ -309,7 +315,7 @@ static void find_create(HWND h) {
 
 static int find_on(int id) {
     return id == chx2 ? !!(search_options&FR_MATCHCASE) : id == chx1 ? !!(search_options&FR_WHOLEWORD) :
-           id == FindWrap ? search_wrap : 0;
+           id == FindRegex ? (engine_mode && search_regex) : id == FindWrap ? search_wrap : 0;
 }
 
 static void find_command(int id, int notice) {
@@ -332,6 +338,12 @@ static void find_command(int id, int notice) {
     switch (id) {
     case chx1: search_options ^= FR_WHOLEWORD; if (engine_mode) { InvalidateRect(find_item(id),NULL,FALSE); pending = 120; return; } break;
     case chx2: search_options ^= FR_MATCHCASE; if (engine_mode) { InvalidateRect(find_item(id),NULL,FALSE); pending = 120; return; } break;
+    case FindRegex:
+        if (!engine_mode) return;
+        search_regex = !search_regex;
+        InvalidateRect(find_item(id),NULL,FALSE);
+        pending = 120;
+        return;
     case FindWrap:
         search_wrap = !search_wrap;
         InvalidateRect(find_item(id),NULL,FALSE);
@@ -415,7 +427,7 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         // Toggles and Close show a box only when on or in use.
         int id = d->CtlID, glyph = id == IDCANCEL ? 0xE8BB : 0;
         if (id == FindWrap) wcscpy_s(label,ARRAYSIZE(label),L"\x2191\x2193");
-        if (glyph || id == FindWrap || id == chx1 || id == chx2) state |= LookFlat;
+        if (glyph || id == FindWrap || id == FindRegex || id == chx1 || id == chx2) state |= LookFlat;
         look_button(d->hDC,d->rcItem,glyph ? L"" : label,state,DT_NOPREFIX);
         if (glyph) look_glyph(d->hDC,d->rcItem,(WCHAR)glyph,10,c.ink);
         SelectObject(d->hDC,old);
@@ -500,7 +512,7 @@ static int search_translate(MSG *msg) {
     if (!search_window || (msg->hwnd != search_window && !IsChild(search_window,msg->hwnd))) return 0;
     int key = (int)msg->wParam, id = 0;
     if (msg->message == WM_SYSKEYDOWN)
-        id = key==VK_RETURN ? FindAll : key=='C' ? chx2 : key=='W' ? chx1 : 0;
+        id = key==VK_RETURN ? FindAll : key=='C' ? chx2 : key=='W' ? chx1 : (key=='R' && engine_mode) ? FindRegex : 0;
     else if (msg->message == WM_KEYDOWN && GetKeyState(VK_CONTROL) >= 0) {
         int shift = GetKeyState(VK_SHIFT) < 0;
         if (key == VK_ESCAPE) id = IDCANCEL;

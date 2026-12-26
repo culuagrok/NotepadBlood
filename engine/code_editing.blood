@@ -428,3 +428,357 @@ pub fn Editor.insert_newline_auto_indent(mut e: Editor) fails { EditError } {
     })?
     e.break_undo_group()
 }
+
+// ---------------------------------------------------------------------------
+// Phase 12 Step 1: Duplicate and Move Lines (deduplicated, newline-preserving, single-undo)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq)
+priv struct LineBlock {
+    lo: u64
+    hi: u64
+}
+
+/// Group sorted touched lines into disjoint contiguous blocks so overlapping cursors
+/// on the same or adjacent lines move/duplicate each line exactly once.
+priv fn collect_line_blocks(b: Buffer, sels: SelectionSet) -> Vec<LineBlock> fails { BufferError } {
+    let lines = collect_touched_lines(b, sels)?
+    let blocks = Vec.new<LineBlock>()
+    for l in lines {
+        if !blocks.is_empty() {
+            let last = blocks.len() - 1u64
+            if l == blocks[last].hi + 1u64 {
+                blocks[last] = LineBlock { lo: blocks[last].lo, hi: l }
+                continue
+            }
+        }
+        blocks.push(LineBlock { lo: l, hi: l })
+    }
+    blocks
+}
+
+/// Move all touched line blocks up (`down == false`) or down (`down == true`) in one atomic undo step.
+/// Applies once per selected line even with overlapping cursors, preserves the final newline,
+/// and restores both text and selections together on Undo.
+pub fn Editor.move_lines(mut e: Editor, down: bool) -> bool fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let b = e.buffer()
+    let total_lines = b.line_count()
+    let total_bytes = b.byte_len()
+    if total_lines < 2u64 { return false }
+
+    // If the document ends with a trailing '\n', the final empty logical line is the EOF sentinel
+    // and should not be swapped above real content so the final newline is preserved.
+    let ends_with_nl = total_bytes > 0u64 && ((try b.byte_at(total_bytes - 1u64)).ok() ?? 0u8) == 10u8
+    let last_movable = if ends_with_nl && total_lines >= 2u64 { total_lines - 2u64 } else { total_lines - 1u64 }
+
+    let blocks = try { collect_line_blocks(b, e.selections())? } catch { err => fail EditError.Buffer { err: err } }
+    let edits = Vec.new<EditSpec>()
+    // Track per-block byte shifts `(block_start, block_end, signed_delta)` for exact selection restoration.
+    let shifts_lo = Vec.new<u64>()
+    let shifts_hi = Vec.new<u64>()
+    let shifts_delta = Vec.new<i64>()
+
+    for blk in blocks {
+        if !down {
+            if blk.lo == 0u64 || blk.lo > last_movable { continue }
+            let hi = std.num.min(blk.hi, last_movable)
+            let above_r = try { b.line_byte_range(blk.lo - 1u64)? } catch { err => fail EditError.Buffer { err: err } }
+            let lo_r = try { b.line_byte_range(blk.lo)? } catch { err => fail EditError.Buffer { err: err } }
+            let hi_r = try { b.line_byte_range(hi)? } catch { err => fail EditError.Buffer { err: err } }
+            let above_txt = try { b.slice(above_r.start.value, above_r.end.value)? } catch { err => fail EditError.Buffer { err: err } }
+            let blk_txt = try { b.slice(lo_r.start.value, hi_r.end.value)? } catch { err => fail EditError.Buffer { err: err } }
+            let repl = blk_txt
+            repl.push("\n")
+            repl.push(above_txt)
+            edits.push(EditSpec.replace(above_r.start.value, hi_r.end.value, move repl))
+            shifts_lo.push(lo_r.start.value)
+            shifts_hi.push(hi_r.end.value)
+            shifts_delta.push(0i64 - (above_txt.len() + 1u64).to_i64())
+        } else {
+            if blk.hi >= last_movable { continue }
+            let lo_r = try { b.line_byte_range(blk.lo)? } catch { err => fail EditError.Buffer { err: err } }
+            let hi_r = try { b.line_byte_range(blk.hi)? } catch { err => fail EditError.Buffer { err: err } }
+            let below_r = try { b.line_byte_range(blk.hi + 1u64)? } catch { err => fail EditError.Buffer { err: err } }
+            let blk_txt = try { b.slice(lo_r.start.value, hi_r.end.value)? } catch { err => fail EditError.Buffer { err: err } }
+            let below_txt = try { b.slice(below_r.start.value, below_r.end.value)? } catch { err => fail EditError.Buffer { err: err } }
+            let repl = below_txt.clone()
+            repl.push("\n")
+            repl.push(blk_txt)
+            edits.push(EditSpec.replace(lo_r.start.value, below_r.end.value, move repl))
+            shifts_lo.push(lo_r.start.value)
+            shifts_hi.push(hi_r.end.value)
+            shifts_delta.push((below_txt.len() + 1u64).to_i64())
+        }
+    }
+    if edits.is_empty() { return false }
+
+    let raw = e.selections().selections()
+    let moved = Vec.with_capacity<Selection>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let na = sel.anchor
+        let nh = sel.head
+        for j in 0u64..shifts_lo.len() {
+            let s_lo = shifts_lo[j]
+            let s_hi = shifts_hi[j]
+            let d = shifts_delta[j]
+            if sel.anchor >= s_lo && sel.anchor <= s_hi { na = (sel.anchor.to_i64() + d).to_u64() }
+            if sel.head >= s_lo && sel.head <= s_hi { nh = (sel.head.to_i64() + d).to_u64() }
+        }
+        moved.push(Selection.new(na, nh))
+    }
+    let after_sels = SelectionSet.from_vec(move moved, e.selections().primary_index())
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .Some(move after_sels),
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+    true
+}
+
+/// Duplicate all touched line blocks up (`down == false`) or down (`down == true`) in one atomic undo step.
+/// Applies once per selected line even with overlapping cursors and preserves the final newline.
+pub fn Editor.duplicate_lines(mut e: Editor, down: bool) -> bool fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let b = e.buffer()
+    let blocks = try { collect_line_blocks(b, e.selections())? } catch { err => fail EditError.Buffer { err: err } }
+    if blocks.is_empty() { return false }
+
+    let edits = Vec.with_capacity<EditSpec>(blocks.len())
+    let blk_starts = Vec.with_capacity<u64>(blocks.len())
+    let blk_ends = Vec.with_capacity<u64>(blocks.len())
+    let blk_adds = Vec.with_capacity<u64>(blocks.len())
+
+    for blk in blocks {
+        let lo_r = try { b.line_byte_range(blk.lo)? } catch { err => fail EditError.Buffer { err: err } }
+        let hi_r = try { b.line_byte_range(blk.hi)? } catch { err => fail EditError.Buffer { err: err } }
+        let blk_txt = try { b.slice(lo_r.start.value, hi_r.end.value)? } catch { err => fail EditError.Buffer { err: err } }
+        let ins = "\n"
+        ins.push(blk_txt)
+        let add_len = ins.len()
+        // Inserting right at `hi_r.end.value` (before any trailing '\n') preserves the final newline cleanly.
+        edits.push(EditSpec.insert(hi_r.end.value, move ins))
+        blk_starts.push(lo_r.start.value)
+        blk_ends.push(hi_r.end.value)
+        blk_adds.push(add_len)
+    }
+
+    let raw = e.selections().selections()
+    let shifted = Vec.with_capacity<Selection>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let a_shift = 0u64
+        let h_shift = 0u64
+        for j in 0u64..blk_starts.len() {
+            let bs = blk_starts[j]
+            let be = blk_ends[j]
+            let add = blk_adds[j]
+            if sel.anchor > be { a_shift += add }
+            else if down && sel.anchor >= bs && sel.anchor <= be { a_shift += add }
+            if sel.head > be { h_shift += add }
+            else if down && sel.head >= bs && sel.head <= be { h_shift += add }
+        }
+        shifted.push(Selection.new(sel.anchor + a_shift, sel.head + h_shift))
+    }
+    let after_sels = SelectionSet.from_vec(move shifted, e.selections().primary_index())
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .Some(move after_sels),
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Phase 12 Step 2: Auto-close brackets and quotes (IME-safe, wrap, skip, pair-delete)
+// ---------------------------------------------------------------------------
+
+priv fn auto_pair_close_byte(open: u8) -> u8 {
+    match open {
+        40u8 => 41u8   // ( -> )
+        91u8 => 93u8   // [ -> ]
+        123u8 => 125u8 // { -> }
+        34u8 => 34u8   // " -> "
+        39u8 => 39u8   // ' -> '
+        96u8 => 96u8   // ` -> `
+        _ => 0u8
+    }
+}
+
+priv fn auto_pair_close_str(open: u8) -> str {
+    match open {
+        40u8 => ")"
+        91u8 => "]"
+        123u8 => "}"
+        34u8 => "\""
+        39u8 => "'"
+        96u8 => "`"
+        _ => ""
+    }
+}
+
+priv fn is_auto_quote(c: u8) -> bool { c == 34u8 || c == 39u8 || c == 96u8 }
+priv fn is_auto_close_only(c: u8) -> bool { c == 41u8 || c == 93u8 || c == 125u8 }
+
+priv fn is_ascii_ident_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+}
+
+priv fn allows_auto_close_after(next_byte: Option<u8>) -> bool {
+    match next_byte {
+        .None => true
+        .Some(c) => c == 32u8 || c == 9u8 || c == 10u8 || c == 13u8 ||
+                    c == 41u8 || c == 93u8 || c == 125u8 || c == 44u8 ||
+                    c == 59u8 || c == 58u8 || c == 46u8 || c == 34u8 || c == 39u8 || c == 96u8
+    }
+}
+
+/// Handle typed single-character bracket/quote auto-closing:
+/// - Leaves active IME composition completely untouched (returns `false`).
+/// - Wraps selected text when an opener/quote is typed over a non-empty selection.
+/// - Skips over an already-present paired closer/quote right after the caret.
+/// - Auto-inserts the paired closer and places the caret inside.
+/// Returns `true` when handled, `false` to fall back to normal text insertion.
+pub fn Editor.insert_auto_pair(mut e: Editor, ch: str) -> bool fails { EditError } {
+    if e.is_composing() || ch.len() != 1u64 { return false }
+    let raw_ch: [u8] = ch
+    let c = raw_ch[0u64]
+    let close_b = auto_pair_close_byte(c)
+    let is_closer = is_auto_close_only(c)
+    if close_b == 0u8 && !is_closer { return false }
+
+    let b = e.buffer()
+    let total = b.byte_len()
+    let sels = e.selections().selections()
+    let any_selected = false
+    for i in 0u64..sels.len() {
+        if !sels[i].is_empty() { any_selected = true; break }
+    }
+
+    // 1. Wrap selected text with matching opener + closer.
+    if any_selected && close_b != 0u8 {
+        let close_s = auto_pair_close_str(c)
+        let edits = Vec.with_capacity<EditSpec>(sels.len())
+        let shifted = Vec.with_capacity<Selection>(sels.len())
+        let delta = 0u64
+        for i in 0u64..sels.len() {
+            let sel = sels[i]
+            let inner = try { b.slice(sel.start(), sel.end())? } catch { err => fail EditError.Buffer { err: err } }
+            let wrapped = ch.clone()
+            wrapped.push(inner)
+            wrapped.push(close_s)
+            edits.push(EditSpec.replace(sel.start(), sel.end(), move wrapped))
+            let new_start = sel.start() + delta + 1u64
+            let new_end = new_start + inner.len()
+            if sel.anchor <= sel.head {
+                shifted.push(Selection.new(new_start, new_end))
+            } else {
+                shifted.push(Selection.new(new_end, new_start))
+            }
+            delta += 2u64
+        }
+        let after = SelectionSet.from_vec(move shifted, e.selections().primary_index())
+        e.break_undo_group()
+        e.apply_transaction(Transaction {
+            base_revision: .Some(e.revision()),
+            edits: move edits,
+            selection_after: .Some(move after),
+            group: .Isolated,
+        })?
+        e.break_undo_group()
+        return true
+    }
+
+    if any_selected { return false }
+
+    // 2. Skip existing paired closer or quote right after every caret.
+    if is_closer || is_auto_quote(c) {
+        let all_match_next = true
+        for i in 0u64..sels.len() {
+            let pos = sels[i].head
+            if pos >= total || ((try b.byte_at(pos)).ok() ?? 0u8) != c {
+                all_match_next = false
+                break
+            }
+        }
+        if all_match_next {
+            let skipped = Vec.with_capacity<Selection>(sels.len())
+            for i in 0u64..sels.len() {
+                skipped.push(Selection.caret(sels[i].head + 1u64))
+            }
+            e.set_selections(SelectionSet.from_vec(move skipped, e.selections().primary_index()))?
+            return true
+        }
+        if is_closer { return false }
+    }
+
+    // 3. Auto-insert matching pair when adjacent context permits it.
+    for i in 0u64..sels.len() {
+        let pos = sels[i].head
+        let next_b: Option<u8> = if pos < total { (try b.byte_at(pos)).ok() } else { .None }
+        if !allows_auto_close_after(next_b) { return false }
+        if is_auto_quote(c) && pos > 0u64 {
+            let prev_b = (try b.byte_at(pos - 1u64)).ok() ?? 0u8
+            if is_ascii_ident_byte(prev_b) || prev_b == c || prev_b == 92u8 { return false }
+        }
+    }
+
+    let pair = ch.clone()
+    pair.push(auto_pair_close_str(c))
+    let edits = Vec.with_capacity<EditSpec>(sels.len())
+    let inside = Vec.with_capacity<Selection>(sels.len())
+    let delta = 0u64
+    for i in 0u64..sels.len() {
+        let pos = sels[i].head
+        edits.push(EditSpec.insert(pos, pair.clone()))
+        inside.push(Selection.caret(pos + delta + 1u64))
+        delta += 2u64
+    }
+    let after = SelectionSet.from_vec(move inside, e.selections().primary_index())
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .Some(move after),
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+    true
+}
+
+/// Delete an empty matching bracket/quote pair (`(|)`, `[|]`, `{|}`, `"|"`, `'|'`, `` `|` ``) together on Backspace.
+/// Leaves active IME composition alone (returns `false`).
+pub fn Editor.backspace_auto_pair(mut e: Editor) -> bool fails { EditError } {
+    if e.is_composing() { return false }
+    let b = e.buffer()
+    let total = b.byte_len()
+    let sels = e.selections().selections()
+    if sels.is_empty() { return false }
+
+    let edits = Vec.with_capacity<EditSpec>(sels.len())
+    for i in 0u64..sels.len() {
+        let sel = sels[i]
+        if !sel.is_empty() || sel.head == 0u64 || sel.head >= total { return false }
+        let prev_b = (try b.byte_at(sel.head - 1u64)).ok() ?? 0u8
+        let next_b = (try b.byte_at(sel.head)).ok() ?? 0u8
+        let expected_close = auto_pair_close_byte(prev_b)
+        if expected_close == 0u8 || expected_close != next_b { return false }
+        edits.push(EditSpec.delete(sel.head - 1u64, sel.head + 1u64))
+    }
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+    true
+}

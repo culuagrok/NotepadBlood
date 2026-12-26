@@ -41,6 +41,7 @@ static DWORD search_options = FR_DOWN;
 #include "multi.h"
 
 static int search_wrap = 1;
+static int search_regex = 0;
 static void search_next(int down, int replace);
 static void search_replace_all(void);
 static int search_range(LONG start, LONG end, int down, CHARRANGE *result);

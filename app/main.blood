@@ -38,6 +38,7 @@ fn label_tab(s: Session, i: u64) needs { native.Desktop } {
     let zoom = s.zoom
     info.push("\t$zoom%")
     native.Desktop.label(i, wide(title), wide(info))
+    native.Desktop.tab_path(i, wide(doc.path))
 }
 
 fn appearance(s: Session) needs { native.Desktop } {

@@ -1,5 +1,15 @@
 # Release notes
 
+## 0.4.0-beta (Phase 12 — Code editing)
+
+- **Line commands**: Move lines (`Alt+Up` / `Alt+Down`) and duplicate lines (`Shift+Alt+Up` / `Shift+Alt+Down`) apply once per selected line even with overlapping cursors, preserve the final newline, restore text and selections in one undo, and keep `Ctrl+D` for selecting the next occurrence.
+- **Auto-close brackets and quotes**: Wraps selected text, skips existing paired closers, deletes empty pairs together on Backspace, and leaves active IME composition untouched.
+- **Command Palette (`Ctrl+Shift+P`) & Quick File Switcher (`Ctrl+P`)**: Filterable top-anchored overlay for menu commands (displaying shortcuts and enforcing disabled commands) and open tabs (searching by name or path, including untitled drafts, disambiguating duplicate filenames, and cancelling cleanly on Escape).
+- **Indentation guides & code folding**: Tab-stop guides, clickable gutter fold chevrons (`Ctrl+Shift+[` toggle, `Ctrl+Alt+[` fold all, `Ctrl+Shift+]` unfold all), automatic reveal on Find and Go to Line, boundary-safe edit handling, and view-only folding that leaves saved text and crash-recovered drafts unchanged.
+- **Bounded regex find & replace (`Alt+R` / `.*`)**: Pure-Blood zero-dependency NFA regex engine (literal search remains the default) with capture substitutions (`$0`, `$&`, `$1`–`$9`, `$$`), invalid-expression feedback, zero-length match safety, Unicode support, ReDoS step budgeting, and single-step undo of Replace All.
+- **Document word completion (`Ctrl+Space`)**: Caret-anchored Direct2D suggestion popup ranked by exact case and proximity, suppressed during IME composition, accepting in one undoable edit (`Enter`/`Tab`) or dismissing (`Esc`) without changing text.
+- **Zero new dependencies**: Executable is **1,141.50 KiB** (+132.50 KiB vs v0.3.1, 0 bundled DLLs); Blood-only Phase 12 commands remain disabled in `--richedit`.
+
 ## 0.3.1-beta (Phase 11 — Stability and performance)
 
 - **Sustained crash-recovery & file-integrity verification**: Added `scripts/verify-recovery.ps1` (seed `20261226`) testing forced kills before, during, and after 3-second checkpoints with reopen verification in both Blood and `--richedit`, plus expanded file-integrity tests covering Vietnamese/emoji/21 KiB mixed line lengths across encodings and EOLs, failed-save preservation, and external-change conflict detection.

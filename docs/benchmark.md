@@ -1,5 +1,29 @@
 # Windows editor benchmark · 26 December 2026
 
+## Phase 12 — Code editing (v0.4.0 vs Phase 11 v0.3.1)
+
+Phase 12 added line move/duplicate, auto-close brackets/quotes, Command Palette, Quick File Switcher, indentation guides & code folding, a pure-Blood bounded regex engine, and document word completion with **zero new external dependencies** (`0` bundled DLLs).
+
+- **Executable size**: 1,168,896 B (**1,141.50 KiB**, +132.50 KiB vs v0.3.1's 1,009.00 KiB; portable ZIP 638,131 B — well under the 2 MiB budget).
+
+### Comparison against Phase 11 (medians across 8 startup pairs & 3 probe pairs after warm-up)
+
+| Metric | Phase 11 (`v0.3.1`) | Phase 12 (`v0.4.0`) | RichEdit (`v0.4.0`) |
+| --- | ---: | ---: | ---: |
+| Blank first completed paint | 126.72 ms | **112.13 ms** | 113.15 ms |
+| 64 KiB first completed paint | 152.57 ms | **139.97 ms** | 151.06 ms |
+| 1 MiB first completed paint | 155.84 ms | **139.12 ms** | 413.83 ms |
+| Blank working set | 29.21 MiB | 29.23 MiB | 21.48 MiB |
+| 1 MiB working set | 38.31 MiB | **38.18 MiB** | 26.42 MiB |
+| Mixed-emoji input through paint p95 | 6.13 ms | 6.85 ms | 20.00 ms |
+| Mixed-emoji scroll paints/s | 162.7 fps | **164.3 fps** | 30.1 fps |
+| TypeScript input through paint p95 | 4.11 ms | 4.51 ms | 27.71 ms |
+| TypeScript scroll paints/s | 377.2 fps | **403.7 fps** | 29.9 fps |
+
+Note: `v0.4.0` blank window readiness (`111.94 ms`) matches `first_paint_ms` (`112.13 ms`) because immediate `UpdateWindow` presentation now completes the first paint during initial frame sync.
+
+[v0.4.0 8-round startup](../logs/benchmark-engine-20261226-210645-v040.csv) · [v0.4.0 mixed-emoji 3-round](../logs/benchmark-engine-20261226-210752-v040-emoji.csv) · [v0.4.0 TypeScript 3-round](../logs/benchmark-engine-20261226-211008-v040-ts.csv)
+
 ## Phase 11 — Stability and performance (v0.3.1 repeated results)
 
 Measured on the same Windows x64 machine (AMD Ryzen 7 4800H, 16 logical CPUs, Windows build 26100) comparing the Phase 11 starting baseline (`v0.3.0`) against `v0.3.1` (1,033,216 B / 1,009.00 KiB executable, 0 bundled DLLs) using paired alternating rounds after warm-up.
