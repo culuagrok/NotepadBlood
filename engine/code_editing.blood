@@ -1,0 +1,430 @@
+namespace engine
+
+const MAX_BRACKET_SCAN_BYTES: u64 = 65536u64
+
+/// Byte offsets of a matching open/close bracket pair.
+@derive(Copy, Eq, Show)
+pub struct BracketMatch {
+    pub open: u64
+    pub close: u64
+}
+
+fn is_open_bracket(c: u8) -> bool { c == 40u8 || c == 91u8 || c == 123u8 }   // ( [ {
+fn is_close_bracket(c: u8) -> bool { c == 41u8 || c == 93u8 || c == 125u8 } // ) ] }
+
+fn matching_pair(c: u8) -> u8 {
+    match c {
+        40u8 => 41u8
+        41u8 => 40u8
+        91u8 => 93u8
+        93u8 => 91u8
+        123u8 => 125u8
+        125u8 => 123u8
+        _ => 0u8
+    }
+}
+
+/// Find the matching `()`, `[]`, or `{}` bracket pair for a caret at `offset`
+/// (checking the byte at `offset` first, then `offset - 1`). Bounded scan so giant files never stall.
+pub fn find_matching_bracket(b: Buffer, offset: u64) -> Option<BracketMatch> {
+    let total = b.byte_len()
+    if total == 0u64 || offset > total { return .None }
+
+    let probe = total
+    let ch = 0u8
+    if offset < total {
+        let c0 = (try b.byte_at(offset)).ok() ?? 0u8
+        if is_open_bracket(c0) || is_close_bracket(c0) {
+            probe = offset
+            ch = c0
+        }
+    }
+    if probe == total && offset > 0u64 {
+        let c1 = (try b.byte_at(offset - 1u64)).ok() ?? 0u8
+        if is_open_bracket(c1) || is_close_bracket(c1) {
+            probe = offset - 1u64
+            ch = c1
+        }
+    }
+    if probe == total { return .None }
+
+    let mate = matching_pair(ch)
+    if is_open_bracket(ch) {
+        let limit = if total - probe > MAX_BRACKET_SCAN_BYTES { probe + MAX_BRACKET_SCAN_BYTES } else { total }
+        let depth = 1u64
+        let pos = probe + 1u64
+        while pos < limit {
+            let c = (try b.byte_at(pos)).ok() ?? 0u8
+            if c == ch {
+                depth += 1u64
+            } else if c == mate {
+                depth -= 1u64
+                if depth == 0u64 {
+                    return .Some(BracketMatch { open: probe, close: pos })
+                }
+            }
+            pos += 1u64
+        }
+        return .None
+    }
+
+    // Close bracket: scan backward.
+    let floor = if probe > MAX_BRACKET_SCAN_BYTES { probe - MAX_BRACKET_SCAN_BYTES } else { 0u64 }
+    let depth = 1u64
+    let pos = probe
+    while pos > floor {
+        pos -= 1u64
+        let c = (try b.byte_at(pos)).ok() ?? 0u8
+        if c == ch {
+            depth += 1u64
+        } else if c == mate {
+            depth -= 1u64
+            if depth == 0u64 {
+                return .Some(BracketMatch { open: pos, close: probe })
+            }
+        }
+    }
+    .None
+}
+
+/// Number of decimal digits required to display line numbers `1..=line_count` (minimum 2).
+pub fn gutter_digits(line_count: u64) -> u32 {
+    let n = if line_count == 0u64 { 1u64 } else { line_count }
+    let d = std.text.decimal_len(n).to_u32()
+    if d < 2u32 { 2u32 } else { d }
+}
+
+// ---------------------------------------------------------------------------
+// Multi-cursor & Column Selection commands on Editor
+// ---------------------------------------------------------------------------
+
+/// Find the next literal occurrence of `needle` in `b` starting at `from_byte`, wrapping around if needed.
+fn find_literal_in_buffer(b: Buffer, needle: str, from_byte: u64) -> Option<u64> {
+    if needle.is_empty() || needle.len() > b.byte_len() { return .None }
+    let text = b.to_str()
+    if from_byte <= text.len() {
+        if (try text.find_from(needle, from_byte)).ok() is .Some(pos) {
+            return .Some(pos)
+        }
+    }
+    if from_byte > 0u64 {
+        if (try text.find(needle)).ok() is .Some(pos) && pos < from_byte {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// Ctrl+D: if primary selection is empty, select the word at caret; otherwise add the next occurrence.
+pub fn Editor.select_next_occurrence(mut e: Editor) -> bool fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let prim = e.primary_selection()
+    if prim.is_empty() {
+        let wr = try { word_range_at(e.buffer(), prim.head)? } catch { err => fail EditError.Buffer { err: err } }
+        if wr.is_empty() { return false }
+        e.set_selections(SelectionSet.single(Selection.new(wr.start.value, wr.end.value)))?
+        return true
+    }
+    let needle = try { e.buffer().slice(prim.start(), prim.end())? } catch { err => fail EditError.Buffer { err: err } }
+    if needle.is_empty() { return false }
+
+    // Search forward from the last-added primary selection's end, skipping already-selected spans.
+    let search_from = prim.end()
+    let max_tries = e.selections().len() + 2u64
+    let tries = 0u64
+    while tries < max_tries {
+        let .Some(found) = find_literal_in_buffer(e.buffer(), needle, search_from) else { return false }
+        let found_end = found + needle.len()
+        let already = false
+        let existing = e.selections().selections()
+        for i in 0u64..existing.len() {
+            if existing[i].start() == found && existing[i].end() == found_end {
+                already = true
+                break
+            }
+        }
+        if !already {
+            e.add_selection(Selection.new(found, found_end))?
+            return true
+        }
+        search_from = found_end
+        if search_from >= e.byte_len() { search_from = 0u64 }
+        tries += 1u64
+    }
+    false
+}
+
+/// Alt+F3: select every non-overlapping literal occurrence of the primary selection (or word at caret).
+pub fn Editor.select_all_occurrences(mut e: Editor) -> u64 fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let prim = e.primary_selection()
+    let needle = if prim.is_empty() {
+        let wr = try { word_range_at(e.buffer(), prim.head)? } catch { err => fail EditError.Buffer { err: err } }
+        if wr.is_empty() { return 0u64 }
+        try { e.buffer().slice(wr.start.value, wr.end.value)? } catch { err => fail EditError.Buffer { err: err } }
+    } else {
+        try { e.buffer().slice(prim.start(), prim.end())? } catch { err => fail EditError.Buffer { err: err } }
+    }
+    if needle.is_empty() { return 0u64 }
+
+    let text = e.text()
+    let found = Vec.new<Selection>()
+    let at = 0u64
+    let prim_idx = 0u64
+    while at + needle.len() <= text.len() {
+        let .Some(pos) = (try text.find_from(needle, at)).ok() else { break }
+        let end = pos + needle.len()
+        if pos == prim.start() && end == prim.end() {
+            prim_idx = found.len()
+        }
+        found.push(Selection.new(pos, end))
+        at = end
+    }
+    if found.is_empty() { return 0u64 }
+    let count = found.len()
+    e.set_selections(SelectionSet.from_vec(move found, prim_idx))?
+    count
+}
+
+/// Ctrl+Shift+L: split every multi-line selection into one selection per covered logical line.
+pub fn Editor.split_selection_into_lines(mut e: Editor) fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let raw = e.selections().selections()
+    let out = Vec.new<Selection>()
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let s_lc = try { e.buffer().byte_to_line_col(ByteOffset.new(sel.start()))? } catch { err => fail EditError.Buffer { err: err } }
+        let e_lc = try { e.buffer().byte_to_line_col(ByteOffset.new(sel.end()))? } catch { err => fail EditError.Buffer { err: err } }
+        // If selection ends cleanly at col 0 of a subsequent line, don't include that empty tail line.
+        let last_line = if e_lc.line > s_lc.line && e_lc.col_bytes == 0u64 { e_lc.line - 1u64 } else { e_lc.line }
+        for l in s_lc.line..=last_line {
+            let lr = try { e.buffer().line_byte_range(l)? } catch { err => fail EditError.Buffer { err: err } }
+            let a = if l == s_lc.line { sel.start() } else { lr.start.value }
+            let c = if l == e_lc.line { sel.end() } else { lr.end.value }
+            out.push(Selection.new(a, c))
+        }
+    }
+    let last_idx = if out.is_empty() { 0u64 } else { out.len() - 1u64 }
+    e.set_selections(SelectionSet.from_vec(move out, last_idx))?
+}
+
+/// Ctrl+L: expand every selection to cover complete logical lines (including trailing `\n`).
+pub fn Editor.expand_selection_to_line(mut e: Editor) fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let raw = e.selections().selections()
+    let prim_idx = e.selections().primary_index()
+    let out = Vec.with_capacity<Selection>(raw.len())
+    let total_lines = e.line_count()
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let s_lc = try { e.buffer().byte_to_line_col(ByteOffset.new(sel.start()))? } catch { err => fail EditError.Buffer { err: err } }
+        let e_lc = try { e.buffer().byte_to_line_col(ByteOffset.new(sel.end()))? } catch { err => fail EditError.Buffer { err: err } }
+        let start_b = try { e.buffer().line_start_byte(s_lc.line)?.value } catch { err => fail EditError.Buffer { err: err } }
+        let end_line = if !sel.is_empty() && e_lc.line > s_lc.line && e_lc.col_bytes == 0u64 {
+            e_lc.line
+        } else {
+            e_lc.line
+        }
+        let target_line = if end_line < total_lines { end_line } else { total_lines - 1u64 }
+        let full_r = try { e.buffer().line_full_byte_range(target_line)? } catch { err => fail EditError.Buffer { err: err } }
+        out.push(Selection.new(start_b, full_r.end.value))
+    }
+    e.set_selections(SelectionSet.from_vec(move out, prim_idx))?
+}
+
+/// Ctrl+Alt+Up / Ctrl+Alt+Down: add a caret one line above the topmost or below the bottommost selection.
+pub fn Editor.add_caret_vertical(mut e: Editor, down: bool) -> bool fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let raw = e.selections().selections()
+    let ref_sel = if down { raw[raw.len() - 1u64] } else { raw[0u64] }
+    let lc = try { e.buffer().byte_to_line_col(ByteOffset.new(ref_sel.head))? } catch { err => fail EditError.Buffer { err: err } }
+    if !down && lc.line == 0u64 { return false }
+    if down && lc.line + 1u64 >= e.line_count() { return false }
+    let gcol = match ref_sel.goal_col {
+        .Some(g) => g
+        .None => try { grapheme_col_at(e.buffer(), ref_sel.head)? } catch { err => fail EditError.Buffer { err: err } }
+    }
+    let next_line = if down { lc.line + 1u64 } else { lc.line - 1u64 }
+    let off = try { offset_at_grapheme_col(e.buffer(), next_line, gcol)? } catch { err => fail EditError.Buffer { err: err } }
+    e.add_selection(Selection.with_goal(off, off, .Some(gcol)))?
+    true
+}
+
+/// Column / box selection across logical lines `[line_a..=line_b]` between grapheme columns `[col_a..col_b]`.
+pub fn Editor.select_column_box(mut e: Editor, line_a: u64, col_a: u64, line_b: u64, col_b: u64) fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let total_lines = e.line_count()
+    let la = if line_a >= total_lines { total_lines - 1u64 } else { line_a }
+    let lb = if line_b >= total_lines { total_lines - 1u64 } else { line_b }
+    let first_line = std.num.min(la, lb)
+    let last_line = std.num.max(la, lb)
+    let reversed = col_b < col_a
+    let lo_col = std.num.min(col_a, col_b)
+    let hi_col = std.num.max(col_a, col_b)
+
+    let sels = Vec.with_capacity<Selection>((last_line - first_line) + 1u64)
+    for l in first_line..=last_line {
+        let s_off = try { offset_at_grapheme_col(e.buffer(), l, lo_col)? } catch { err => fail EditError.Buffer { err: err } }
+        let e_off = try { offset_at_grapheme_col(e.buffer(), l, hi_col)? } catch { err => fail EditError.Buffer { err: err } }
+        if reversed {
+            sels.push(Selection.new(e_off, s_off))
+        } else {
+            sels.push(Selection.new(s_off, e_off))
+        }
+    }
+    let prim_idx = if lb >= la { sels.len() - 1u64 } else { 0u64 }
+    e.set_selections(SelectionSet.from_vec(move sels, prim_idx))?
+}
+
+// ---------------------------------------------------------------------------
+// Indentation & Auto-Indent (atomic grouped undo!)
+// ---------------------------------------------------------------------------
+
+fn collect_touched_lines(b: Buffer, sels: SelectionSet) -> Vec<u64> fails { BufferError } {
+    let raw = sels.selections()
+    let lines = Vec.new<u64>()
+    let last_pushed = std.u64.MAX
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let s_lc = b.byte_to_line_col(ByteOffset.new(sel.start()))?
+        let e_lc = b.byte_to_line_col(ByteOffset.new(sel.end()))?
+        let end_line = if !sel.is_empty() && e_lc.line > s_lc.line && e_lc.col_bytes == 0u64 {
+            e_lc.line - 1u64
+        } else {
+            e_lc.line
+        }
+        for l in s_lc.line..=end_line {
+            if last_pushed == std.u64.MAX || l > last_pushed {
+                lines.push(l)
+                last_pushed = l
+            }
+        }
+    }
+    lines
+}
+
+/// Indent every logical line touched by any selection as one atomic undoable transaction.
+pub fn Editor.indent_lines(mut e: Editor, indent: str) fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    if indent.is_empty() { return }
+    let lines = try { collect_touched_lines(e.buffer(), e.selections())? } catch { err => fail EditError.Buffer { err: err } }
+    let edits = Vec.with_capacity<EditSpec>(lines.len())
+    for l in lines {
+        let start = try { e.buffer().line_start_byte(l)?.value } catch { err => fail EditError.Buffer { err: err } }
+        edits.push(EditSpec.insert(start, indent.clone()))
+    }
+    // Shift every selection endpoint cleanly by the number of inserted indent bytes before it.
+    let ind_len = indent.len()
+    let raw = e.selections().selections()
+    let shifted = Vec.with_capacity<Selection>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let a_shift = 0u64
+        let h_shift = 0u64
+        for j in 0u64..edits.len() {
+            if edits[j].start <= sel.anchor { a_shift += ind_len }
+            if edits[j].start <= sel.head { h_shift += ind_len }
+        }
+        shifted.push(Selection.new(sel.anchor + a_shift, sel.head + h_shift))
+    }
+    let after_sels = SelectionSet.from_vec(move shifted, e.selections().primary_index())
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .Some(move after_sels),
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+}
+
+/// Outdent every logical line touched by any selection (removing up to `spaces` leading spaces or 1 tab).
+pub fn Editor.outdent_lines(mut e: Editor, spaces: u64) fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let max_sp = if spaces == 0u64 { 4u64 } else { spaces }
+    let lines = try { collect_touched_lines(e.buffer(), e.selections())? } catch { err => fail EditError.Buffer { err: err } }
+    let edits = Vec.new<EditSpec>()
+    for l in lines {
+        let lr = try { e.buffer().line_byte_range(l)? } catch { err => fail EditError.Buffer { err: err } }
+        let start = lr.start.value
+        let end = lr.end.value
+        if start >= end { continue }
+        let first_b = try { e.buffer().byte_at(start)? } catch { err => fail EditError.Buffer { err: err } }
+        let cut = 0u64
+        if first_b == 9u8 {
+            cut = 1u64
+        } else {
+            while cut < max_sp && start + cut < end {
+                let c = try { e.buffer().byte_at(start + cut)? } catch { err => fail EditError.Buffer { err: err } }
+                if c != 32u8 { break }
+                cut += 1u64
+            }
+        }
+        if cut > 0u64 {
+            edits.push(EditSpec.delete(start, start + cut))
+        }
+    }
+    if edits.is_empty() { return }
+
+    // Adjust every selection endpoint for the removed leading bytes.
+    let raw = e.selections().selections()
+    let shifted = Vec.with_capacity<Selection>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let new_a = sel.anchor
+        let new_h = sel.head
+        let da = 0u64
+        let dh = 0u64
+        for j in 0u64..edits.len() {
+            let es = edits[j].start
+            let ee = edits[j].end
+            let cut = ee - es
+            if sel.anchor >= ee { da += cut }
+            else if sel.anchor > es { da += sel.anchor - es }
+            if sel.head >= ee { dh += cut }
+            else if sel.head > es { dh += sel.head - es }
+        }
+        new_a -= da
+        new_h -= dh
+        shifted.push(Selection.new(new_a, new_h))
+    }
+    let after_sels = SelectionSet.from_vec(move shifted, e.selections().primary_index())
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .Some(move after_sels),
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+}
+
+/// Insert `\n` + current line's leading whitespace at every active cursor as one atomic undo step.
+pub fn Editor.insert_newline_auto_indent(mut e: Editor) fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let raw = e.selections().selections()
+    let edits = Vec.with_capacity<EditSpec>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        let lc = try { e.buffer().byte_to_line_col(ByteOffset.new(sel.start()))? } catch { err => fail EditError.Buffer { err: err } }
+        let line_start = sel.start() - lc.col_bytes
+        let ws_end = line_start
+        while ws_end < sel.start() {
+            let c = try { e.buffer().byte_at(ws_end)? } catch { err => fail EditError.Buffer { err: err } }
+            if c != 32u8 && c != 9u8 { break }
+            ws_end += 1u64
+        }
+        let indent = try { e.buffer().slice(line_start, ws_end)? } catch { err => fail EditError.Buffer { err: err } }
+        let ins = "\n"
+        ins.push(indent)
+        edits.push(EditSpec.replace(sel.start(), sel.end(), move ins))
+    }
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+}

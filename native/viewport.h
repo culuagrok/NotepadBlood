@@ -201,6 +201,29 @@ int np_clipboard_set_utf16(HWND owner, const wchar_t *text, uint32_t len);
 // Returns number of UTF-16 code units needed (excluding NUL); writes into `buf` when `buf && cap > 0`.
 uint32_t np_clipboard_get_utf16(HWND owner, wchar_t *buf, uint32_t cap);
 
+// ---------------------------------------------------------------------------
+// Phase 7 & 8: Line numbers gutter, current-line highlight, multi-carets,
+// bracket match boxes, and search match highlights
+// ---------------------------------------------------------------------------
+
+enum NpHighlightKind {
+    NP_HL_BRACKET = 1,
+    NP_HL_MATCH   = 2,
+    NP_HL_ACTIVE_MATCH = 3
+};
+
+typedef struct NpHighlightSpan {
+    uint32_t start_u16;
+    uint32_t len_u16;
+    uint32_t kind;
+} NpHighlightSpan;
+
+void np_vp_set_chrome_options(NpViewport *vp, int show_line_numbers, int highlight_current_line, uint64_t total_lines);
+float np_vp_gutter_width_dip(const NpViewport *vp);
+int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_line,
+                          const uint32_t *carets_u16, uint32_t caret_count,
+                          const NpHighlightSpan *highlights, uint32_t highlight_count);
+
 #ifdef __cplusplus
 }
 #endif

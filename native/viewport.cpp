@@ -33,6 +33,12 @@ typedef struct VpPalette {
     D2D1_COLOR_F styles[NP_STYLE_COUNT];
     D2D1_COLOR_F selection;
     D2D1_COLOR_F caret;
+    D2D1_COLOR_F gutter_bg;
+    D2D1_COLOR_F gutter_ink;
+    D2D1_COLOR_F current_line;
+    D2D1_COLOR_F bracket_bg;
+    D2D1_COLOR_F match_bg;
+    D2D1_COLOR_F active_match_bg;
 } VpPalette;
 
 static D2D1_COLOR_F rgb_f(uint32_t hex, float a) {
@@ -56,6 +62,12 @@ static VpPalette vp_palette(int dark) {
         p.styles[NP_STYLE_KEY]     = rgb_f(0x006877, 1.0f);
         p.selection = rgb_f(0x2563eb, 0.25f);
         p.caret     = rgb_f(0x181a1f, 1.0f);
+        p.gutter_bg = rgb_f(0xf8f9fa, 1.0f);
+        p.gutter_ink = rgb_f(0x6b7280, 1.0f);
+        p.current_line = rgb_f(0x2563eb, 0.06f);
+        p.bracket_bg = rgb_f(0x2563eb, 0.18f);
+        p.match_bg = rgb_f(0xf59e0b, 0.30f);
+        p.active_match_bg = rgb_f(0xf97316, 0.55f);
     } else {
         p.page = rgb_f(0x181a1f, 1.0f);
         p.styles[NP_STYLE_PLAIN]   = rgb_f(0xeceff4, 1.0f);
@@ -66,6 +78,12 @@ static VpPalette vp_palette(int dark) {
         p.styles[NP_STYLE_KEY]     = rgb_f(0x67dbda, 1.0f);
         p.selection = rgb_f(0x60a5fa, 0.33f);
         p.caret     = rgb_f(0xeceff4, 1.0f);
+        p.gutter_bg = rgb_f(0x1f2229, 1.0f);
+        p.gutter_ink = rgb_f(0x8b95a5, 1.0f);
+        p.current_line = rgb_f(0x60a5fa, 0.09f);
+        p.bracket_bg = rgb_f(0x60a5fa, 0.28f);
+        p.match_bg = rgb_f(0xfbbf24, 0.28f);
+        p.active_match_bg = rgb_f(0xfb923c, 0.52f);
     }
     return p;
 }
@@ -129,12 +147,23 @@ typedef struct ActiveLine {
     NpSelectionSpan *selections;
     uint32_t selection_count;
     int32_t caret_u16;
+    int is_current_line;
+    uint32_t *extra_carets;
+    uint32_t extra_caret_count;
+    NpHighlightSpan *highlights;
+    uint32_t highlight_count;
 } ActiveLine;
 
 typedef struct BrushSet {
     ID2D1SolidColorBrush *styles[NP_STYLE_COUNT];
     ID2D1SolidColorBrush *selection;
     ID2D1SolidColorBrush *caret;
+    ID2D1SolidColorBrush *gutter_bg;
+    ID2D1SolidColorBrush *gutter_ink;
+    ID2D1SolidColorBrush *current_line;
+    ID2D1SolidColorBrush *bracket_bg;
+    ID2D1SolidColorBrush *match_bg;
+    ID2D1SolidColorBrush *active_match_bg;
     int dark;
 } BrushSet;
 
@@ -208,6 +237,11 @@ struct NpViewport {
     uint32_t acc_sel_end;
     int acc_read_only;
     VpUiaProvider *uia;
+
+    // Phase 7: line-number gutter and current-line highlight options.
+    int show_line_numbers;
+    int highlight_current_line;
+    uint64_t total_lines;
 };
 
 static void vp_emit_input(NpViewport *vp, const NpInputEvent *ev) {
@@ -282,6 +316,12 @@ static void release_brushes(BrushSet *bs) {
         bs->caret->Release();
         bs->caret = NULL;
     }
+    if (bs->gutter_bg) { bs->gutter_bg->Release(); bs->gutter_bg = NULL; }
+    if (bs->gutter_ink) { bs->gutter_ink->Release(); bs->gutter_ink = NULL; }
+    if (bs->current_line) { bs->current_line->Release(); bs->current_line = NULL; }
+    if (bs->bracket_bg) { bs->bracket_bg->Release(); bs->bracket_bg = NULL; }
+    if (bs->match_bg) { bs->match_bg->Release(); bs->match_bg = NULL; }
+    if (bs->active_match_bg) { bs->active_match_bg->Release(); bs->active_match_bg = NULL; }
 }
 
 static int ensure_brushes(ID2D1RenderTarget *rt, BrushSet *bs, int dark) {
@@ -296,7 +336,13 @@ static int ensure_brushes(ID2D1RenderTarget *rt, BrushSet *bs, int dark) {
         }
     }
     if (FAILED(rt->CreateSolidColorBrush(pal.selection, &bs->selection)) ||
-        FAILED(rt->CreateSolidColorBrush(pal.caret, &bs->caret))) {
+        FAILED(rt->CreateSolidColorBrush(pal.caret, &bs->caret)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.gutter_bg, &bs->gutter_bg)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.gutter_ink, &bs->gutter_ink)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.current_line, &bs->current_line)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.bracket_bg, &bs->bracket_bg)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.match_bg, &bs->match_bg)) ||
+        FAILED(rt->CreateSolidColorBrush(pal.active_match_bg, &bs->active_match_bg))) {
         release_brushes(bs);
         return 0;
     }
@@ -310,6 +356,8 @@ static void free_active_lines(NpViewport *vp) {
         free(vp->active[i].text);
         free(vp->active[i].styles);
         free(vp->active[i].selections);
+        free(vp->active[i].extra_carets);
+        free(vp->active[i].highlights);
     }
     free(vp->active);
     vp->active = NULL;
@@ -336,9 +384,23 @@ static float vp_height_dip(const NpViewport *vp) {
     return ((float)vp->height_px * 96.0f) / eff_dpi;
 }
 
+float np_vp_gutter_width_dip(const NpViewport *vp) {
+    if (!vp || !vp->show_line_numbers) return 0.0f;
+    uint64_t n = vp->total_lines > 0 ? vp->total_lines : 1;
+    uint32_t digits = 1;
+    while (n >= 10) { n /= 10; digits++; }
+    if (digits < 2) digits = 2;
+    float cw = vp->base_char_width_dip > 1.0f ? vp->base_char_width_dip : 8.0f;
+    return (float)(digits + 2) * cw + 8.0f;
+}
+
+static float vp_text_origin_x(const NpViewport *vp) {
+    return np_vp_gutter_width_dip(vp) + vp->padding_x_dip - vp->scroll_x_dip;
+}
+
 static float vp_text_width_dip(const NpViewport *vp) {
     if (!vp->word_wrap) return VP_NOWRAP_WIDTH;
-    float w = vp_width_dip(vp) - vp->padding_x_dip * 2.0f;
+    float w = vp_width_dip(vp) - np_vp_gutter_width_dip(vp) - vp->padding_x_dip * 2.0f;
     return w > 32.0f ? w : 32.0f;
 }
 
@@ -569,8 +631,15 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
     rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
     rt->Clear(pal.page);
 
+    float view_w = vp_width_dip(vp);
     float view_h = vp_height_dip(vp);
-    float origin_x = vp->padding_x_dip - vp->scroll_x_dip;
+    float gutter_w = np_vp_gutter_width_dip(vp);
+    float origin_x = vp_text_origin_x(vp);
+
+    if (gutter_w > 0.0f) {
+        D2D1_RECT_F gr = D2D1::RectF(0.0f, 0.0f, gutter_w, view_h);
+        rt->FillRectangle(gr, bs->gutter_bg);
+    }
 
     for (uint32_t i = 0; i < vp->active_count; ++i) {
         const ActiveLine *al = &vp->active[i];
@@ -580,6 +649,46 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
 
         IDWriteTextLayout *layout = vp->cache[al->cache_slot].layout;
         if (!layout) continue;
+
+        // 0. Current-line highlight across the full text area (covering all wrapped visual rows).
+        if (vp->highlight_current_line && (al->is_current_line || al->caret_u16 >= 0 || al->extra_caret_count > 0)) {
+            D2D1_RECT_F cl = D2D1::RectF(gutter_w, draw_y, view_w, draw_y + al->height_dip);
+            rt->FillRectangle(cl, bs->current_line);
+        }
+
+        // 0b. Line number in gutter (aligned to first visual row of wrapped line).
+        if (gutter_w > 0.0f && vp->format) {
+            wchar_t num_buf[32];
+            int nlen = swprintf(num_buf, 32, L"%llu", (unsigned long long)(al->line_index + 1));
+            if (nlen > 0) {
+                D2D1_RECT_F nr = D2D1::RectF(4.0f, draw_y, gutter_w - 8.0f, draw_y + vp->base_line_height_dip);
+                rt->DrawText(num_buf, (UINT32)nlen, vp->format, nr, bs->gutter_ink);
+            }
+        }
+
+        // 0c. Bracket-match and search-match highlight boxes behind text.
+        for (uint32_t h = 0; h < al->highlight_count; ++h) {
+            uint32_t h_start = al->highlights[h].start_u16;
+            uint32_t h_len = al->highlights[h].len_u16;
+            if (h_len == 0 || h_start >= al->text_len) continue;
+            if (h_len > al->text_len - h_start) h_len = al->text_len - h_start;
+            ID2D1SolidColorBrush *hbrush = al->highlights[h].kind == NP_HL_ACTIVE_MATCH ? bs->active_match_bg :
+                                           al->highlights[h].kind == NP_HL_MATCH ? bs->match_bg : bs->bracket_bg;
+            UINT32 needed = 0;
+            layout->HitTestTextRange(h_start, h_len, origin_x, draw_y, NULL, 0, &needed);
+            if (needed == 0) continue;
+            DWRITE_HIT_TEST_METRICS stack_m[16];
+            DWRITE_HIT_TEST_METRICS *hm = stack_m;
+            if (needed > 16) hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
+            if (hm && SUCCEEDED(layout->HitTestTextRange(h_start, h_len, origin_x, draw_y, hm, needed, &needed))) {
+                for (UINT32 k = 0; k < needed; ++k) {
+                    D2D1_RECT_F r = D2D1::RectF(hm[k].left, hm[k].top,
+                                                hm[k].left + hm[k].width, hm[k].top + hm[k].height);
+                    rt->FillRectangle(r, hbrush);
+                }
+            }
+            if (hm != stack_m) free(hm);
+        }
 
         // 1. Selection rectangles behind text (using identical HitTestTextRange measurements).
         for (uint32_t s = 0; s < al->selection_count; ++s) {
@@ -634,10 +743,24 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
             }
         }
 
-        // 3. Caret beam using identical HitTestTextPosition measurements.
+        // 3. Caret beam(s) using identical HitTestTextPosition measurements.
         if (al->caret_u16 >= 0) {
             uint32_t pos = (uint32_t)al->caret_u16;
             if (pos > al->text_len) pos = al->text_len;
+            FLOAT cx = 0.0f, cy = 0.0f;
+            DWRITE_HIT_TEST_METRICS cm;
+            memset(&cm, 0, sizeof(cm));
+            if (SUCCEEDED(layout->HitTestTextPosition(pos, FALSE, &cx, &cy, &cm))) {
+                float ch = cm.height > 1.0f ? cm.height : vp->base_line_height_dip;
+                D2D1_RECT_F cr = D2D1::RectF(origin_x + cx, draw_y + cy,
+                                             origin_x + cx + 1.5f, draw_y + cy + ch);
+                rt->FillRectangle(cr, bs->caret);
+            }
+        }
+        for (uint32_t ci = 0; ci < al->extra_caret_count; ++ci) {
+            uint32_t pos = al->extra_carets[ci];
+            if (pos > al->text_len) pos = al->text_len;
+            if ((int32_t)pos == al->caret_u16) continue;
             FLOAT cx = 0.0f, cy = 0.0f;
             DWRITE_HIT_TEST_METRICS cm;
             memset(&cm, 0, sizeof(cm));
@@ -1363,7 +1486,7 @@ int np_vp_hit_test(NpViewport *vp, float x_dip, float y_dip, NpHitTest *out) {
     IDWriteTextLayout *layout = vp->cache[target->cache_slot].layout;
     if (!layout) return 0;
 
-    float origin_x = vp->padding_x_dip - vp->scroll_x_dip;
+    float origin_x = vp_text_origin_x(vp);
     float draw_y = target->y_dip - vp->scroll_y_dip;
     BOOL is_trailing = FALSE, is_inside = FALSE;
     DWRITE_HIT_TEST_METRICS hm;
@@ -1405,7 +1528,7 @@ int np_vp_caret_rect(NpViewport *vp, uint64_t line_index, uint32_t col_u16, NpCa
     memset(&cm, 0, sizeof(cm));
     if (FAILED(layout->HitTestTextPosition(col_u16, FALSE, &cx, &cy, &cm))) return 0;
 
-    float origin_x = vp->padding_x_dip - vp->scroll_x_dip;
+    float origin_x = vp_text_origin_x(vp);
     float draw_y = al->y_dip - vp->scroll_y_dip;
     out->x_dip = origin_x + cx;
     out->y_dip = draw_y + cy;
@@ -1424,7 +1547,7 @@ uint32_t np_vp_selection_rects(NpViewport *vp, uint64_t line_index, uint32_t sta
     if (!layout) return 0;
 
     if (len_u16 > al->text_len - start_u16) len_u16 = al->text_len - start_u16;
-    float origin_x = vp->padding_x_dip - vp->scroll_x_dip;
+    float origin_x = vp_text_origin_x(vp);
     float draw_y = al->y_dip - vp->scroll_y_dip;
 
     UINT32 needed = 0;
@@ -2296,6 +2419,76 @@ uint32_t np_vp_datetime_ffi(uint16_t *buf, size_t cap) {
     memcpy(buf, stamp, len * sizeof(wchar_t));
     buf[len] = 0;
     return (uint32_t)len;
+}
+
+void np_vp_set_chrome_options(NpViewport *vp, int show_line_numbers, int highlight_current_line, uint64_t total_lines) {
+    if (!vp) return;
+    int changed_gutter = (vp->show_line_numbers != (show_line_numbers ? 1 : 0)) || (vp->total_lines != total_lines);
+    vp->show_line_numbers = show_line_numbers ? 1 : 0;
+    vp->highlight_current_line = highlight_current_line ? 1 : 0;
+    vp->total_lines = total_lines > 0 ? total_lines : 1;
+    if (changed_gutter && vp->word_wrap) {
+        relayout_active_lines(vp);
+    }
+    if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
+}
+
+int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_line,
+                          const uint32_t *carets_u16, uint32_t caret_count,
+                          const NpHighlightSpan *highlights, uint32_t highlight_count) {
+    if (!vp || !vp->active) return 0;
+    ActiveLine *al = NULL;
+    for (uint32_t i = 0; i < vp->active_count; ++i) {
+        if (vp->active[i].line_index == line_index) { al = &vp->active[i]; break; }
+    }
+    if (!al) return 0;
+    al->is_current_line = is_current_line ? 1 : 0;
+
+    free(al->extra_carets);
+    al->extra_carets = NULL;
+    al->extra_caret_count = 0;
+    if (caret_count > 0 && carets_u16) {
+        al->extra_carets = (uint32_t *)malloc(sizeof(uint32_t) * caret_count);
+        if (!al->extra_carets) return 0;
+        memcpy(al->extra_carets, carets_u16, sizeof(uint32_t) * caret_count);
+        al->extra_caret_count = caret_count;
+    }
+
+    free(al->highlights);
+    al->highlights = NULL;
+    al->highlight_count = 0;
+    if (highlight_count > 0 && highlights) {
+        al->highlights = (NpHighlightSpan *)malloc(sizeof(NpHighlightSpan) * highlight_count);
+        if (!al->highlights) return 0;
+        memcpy(al->highlights, highlights, sizeof(NpHighlightSpan) * highlight_count);
+        al->highlight_count = highlight_count;
+    }
+    return 1;
+}
+
+void np_vp_chrome_ffi(uint64_t handle, int32_t show_line_numbers, int32_t highlight_current_line, uint64_t total_lines) {
+    np_vp_set_chrome_options((NpViewport *)(uintptr_t)handle, show_line_numbers, highlight_current_line, total_lines);
+}
+
+int32_t np_vp_line_extras_ffi(uint64_t handle, uint64_t line_index, int32_t is_current_line,
+                              const uint32_t *carets, size_t caret_len,
+                              const uint32_t *hl_triples, size_t hl_u32_len) {
+    uint32_t hcount = (uint32_t)(hl_u32_len / 3);
+    NpHighlightSpan stack_hl[32];
+    NpHighlightSpan *hl = stack_hl;
+    if (hcount > 32) {
+        hl = (NpHighlightSpan *)malloc(sizeof(NpHighlightSpan) * hcount);
+        if (!hl) return 0;
+    }
+    for (uint32_t i = 0; i < hcount; ++i) {
+        hl[i].start_u16 = hl_triples[i * 3];
+        hl[i].len_u16   = hl_triples[i * 3 + 1];
+        hl[i].kind      = hl_triples[i * 3 + 2];
+    }
+    int ok = np_vp_set_line_extras((NpViewport *)(uintptr_t)handle, line_index, is_current_line,
+                                   carets, (uint32_t)caret_len, hl, hcount);
+    if (hl != stack_hl) free(hl);
+    return ok;
 }
 
 } // extern "C"

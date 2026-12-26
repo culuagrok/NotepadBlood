@@ -364,11 +364,50 @@ static void verify_font_fallback_and_hwnd(void) {
     DestroyWindow(parent);
 }
 
+static void verify_gutter_current_line_brackets_and_wrapped_carets(void) {
+    const wchar_t *wrapped = L"fn wrap_test(a: [int]) { return (a[0] + 1234567890 + 9876543210); }";
+    NpLineInput lines[2] = {
+        { 0, wrapped, (uint32_t)wcslen(wrapped), NULL, 0, NULL, 0, 12 },
+        { 1, L"second", 6, NULL, 0, NULL, 0, -1 },
+    };
+    NpViewport *vp = np_vp_create(1);
+    assert(vp != NULL);
+    np_vp_set_style(vp, L"Consolas", 12.0f, 100, 96, 1, 1);
+    np_vp_set_chrome_options(vp, 1, 1, 250);
+    np_vp_set_viewport_size(vp, 260, 140);
+    assert(np_vp_gutter_width_dip(vp) > 24.0f);
+    assert(np_vp_set_lines(vp, 1, lines, 2));
+    assert(np_vp_line_visual_rows(vp, 0) >= 2);
+
+    // Add multiple carets on wrapped line 0 + bracket highlight boxes on '(' and ')'.
+    uint32_t carets[] = { 12, 45 };
+    NpHighlightSpan hls[] = { { 12, 1, NP_HL_BRACKET }, { 21, 1, NP_HL_BRACKET } };
+    assert(np_vp_set_line_extras(vp, 0, 1, carets, 2, hls, 2));
+
+    // Caret & hit testing account for the gutter offset cleanly on wrapped rows!
+    NpCaretRect c45;
+    assert(np_vp_caret_rect(vp, 0, 45, &c45) && c45.valid);
+    assert(c45.x_dip >= np_vp_gutter_width_dip(vp));
+    assert(c45.visual_row >= 1);
+    NpHitTest h45;
+    assert(np_vp_hit_test(vp, c45.x_dip + 0.5f, c45.y_dip + c45.height_dip * 0.5f, &h45));
+    assert(h45.line_index == 0 && h45.col_u16 == 45 && h45.visual_row == c45.visual_row);
+
+    // Render to DIB and verify gutter background (#1f2229) vs page background (#181a1f).
+    uint32_t *px = (uint32_t *)calloc(260u * 140u, sizeof(uint32_t));
+    assert(px && np_vp_render_to_dib(vp, px, 260, 140));
+    assert((px[0] & 0x00FFFFFF) == 0x1f2229);
+    assert((px[139u * 260u + 259u] & 0x00FFFFFF) == 0x181a1f);
+    free(px);
+    np_vp_destroy(vp);
+}
+
 int main(void) {
     verify_themes_colors_and_dpi();
     verify_empty_lines_and_auto_rewrap();
     verify_wrap_zoom_scroll_and_cache();
     verify_font_fallback_and_hwnd();
+    verify_gutter_current_line_brackets_and_wrapped_carets();
     puts("DirectWrite/Direct2D viewport glyphs, colors, themes, DPI, wrap, zoom, scroll and hit testing passed");
     return 0;
 }

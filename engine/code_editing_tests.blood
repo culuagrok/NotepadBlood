@@ -1,0 +1,126 @@
+namespace engine
+
+test "multi-cursor Ctrl+D, Alt+F3, Ctrl+Shift+L, Ctrl+L, and Ctrl+Alt+Up/Down" {
+    let ed = Editor.from_str("export const a = 1;\nexport const b = 2;\nexport const c = 3;")
+    // Ctrl+D on "export" selects word, then adds 2nd and 3rd occurrences.
+    ed.set_caret(2u64)?
+    assert ed.select_next_occurrence()?
+    assert ed.selections().len() == 1u64
+    assert ed.selected_text()? == "export"
+    assert ed.select_next_occurrence()?
+    assert ed.selections().len() == 2u64
+    assert ed.select_next_occurrence()?
+    assert ed.selections().len() == 3u64
+    assert !ed.select_next_occurrence()? // no 4th occurrence
+
+    // Distributed paste across all 3 occurrences + single-step grouped undo!
+    let _ = ed.dispatch(.Paste { text: "pub\npriv\nlet" })?
+    assert ed.text() == "pub const a = 1;\npriv const b = 2;\nlet const c = 3;"
+    assert ed.undo()?
+    assert ed.text() == "export const a = 1;\nexport const b = 2;\nexport const c = 3;"
+    assert ed.selections().len() == 3u64
+
+    // Alt+F3 selects all 3 occurrences of "const" at once.
+    ed.set_caret(9u64)?
+    assert ed.select_all_occurrences()? == 3u64
+    assert ed.selections().len() == 3u64
+
+    // Ctrl+A -> Ctrl+Shift+L splits into 3 per-line selections.
+    ed.select_all()
+    ed.split_selection_into_lines()?
+    assert ed.selections().len() == 3u64
+
+    // Ctrl+L expands caret to full line including trailing '\n'.
+    ed.set_caret(3u64)?
+    ed.expand_selection_to_line()?
+    assert ed.selected_text()? == "export const a = 1;\n"
+
+    // Ctrl+Alt+Down adds carets on lines 1 and 2 preserving column.
+    ed.set_caret(7u64)?
+    assert ed.add_caret_vertical(true)?
+    assert ed.add_caret_vertical(true)?
+    assert !ed.add_caret_vertical(true)? // already on last line
+    assert ed.selections().len() == 3u64
+    ed.insert_text("/*x*/ ")?
+    assert ed.buffer().line_text(0u64)? == "export /*x*/ const a = 1;"
+    assert ed.buffer().line_text(1u64)? == "export /*x*/ const b = 2;"
+    assert ed.buffer().line_text(2u64)? == "export /*x*/ const c = 3;"
+    assert ed.undo()?
+    assert ed.selections().len() == 3u64
+    ed.validate()?
+}
+
+test "column box selection, overlapping merge, distributed paste, and grouped undo" {
+    let ed = Editor.from_str("aaa_111\nbbb_222\ncc\nddd_444")
+    // Column box cols 4..7 across lines 0..3 (short line 2 clamps cleanly to end!).
+    ed.select_column_box(0u64, 4u64, 3u64, 7u64)?
+    assert ed.selections().len() == 4u64
+
+    // Distributed paste replaces each column slice in one undoable step.
+    let _ = ed.dispatch(.Paste { text: "X\nY\nZ\nW" })?
+    assert ed.text() == "aaa_X\nbbb_Y\nccZ\nddd_W"
+    assert ed.undo()?
+    assert ed.text() == "aaa_111\nbbb_222\ncc\nddd_444"
+    assert ed.selections().len() == 4u64
+
+    // Overlapping selections merge cleanly before editing.
+    ed.set_selections(SelectionSet.from_vec([
+        Selection.new(0u64, 5u64),
+        Selection.new(3u64, 7u64),
+    ], 0u64))?
+    assert ed.selections().len() == 1u64
+    assert ed.primary_selection() == Selection.new(0u64, 7u64)
+    ed.validate()?
+}
+
+test "indentation, outdentation, and auto-indent newline support grouped undo" {
+    let ed = Editor.from_str("fn main() {\n    let x = 1\n    let y = 2\n}")
+    ed.select_all()
+    ed.indent_lines("    ")?
+    assert ed.buffer().line_text(0u64)? == "    fn main() {"
+    assert ed.buffer().line_text(1u64)? == "        let x = 1"
+    assert ed.buffer().line_text(3u64)? == "    }"
+    assert ed.undo_count() == 1u64
+
+    // Outdent restores exact original lines in one undo step.
+    ed.outdent_lines(4u64)?
+    assert ed.text() == "fn main() {\n    let x = 1\n    let y = 2\n}"
+    assert ed.undo()?
+    assert ed.buffer().line_text(0u64)? == "    fn main() {"
+    assert ed.undo()?
+    assert ed.text() == "fn main() {\n    let x = 1\n    let y = 2\n}"
+
+    // Auto-indent newline copies leading indentation from current line.
+    let l1_end = ed.buffer().line_end_byte(1u64)?.value
+    ed.set_caret(l1_end)?
+    ed.insert_newline_auto_indent()?
+    assert ed.buffer().line_text(2u64)? == "    "
+    assert ed.primary_selection().head == ed.buffer().line_end_byte(2u64)?.value
+    assert ed.undo()?
+    assert ed.line_count() == 4u64
+    ed.validate()?
+}
+
+test "bracket matching resolves nested pairs, Unicode context, and unmatched brackets" {
+    let b = Buffer.from_str("fn f(a: [Hội 📝]) { return (a[0]); }")
+    let open_paren = 4u64
+    let m1 = find_matching_bracket(b, open_paren)
+    assert m1.is_some()
+    if m1 is .Some(pair) {
+        assert pair.open == open_paren
+        assert b.byte_at(pair.close)? == 41u8 // ')'
+        // Caret right after ')' also matches back to open_paren!
+        assert find_matching_bracket(b, pair.close + 1u64) == .Some(pair)
+    }
+
+    // Nested outer `{` matches final `}`.
+    let brace_pos = (try b.to_str().find("{")).ok() ?? 0u64
+    let m2 = find_matching_bracket(b, brace_pos)
+    assert m2 == .Some(BracketMatch { open: brace_pos, close: b.byte_len() - 1u64 })
+
+    // Unmatched bracket returns None.
+    let bad = Buffer.from_str("((abc)")
+    assert find_matching_bracket(bad, 0u64).is_none()
+    assert gutter_digits(9u64) == 2u32
+    assert gutter_digits(1000u64) == 4u32
+}

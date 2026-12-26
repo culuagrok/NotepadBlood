@@ -142,7 +142,11 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
 
     let vis = es.tabs[i].vp.visible_lines(es.tabs[i].ed.buffer())
     let n_vis = if vis.end_line > vis.first_line { (vis.end_line - vis.first_line).to_u32() } else { 0u32 }
+    native.ViewportHost.set_chrome(h, 1, 1, es.tabs[i].ed.line_count())
     if native.ViewportHost.begin_frame(h, es.tabs[i].ed.revision(), n_vis) == 0 { return }
+
+    let prim_head = es.tabs[i].ed.primary_selection().head
+    let bracket_match = engine.find_matching_bracket(es.tabs[i].ed.buffer(), prim_head)
 
     for slot in 0u32..n_vis {
         let line_idx = vis.first_line + slot.to_u64()
@@ -169,6 +173,19 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
             let _ = native.ViewportHost.push_line(
                 h, slot, line_idx, p.text_utf16, style_triples, sel_pairs, caret_u16,
             )
+            let hl_triples = Vec.new<u32>()
+            if bracket_match is .Some(bm) {
+                let open_pos: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(bm.open))
+                let close_pos: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(bm.close))
+                if open_pos is .Some(op) && op.line == line_idx {
+                    hl_triples.push(op.col_utf16.to_u32()); hl_triples.push(1u32); hl_triples.push(1u32)
+                }
+                if close_pos is .Some(cp) && cp.line == line_idx {
+                    hl_triples.push(cp.col_utf16.to_u32()); hl_triples.push(1u32); hl_triples.push(1u32)
+                }
+            }
+            let is_cur = if p.carets_u16.is_empty() { 0i32 } else { 1i32 }
+            let _ = native.ViewportHost.set_line_extras(h, line_idx, is_cur, p.carets_u16, hl_triples)
         }
     }
     let _ = native.ViewportHost.end_frame(h)
@@ -380,8 +397,32 @@ fn engine_drain_input(mut es: EngineSession) -> bool needs { native.ViewportHost
             4u64 => engine_apply_command(mut es, .DeleteForward)
             5u64 => engine_apply_command(mut es, .DeleteWordBackward)
             6u64 => engine_apply_command(mut es, .DeleteWordForward)
-            7u64 => engine_apply_command(mut es, .InsertNewline)
-            8u64 => engine_apply_command(mut es, .InsertText { text: "\t" })
+            7u64 => {
+                let i = es.active
+                if (try es.tabs[i].ed.insert_newline_auto_indent()).is_ok() {
+                    es.tabs[i].dirty = true
+                    es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+                    true
+                } else { false }
+            }
+            8u64 => {
+                let i = es.active
+                if (mods & 1u64) != 0u64 {
+                    if (try es.tabs[i].ed.outdent_lines(4u64)).is_ok() {
+                        es.tabs[i].dirty = true
+                        es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+                        true
+                    } else { false }
+                } else if !es.tabs[i].ed.primary_selection().is_empty() || es.tabs[i].ed.selections().len() > 1u64 {
+                    if (try es.tabs[i].ed.indent_lines("    ")).is_ok() {
+                        es.tabs[i].dirty = true
+                        es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+                        true
+                    } else { false }
+                } else {
+                    engine_apply_command(mut es, .InsertText { text: "\t" })
+                }
+            }
             9u64 => engine_apply_command(mut es, .CollapseSelections)
             10u64 => engine_apply_command(mut es, .Undo)
             11u64 => engine_apply_command(mut es, .Redo)
@@ -566,6 +607,12 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
                 }
             }
         }
+        else if cmd == 109 { let _ = try es.tabs[i].ed.select_next_occurrence() }
+        else if cmd == 112 { let _ = try es.tabs[i].ed.select_all_occurrences() }
+        else if cmd == 113 { let _ = try es.tabs[i].ed.split_selection_into_lines() }
+        else if cmd == 114 { let _ = try es.tabs[i].ed.expand_selection_to_line() }
+        else if cmd == 115 { let _ = try es.tabs[i].ed.add_caret_vertical(false) }
+        else if cmd == 116 { let _ = try es.tabs[i].ed.add_caret_vertical(true) }
         else if cmd >= 200 && cmd <= 219 {
             es.tabs[i].encoding = legacy_name(cmd)
             es.tabs[i].dirty = true
