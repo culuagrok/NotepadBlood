@@ -1,0 +1,584 @@
+namespace engine
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn zero_alloc_ascii_cursor_step(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    let nxt = next_grapheme_offset(b, offset)?
+    let prv = prev_grapheme_offset(b, nxt)?
+    assert prv == offset
+    nxt
+}
+
+// ---------------------------------------------------------------------------
+// Grapheme-aware cursor movement & deletion tests
+// ---------------------------------------------------------------------------
+
+test "grapheme navigation and deletion respect combining marks, ZWJ emoji, and flags" {
+    // e + combining acute (U+0301), NFD Vietnamese, ZWJ family, skin-tone wave, heart+VS16, two flags.
+    let e_comb = "e\u{0301}"
+    let family = "👨‍👩‍👧‍👦"
+    let wave = "👋🏽"
+    let heart = "❤️"
+    let us = "🇺🇸"
+    let vn = "🇻🇳"
+    let sample = "${e_comb}${family}${wave}${heart}${us}${vn}x"
+
+    let b = Buffer.from_str(sample.clone())
+    b.validate()?
+
+    // Collect every forward grapheme step and verify exact byte spans.
+    let expected_lens = [e_comb.len(), family.len(), wave.len(), heart.len(), us.len(), vn.len(), 1u64]
+    let pos = 0u64
+    let stops = Vec.new<u64>()
+    stops.push(0u64)
+    for k in 0u64..expected_lens.len() {
+        let next = next_grapheme_offset(b, pos)?
+        assert next - pos == expected_lens[k]
+        assert is_grapheme_boundary(b, next)
+        stops.push(next)
+        pos = next
+    }
+    assert pos == b.byte_len()
+    assert next_grapheme_offset(b, pos)? == pos
+
+    // Verify prev_grapheme_offset is the exact inverse at every boundary.
+    let idx = stops.len() - 1u64
+    while idx > 0u64 {
+        let prev = prev_grapheme_offset(b, stops[idx])?
+        assert prev == stops[idx - 1u64]
+        idx -= 1u64
+    }
+    assert prev_grapheme_offset(b, 0u64)? == 0u64
+
+    // Verify backspace deletes one whole grapheme cluster at a time.
+    let ed = Editor.from_str(sample)
+    ed.set_caret(ed.byte_len())?
+    ed.backspace()? // deletes 'x'
+    assert ed.text() == "${e_comb}${family}${wave}${heart}${us}${vn}"
+    ed.backspace()? // deletes '🇻🇳'
+    assert ed.text() == "${e_comb}${family}${wave}${heart}${us}"
+    ed.backspace()? // deletes '🇺🇸'
+    assert ed.text() == "${e_comb}${family}${wave}${heart}"
+    ed.backspace()? // deletes '❤️'
+    assert ed.text() == "${e_comb}${family}${wave}"
+    ed.backspace()? // deletes '👋🏽'
+    assert ed.text() == "${e_comb}${family}"
+    ed.backspace()? // deletes '👨‍👩‍👧‍👦'
+    assert ed.text() == e_comb
+    ed.backspace()? // deletes 'e' + U+0301 together
+    assert ed.text() == ""
+    ed.validate()?
+}
+
+test "grapheme clusters split across piece boundaries stay intact" {
+    // Place base 'e' in original chunk and combining acute U+0301 in an add chunk.
+    let ed = Editor.from_str("abceZ")
+    ed.set_caret(4u64)?
+    ed.insert_text("\u{0301}")?
+    assert ed.piece_count() == 3u64
+    ed.validate()?
+
+    // Cursor at end of 'e' + U+0301; Left steps over the combined cluster to byte 3.
+    ed.move_cursors(.Left, false)?
+    assert ed.primary_selection() == Selection.caret(3u64)
+    // Right steps back across the piece seam to byte 6 (before 'Z').
+    ed.move_cursors(.Right, false)?
+    assert ed.primary_selection() == Selection.caret(6u64)
+    // Backspace deletes both 'e' and U+0301 across the piece seam in one step.
+    ed.backspace()?
+    assert ed.text() == "abcZ"
+    ed.validate()?
+
+    // ZWJ emoji split across pieces: '👨' + '\u{200D}👩'.
+    let ed2 = Editor.from_str("👨!")
+    ed2.set_caret(4u64)?
+    ed2.insert_text("\u{200D}👩")?
+    ed2.set_caret(0u64)?
+    ed2.delete_forward()?
+    assert ed2.text() == "!"
+    ed2.validate()?
+}
+
+test "ASCII grapheme step on a 1 MiB line allocates zero bytes" {
+    let raw = std.text.repeat("0123456789abcdef", 65536u64) // 1 MiB
+    let b = Buffer.from_str(move raw)
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+    let _ = zero_alloc_ascii_cursor_step(b, 500000u64)?
+    assert std.perf.heap_allocs() - a0 == 0u64
+    assert std.perf.heap_bytes() - b0 == 0u64
+    assert std.perf.buffer_copies() - c0 == 0u64
+}
+
+test "word movement, smart home, vertical goal column, and u64.MAX page motion" {
+    let ed = Editor.from_str("    foo_bar + 42\nhi\nHội An 📝 end")
+    // Smart Home toggles between first non-whitespace (4) and column 0.
+    ed.set_caret(10u64)?
+    ed.move_cursors(.LineStartSmart, false)?
+    assert ed.primary_selection().head == 4u64
+    ed.move_cursors(.LineStartSmart, false)?
+    assert ed.primary_selection().head == 0u64
+
+    // WordRight / WordLeft across identifiers, operators, and whitespace.
+    ed.move_cursors(.WordRight, false)? // past spaces + "foo_bar" -> 11
+    assert ed.primary_selection().head == 11u64
+    ed.move_cursors(.WordLeft, false)? // start of "foo_bar" -> 4
+    assert ed.primary_selection().head == 4u64
+
+    // word_range_at selects the full identifier.
+    let wr = word_range_at(ed.buffer(), 6u64)?
+    assert ed.buffer().slice_range(wr)? == "foo_bar"
+
+    // Goal column preserved across short middle line "hi" -> lands at grapheme col 10 on line 2.
+    ed.set_caret(10u64)? // line 0, grapheme col 10
+    ed.move_cursors(.Down, false)?
+    assert ed.primary_selection().head == 19u64 // end of "hi" (line 1 len 2)
+    ed.move_cursors(.Down, false)?
+    let line2_start = ed.buffer().line_start_byte(2u64)?.value
+    assert grapheme_col_at(ed.buffer(), ed.primary_selection().head)? == 10u64
+    assert ed.primary_selection().head > line2_start
+
+    // PageDown / PageUp with u64.MAX clamp safely without overflow.
+    ed.move_cursors(.PageDown { lines: std.u64.MAX }, false)?
+    assert ed.buffer().byte_to_line_col(ByteOffset.new(ed.primary_selection().head))?.line == 2u64
+    ed.move_cursors(.PageUp { lines: std.u64.MAX }, false)?
+    assert ed.buffer().byte_to_line_col(ByteOffset.new(ed.primary_selection().head))?.line == 0u64
+    ed.validate()?
+}
+
+// ---------------------------------------------------------------------------
+// SelectionSet & Transaction resolution tests
+// ---------------------------------------------------------------------------
+
+test "SelectionSet merges overlaps and coincident carets while keeping touching ranges distinct" {
+    let raw: Vec<Selection> = [
+        Selection.new(6u64, 3u64),   // reversed [3..6)
+        Selection.new(0u64, 3u64),   // touching [0..3) — stays distinct!
+        Selection.new(4u64, 8u64),   // overlaps [3..6) -> merges to [3..8)
+        Selection.caret(10u64),
+        Selection.caret(10u64),      // duplicate caret -> merges
+    ]
+    let set = SelectionSet.from_vec(move raw, 0u64)
+    assert set.len() == 3u64
+    assert set.selections()[0u64] == Selection.new(0u64, 3u64)
+    assert set.selections()[1u64] == Selection.new(8u64, 3u64) // primary kept reversed direction
+    assert set.selections()[2u64] == Selection.caret(10u64)
+    assert set.primary_index() == 1u64
+}
+
+test "transactions merge overlapping ranges, order coincident inserts, and reject bad edits atomically" {
+    let ed = Editor.from_str("0123456789")
+    let rev0 = ed.revision()
+
+    // Coincident insertions at offset 3 concatenate in submission order ("A", "B", "C").
+    let tx = Transaction.for_revision(rev0, [
+        EditSpec.insert(3u64, "A"),
+        EditSpec.insert(3u64, "B"),
+        EditSpec.insert(3u64, "C"),
+    ])
+    ed.apply_transaction(move tx)?
+    assert ed.text() == "012ABC3456789"
+
+    // Stale revision must be rejected before mutating.
+    let stale = Transaction.for_revision(rev0, [EditSpec.insert(0u64, "X")])
+    assert (try ed.apply_transaction(move stale)).is_err()
+    assert ed.text() == "012ABC3456789"
+
+    // Overlapping edits [2..6) -> "X" and [4..8) -> "Y" merge cleanly to [2..8) -> "XY".
+    let overlap = Transaction.new([
+        EditSpec.replace(4u64, 8u64, "Y"),
+        EditSpec.replace(2u64, 6u64, "X"),
+    ])
+    ed.apply_transaction(move overlap)?
+    assert ed.text() == "01XY56789"
+
+    // Undo restores exact pre-overlap state in one step.
+    assert ed.undo()?
+    assert ed.text() == "012ABC3456789"
+    assert ed.redo()?
+    assert ed.text() == "01XY56789"
+
+    // Invalid edit inside a multi-edit transaction leaves buffer untouched.
+    let bad_rev = ed.revision()
+    let bad_tx = Transaction.new([
+        EditSpec.insert(0u64, "OK"),
+        EditSpec.delete(5u64, 999u64),
+    ])
+    assert (try ed.apply_transaction(move bad_tx)).is_err()
+    assert ed.text() == "01XY56789"
+    assert ed.revision() == bad_rev
+
+    // Invalid explicit selection_after rolls back buffer atomically.
+    let bad_sel_tx = Transaction {
+        base_revision: .None,
+        edits: [EditSpec.insert(0u64, "ROLLBACK")],
+        selection_after: .Some(SelectionSet.caret(9999u64)),
+        group: .Isolated,
+    }
+    assert (try ed.apply_transaction(move bad_sel_tx)).is_err()
+    assert ed.text() == "01XY56789"
+    ed.validate()?
+}
+
+test "multi-cursor edit and distributed paste undo and redo text and selections together" {
+    let ed = Editor.from_str("foo foo foo")
+    let sels = SelectionSet.from_vec([
+        Selection.new(0u64, 3u64),
+        Selection.new(4u64, 7u64),
+        Selection.new(8u64, 11u64),
+    ], 1u64)
+    ed.set_selections(sels.clone())?
+
+    ed.insert_texts(["alpha", "beta", "gamma"])?
+    assert ed.text() == "alpha beta gamma"
+    let after_sels = ed.selections().to_owned()
+    assert after_sels.len() == 3u64
+    assert after_sels.selections()[0u64] == Selection.caret(5u64)
+    assert after_sels.selections()[1u64] == Selection.caret(10u64)
+    assert after_sels.selections()[2u64] == Selection.caret(16u64)
+    assert after_sels.primary_index() == 1u64
+
+    // Single undo restores both original text and original 3 selections.
+    assert ed.undo()?
+    assert ed.text() == "foo foo foo"
+    assert ed.selections() == sels
+
+    // Single redo restores both updated text and updated 3 carets.
+    assert ed.redo()?
+    assert ed.text() == "alpha beta gamma"
+    assert ed.selections() == after_sels
+
+    // Touching selections [0..3) and [3..6) where only one changes keep both cursors separate.
+    let ed2 = Editor.from_str("foofoo")
+    ed2.set_selections(SelectionSet.from_vec([
+        Selection.new(0u64, 3u64),
+        Selection.new(3u64, 6u64),
+    ], 0u64))?
+    ed2.insert_texts(["foo", "bar"])?
+    assert ed2.text() == "foobar"
+    assert ed2.selections().len() == 2u64
+    assert ed2.selections().selections()[0u64] == Selection.caret(3u64)
+    assert ed2.selections().selections()[1u64] == Selection.caret(6u64)
+    ed2.validate()?
+}
+
+test "undo coalescing groups sequential typing and tracks dirty save point" {
+    let ed = Editor.from_str("hello world")
+    assert !ed.is_dirty()
+
+    // Select "hello" and type "hi!" sequentially — should coalesce into 1 undo step.
+    ed.set_selections(SelectionSet.single(Selection.new(0u64, 5u64)))?
+    ed.insert_text("h")?
+    ed.insert_text("i")?
+    ed.insert_text("!")?
+    assert ed.text() == "hi! world"
+    assert ed.undo_count() == 1u64
+    assert ed.is_dirty()
+
+    // Mark saved here, make another edit, undo back to save point -> clean again!
+    ed.mark_saved()
+    assert !ed.is_dirty()
+    ed.break_undo_group()
+    ed.insert_text("?")?
+    assert ed.text() == "hi!? world"
+    assert ed.is_dirty()
+    assert ed.undo()?
+    assert ed.text() == "hi! world"
+    assert !ed.is_dirty()
+
+    // Undo one more step -> back to original "hello world" with "hello" selected, dirty!
+    assert ed.undo()?
+    assert ed.text() == "hello world"
+    assert ed.primary_selection() == Selection.new(0u64, 5u64)
+    assert ed.is_dirty()
+
+    // Redo back to saved state -> clean again!
+    assert ed.redo()?
+    assert ed.text() == "hi! world"
+    assert !ed.is_dirty()
+    ed.validate()?
+}
+
+// ---------------------------------------------------------------------------
+// Randomized forward & backward undo/redo replay fuzzing
+// ---------------------------------------------------------------------------
+
+struct StepRecord {
+    before_text: str
+    before_sels: SelectionSet
+    after_text: str
+    after_sels: SelectionSet
+}
+
+fn rand_boundary(b: Buffer, raw_pick: u64) -> u64 {
+    let len = b.byte_len()
+    if len == 0u64 { return 0u64 }
+    let pos = raw_pick % (len + 1u64)
+    if pos == len { return len }
+    snap_to_grapheme_boundary(b, pos)
+}
+
+test "randomized edit sequences replay forward and backward with identical text and selections" (seed: u64) {
+    let rng = init_rng(seed + 777u64)
+    let ed = Editor.from_str("init\nHội An 📝\nfoo bar\n")
+    ed.validate()?
+
+    // Record exact (before_text, before_sels, after_text, after_sels) for every distinct undo step.
+    let steps = Vec.new<StepRecord>()
+
+    for _ in 0u64..120u64 {
+        ed.break_undo_group()
+        let prev_undo = ed.undo_count()
+        let op = next_rng(mut rng) % 12u64
+
+        if op < 3u64 {
+            // Set 1..4 random selections (including reversed & carets) and insert text.
+            let count = (next_rng(mut rng) % 4u64) + 1u64
+            let sels = Vec.with_capacity<Selection>(count)
+            for _ in 0u64..count {
+                let a = rand_boundary(ed.buffer(), next_rng(mut rng))
+                let c = if next_rng(mut rng) % 2u64 == 0u64 { a } else { rand_boundary(ed.buffer(), next_rng(mut rng)) }
+                sels.push(Selection.new(a, c))
+            }
+            let prim = next_rng(mut rng) % count
+            ed.set_selections(SelectionSet.from_vec(move sels, prim))?
+            let pre_sel = ed.selections().to_owned()
+            let pre_text = ed.text()
+            let frag = sample_fragment(next_rng(mut rng))
+            ed.insert_text(frag)?
+            if ed.undo_count() > prev_undo {
+                steps.push(StepRecord {
+                    before_text: pre_text,
+                    before_sels: pre_sel,
+                    after_text: ed.text(),
+                    after_sels: ed.selections().to_owned(),
+                })
+            }
+        } else if op == 3u64 {
+            // Distributed multi-cursor insert_texts.
+            let count = (next_rng(mut rng) % 3u64) + 2u64
+            let sels = Vec.with_capacity<Selection>(count)
+            for _ in 0u64..count {
+                let a = rand_boundary(ed.buffer(), next_rng(mut rng))
+                let c = rand_boundary(ed.buffer(), next_rng(mut rng))
+                sels.push(Selection.new(a, c))
+            }
+            ed.set_selections(SelectionSet.from_vec(move sels, 0u64))?
+            let pre_sel = ed.selections().to_owned()
+            let pre_text = ed.text()
+            let n_live = ed.selections().len()
+            let parts = Vec.with_capacity<str>(n_live)
+            for _ in 0u64..n_live {
+                parts.push(sample_fragment(next_rng(mut rng)))
+            }
+            ed.insert_texts(parts.view_of())?
+            if ed.undo_count() > prev_undo {
+                steps.push(StepRecord {
+                    before_text: pre_text,
+                    before_sels: pre_sel,
+                    after_text: ed.text(),
+                    after_sels: ed.selections().to_owned(),
+                })
+            }
+        } else if op < 6u64 {
+            // Backspace / delete_forward (single or multi-cursor).
+            let pre_sel = ed.selections().to_owned()
+            let pre_text = ed.text()
+            if op == 4u64 { ed.backspace()? } else { ed.delete_forward()? }
+            if ed.undo_count() > prev_undo {
+                steps.push(StepRecord {
+                    before_text: pre_text,
+                    before_sels: pre_sel,
+                    after_text: ed.text(),
+                    after_sels: ed.selections().to_owned(),
+                })
+            }
+        } else if op < 8u64 {
+            // Word delete backward / forward.
+            let pre_sel = ed.selections().to_owned()
+            let pre_text = ed.text()
+            if op == 6u64 { ed.delete_word_backward()? } else { ed.delete_word_forward()? }
+            if ed.undo_count() > prev_undo {
+                steps.push(StepRecord {
+                    before_text: pre_text,
+                    before_sels: pre_sel,
+                    after_text: ed.text(),
+                    after_sels: ed.selections().to_owned(),
+                })
+            }
+        } else if op == 8u64 {
+            // Raw transaction with overlapping & coincident edits.
+            let pre_sel = ed.selections().to_owned()
+            let pre_text = ed.text()
+            let edits = Vec.new<EditSpec>()
+            let k = (next_rng(mut rng) % 4u64) + 1u64
+            for _ in 0u64..k {
+                let a = rand_boundary(ed.buffer(), next_rng(mut rng))
+                let c = rand_boundary(ed.buffer(), next_rng(mut rng))
+                let lo = if a <= c { a } else { c }
+                let hi = if a <= c { c } else { a }
+                edits.push(EditSpec.replace(lo, hi, sample_fragment(next_rng(mut rng))))
+            }
+            ed.apply_transaction(Transaction.for_revision(ed.revision(), move edits))?
+            if ed.undo_count() > prev_undo {
+                steps.push(StepRecord {
+                    before_text: pre_text,
+                    before_sels: pre_sel,
+                    after_text: ed.text(),
+                    after_sels: ed.selections().to_owned(),
+                })
+            }
+        } else {
+            // Cursor motion (with or without selection extension).
+            let extend = (next_rng(mut rng) % 2u64) == 0u64
+            let motion = match next_rng(mut rng) % 10u64 {
+                0u64 => CursorMotion.Left
+                1u64 => CursorMotion.Right
+                2u64 => CursorMotion.WordLeft
+                3u64 => CursorMotion.WordRight
+                4u64 => CursorMotion.Up
+                5u64 => CursorMotion.Down
+                6u64 => CursorMotion.LineStart
+                7u64 => CursorMotion.LineStartSmart
+                8u64 => CursorMotion.LineEnd
+                _ => CursorMotion.DocEnd
+            }
+            ed.move_cursors(motion, extend)?
+        }
+        ed.validate()?
+    }
+
+    assert steps.len() == ed.undo_count()
+
+    // Replay ALL the way backward via undo(): every single text AND SelectionSet must match!
+    let idx = steps.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        assert ed.undo()?
+        assert ed.text() == steps[idx].before_text
+        assert ed.selections() == steps[idx].before_sels
+        ed.validate()?
+    }
+    assert !ed.can_undo()
+
+    // Replay ALL the way forward via redo(): every single text AND SelectionSet must match!
+    for k in 0u64..steps.len() {
+        assert ed.redo()?
+        assert ed.text() == steps[k].after_text
+        assert ed.selections() == steps[k].after_sels
+        ed.validate()?
+    }
+    assert !ed.can_redo()
+
+    // Undo halfway, branch with a new edit (clears redo), then undo & redo the new branch.
+    let half = ed.undo_count() / 2u64
+    for _ in 0u64..half {
+        assert ed.undo()?
+    }
+    let branch_before_text = ed.text()
+    let branch_before_sels = ed.selections().to_owned()
+    ed.insert_text("BRANCH\n📝")?
+    assert !ed.can_redo()
+    let branch_after_text = ed.text()
+    let branch_after_sels = ed.selections().to_owned()
+    assert ed.undo()?
+    assert ed.text() == branch_before_text
+    assert ed.selections() == branch_before_sels
+    assert ed.redo()?
+    assert ed.text() == branch_after_text
+    assert ed.selections() == branch_after_sels
+    ed.validate()?
+}
+
+// ---------------------------------------------------------------------------
+// Chunk retention (Phase 1 follow-up), bounded history, and compaction tests
+// ---------------------------------------------------------------------------
+
+test "16 x 1 MiB paste and delete cycles reclaim dead chunks completely" {
+    let payload = std.text.repeat("0123456789abcdef\n", 61681u64) // ~1.00 MiB
+    let plen = payload.len()
+    let b = Buffer.new()
+
+    for _ in 0u64..16u64 {
+        b.insert(0u64, payload)?
+        assert b.byte_len() == plen
+        assert b.chunk_count() == 1u64
+        b.delete(0u64, plen)?
+        assert b.byte_len() == 0u64
+        assert b.piece_count() == 0u64
+        assert b.chunk_count() == 0u64
+        assert b.retained_chunk_bytes() == 0u64
+        assert b.retained_index_bytes() == 0u64
+        b.validate()?
+    }
+}
+
+test "bounded history enforces strict memory cap and preserves valid replay chain" {
+    let budget = 4096u64
+    let ed = Editor.with_history_budget("start\n", budget)
+    let block = std.text.repeat("a", 200u64)
+
+    for i in 0u64..60u64 {
+        ed.break_undo_group()
+        ed.set_caret(ed.byte_len())?
+        ed.insert_text("$i:$block\n")?
+        assert ed.history_bytes() <= budget
+    }
+    assert ed.can_undo()
+    assert ed.undo_count() < 60u64 // oldest entries were evicted to stay under 4096 B
+
+    // Replay all retained entries backward and forward cleanly.
+    let final_text = ed.text()
+    let final_sels = ed.selections().to_owned()
+    let steps = ed.undo_count()
+    for _ in 0u64..steps {
+        assert ed.undo()?
+        assert ed.history_bytes() <= budget
+    }
+    assert !ed.can_undo()
+    for _ in 0u64..steps {
+        assert ed.redo()?
+        assert ed.history_bytes() <= budget
+    }
+    assert ed.text() == final_text
+    assert ed.selections() == final_sels
+
+    // An oversized edit exceeding the entire budget clears history instead of violating the cap.
+    let huge = std.text.repeat("Z", 8192u64)
+    ed.insert_text(huge)?
+    assert ed.history_bytes() <= budget
+    assert !ed.can_undo()
+    ed.validate()?
+}
+
+test "buffer compaction eliminates fragmentation while keeping undo and redo intact" {
+    let ed = Editor.from_str(std.text.repeat("line of text\n", 1000u64))
+    for i in 0u64..200u64 {
+        ed.break_undo_group()
+        let pos = (i * 37u64) % ed.byte_len()
+        let aligned = snap_to_grapheme_boundary(ed.buffer(), pos)
+        ed.set_caret(aligned)?
+        ed.insert_text("edit ")?
+    }
+    assert ed.piece_count() > 50u64
+    let before_text = ed.text()
+    let before_rev = ed.revision()
+
+    ed.compact_buffer()
+    assert ed.text() == before_text
+    assert ed.revision() == before_rev
+    assert ed.piece_count() == 1u64
+    assert ed.chunk_count() == 1u64
+    assert ed.retained_chunk_bytes() == ed.byte_len()
+    ed.validate()?
+
+    // Undo and redo still work identically after compaction.
+    for _ in 0u64..10u64 {
+        assert ed.undo()?
+    }
+    for _ in 0u64..10u64 {
+        assert ed.redo()?
+    }
+    assert ed.text() == before_text
+    ed.validate()?
+}

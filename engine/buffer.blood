@@ -6,6 +6,7 @@ const ADD_CHUNK_LIMIT: u64 = 65536u64
 struct Chunk {
     data: str
     lf_offsets: Vec<u64>
+    live_pieces: u64
 }
 
 @derive(Copy, Eq, Show)
@@ -30,6 +31,7 @@ struct Node {
 /// the original document on local edits.
 pub struct Buffer {
     priv chunks: Vec<Chunk>
+    priv free_chunks: Vec<u32>
     priv nodes: Vec<Node>
     priv free_list: Vec<u32>
     priv root: u32
@@ -81,7 +83,7 @@ fn make_chunk_from_str(move text: str) -> Chunk {
         let raw: [u8] = text
         let _ = index_newlines_into(raw, 0u64, raw.len(), mut lfs)
     }
-    Chunk { data: text, lf_offsets: lfs }
+    Chunk { data: text, lf_offsets: lfs, live_pieces: 0u64 }
 }
 
 // ---------------------------------------------------------------------------
@@ -279,8 +281,20 @@ fn rightmost_node(nodes: [Node], idx: u32) -> u32 {
 // Buffer private methods
 // ---------------------------------------------------------------------------
 
+fn Buffer.alloc_chunk(mut b: Buffer, move chunk: Chunk) -> u32 {
+    if !b.free_chunks.is_empty() {
+        let cid = b.free_chunks.pop() ?? 0u32
+        b.chunks[cid.to_u64()] = move chunk
+        return cid
+    }
+    let cid = b.chunks.len().to_u32()
+    b.chunks.push(move chunk)
+    cid
+}
+
 fn Buffer.alloc_node(mut b: Buffer, piece: Piece) -> u32 {
     b.live_nodes += 1u64
+    b.chunks[piece.chunk_id.to_u64()].live_pieces += 1u64
     let node = Node {
         left: NONE,
         right: NONE,
@@ -291,16 +305,18 @@ fn Buffer.alloc_node(mut b: Buffer, piece: Piece) -> u32 {
     }
     if !b.free_list.is_empty() {
         let idx = b.free_list.pop() ?? 0u32
-        b.nodes[idx.to_u64()] = node
+        b.nodes[idx.to_u64()] = move node
         return idx
     }
     let idx = b.nodes.len().to_u32()
-    b.nodes.push(node)
+    b.nodes.push(move node)
     idx
 }
 
 fn Buffer.free_node(mut b: Buffer, idx: u32) {
     let i = idx.to_u64()
+    let cid = b.nodes[i].piece.chunk_id
+    let ci = cid.to_u64()
     b.nodes[i].left = NONE
     b.nodes[i].right = NONE
     b.nodes[i].height = 0u8
@@ -309,6 +325,15 @@ fn Buffer.free_node(mut b: Buffer, idx: u32) {
     b.nodes[i].subtree_lfs = 0u64
     b.free_list.push(idx)
     b.live_nodes -= 1u64
+    b.chunks[ci].live_pieces -= 1u64
+    if b.chunks[ci].live_pieces == 0u64 {
+        b.chunks[ci].data = ""
+        b.chunks[ci].lf_offsets = Vec.new<u64>()
+        if b.active_add_chunk == cid {
+            b.active_add_chunk = NONE
+        }
+        b.free_chunks.push(cid)
+    }
 }
 
 fn Buffer.free_subtree(mut b: Buffer, idx: u32) {
@@ -411,15 +436,13 @@ fn Buffer.append_text_to_chunks(mut b: Buffer, text: str) -> Piece {
     let tlen = text.len()
     // Large insertions get their own dedicated chunk so the active add chunk stays small.
     if tlen > ADD_CHUNK_LIMIT {
-        let chunk_id = b.chunks.len().to_u32()
         let chunk = make_chunk_from_str(text.clone())
         let lf_count = chunk.lf_offsets.len()
-        b.chunks.push(move chunk)
+        let chunk_id = b.alloc_chunk(move chunk)
         return Piece { chunk_id: chunk_id, start: 0u64, len: tlen, lf_start: 0u64, lf_count: lf_count }
     }
     if b.active_add_chunk == NONE || b.chunks[b.active_add_chunk.to_u64()].data.len() + tlen > ADD_CHUNK_LIMIT {
-        let chunk_id = b.chunks.len().to_u32()
-        b.chunks.push(Chunk { data: "", lf_offsets: Vec.new<u64>() })
+        let chunk_id = b.alloc_chunk(Chunk { data: "", lf_offsets: Vec.new<u64>(), live_pieces: 0u64 })
         b.active_add_chunk = chunk_id
     }
     let cid = b.active_add_chunk
@@ -616,6 +639,7 @@ fn Buffer.nth_lf_byte(b: Buffer, k: u64) -> u64 {
 pub fn Buffer.new() -> Buffer {
     Buffer {
         chunks: Vec.new<Chunk>(),
+        free_chunks: Vec.new<u32>(),
         nodes: Vec.new<Node>(),
         free_list: Vec.new<u32>(),
         root: NONE,
@@ -666,7 +690,48 @@ pub fn Buffer.piece_count(b: Buffer) -> u64 {
 }
 
 pub fn Buffer.chunk_count(b: Buffer) -> u64 {
-    b.chunks.len()
+    b.chunks.len() - b.free_chunks.len()
+}
+
+/// Total UTF-8 bytes currently held across all live chunks (measures dead-tail fragmentation).
+pub fn Buffer.retained_chunk_bytes(b: Buffer) -> u64 {
+    let total = 0u64
+    for ci in 0u64..b.chunks.len() {
+        total += b.chunks[ci].data.len()
+    }
+    total
+}
+
+/// Total bytes held in per-chunk newline index tables across all live chunks.
+pub fn Buffer.retained_index_bytes(b: Buffer) -> u64 {
+    let total = 0u64
+    for ci in 0u64..b.chunks.len() {
+        total += b.chunks[ci].lf_offsets.len() * 8u64
+    }
+    total
+}
+
+/// Consolidate fragmented pieces and dead chunk tails into a single fresh chunk.
+/// Preserves the document text and `revision`.
+pub fn Buffer.compact(mut b: Buffer) {
+    let rev = b.revision
+    if b.root == NONE {
+        b.chunks = Vec.new<Chunk>()
+        b.free_chunks = Vec.new<u32>()
+        b.nodes = Vec.new<Node>()
+        b.free_list = Vec.new<u32>()
+        b.active_add_chunk = NONE
+        b.live_nodes = 0u64
+        b.revision = rev
+        return
+    }
+    if b.live_nodes == 1u64 && b.retained_chunk_bytes() == b.byte_len() && b.free_chunks.is_empty() && b.free_list.is_empty() {
+        return
+    }
+    let text = b.to_str()
+    let fresh = Buffer.from_str(move text)
+    fresh.revision = rev
+    b = move fresh
 }
 
 pub fn Buffer.tree_height(b: Buffer) -> u8 {
@@ -1123,7 +1188,7 @@ struct ValidationStats {
     height: u8
 }
 
-fn Buffer.validate_subtree(b: Buffer, idx: u32, mut seen: Vec<bool>) -> ValidationStats fails { BufferError } {
+fn Buffer.validate_subtree(b: Buffer, idx: u32, mut seen: Vec<bool>, mut chunk_refs: Vec<u64>) -> ValidationStats fails { BufferError } {
     if idx == NONE {
         return ValidationStats { visited: 0u64, bytes: 0u64, lfs: 0u64, height: 0u8 }
     }
@@ -1137,6 +1202,7 @@ fn Buffer.validate_subtree(b: Buffer, idx: u32, mut seen: Vec<bool>) -> Validati
     if p.len == 0u64 { fail BufferError.TreeCorrupted { code: 12u64 } }
     let ci = p.chunk_id.to_u64()
     if ci >= b.chunks.len() { fail BufferError.TreeCorrupted { code: 13u64 } }
+    chunk_refs[ci] += 1u64
     let chunk_len = b.chunks[ci].data.len()
     if p.start + p.len > chunk_len { fail BufferError.TreeCorrupted { code: 14u64 } }
     {
@@ -1162,8 +1228,8 @@ fn Buffer.validate_subtree(b: Buffer, idx: u32, mut seen: Vec<bool>) -> Validati
         }
     }
 
-    let ls = b.validate_subtree(n.left, mut seen)?
-    let rs = b.validate_subtree(n.right, mut seen)?
+    let ls = b.validate_subtree(n.left, mut seen, mut chunk_refs)?
+    let rs = b.validate_subtree(n.right, mut seen, mut chunk_refs)?
 
     // Check AVL balance factor |h(L) - h(R)| <= 1 and exact height.
     if ls.height > rs.height + 1u8 || rs.height > ls.height + 1u8 {
@@ -1192,7 +1258,7 @@ fn Buffer.validate_subtree(b: Buffer, idx: u32, mut seen: Vec<bool>) -> Validati
 }
 
 /// Verify all piece-tree invariants: AVL balance, subtree byte/LF sums,
-/// chunk bounds, UTF-8 boundaries, newline index accuracy, and arena counts.
+/// chunk bounds, UTF-8 boundaries, newline index accuracy, chunk refcounts, and arena counts.
 pub fn Buffer.validate(b: Buffer) fails { BufferError } {
     // Validate each chunk is LF-only (no CR) and its newline table is strictly ascending and exact.
     for ci in 0u64..b.chunks.len() {
@@ -1226,7 +1292,8 @@ pub fn Buffer.validate(b: Buffer) fails { BufferError } {
         }
     }
     let seen = Vec.filled<bool>(b.nodes.len(), false)
-    let stats = b.validate_subtree(b.root, mut seen)?
+    let chunk_refs = Vec.filled<u64>(b.chunks.len(), 0u64)
+    let stats = b.validate_subtree(b.root, mut seen, mut chunk_refs)?
     if stats.visited != b.live_nodes {
         fail BufferError.TreeCorrupted { code: 32u64 }
     }
@@ -1239,5 +1306,27 @@ pub fn Buffer.validate(b: Buffer) fails { BufferError } {
     }
     if stats.visited + b.free_list.len() != b.nodes.len() {
         fail BufferError.TreeCorrupted { code: 33u64 }
+    }
+    // Validate per-chunk live piece refcounts and free_chunks consistency.
+    let free_seen = Vec.filled<bool>(b.chunks.len(), false)
+    for fcid in b.free_chunks {
+        let fci = fcid.to_u64()
+        if fci >= b.chunks.len() || free_seen[fci] {
+            fail BufferError.TreeCorrupted { code: 39u64 }
+        }
+        free_seen[fci] = true
+    }
+    for ci in 0u64..b.chunks.len() {
+        if chunk_refs[ci] != b.chunks[ci].live_pieces {
+            fail BufferError.TreeCorrupted { code: 37u64 }
+        }
+        if chunk_refs[ci] == 0u64 {
+            if !b.chunks[ci].data.is_empty() || !b.chunks[ci].lf_offsets.is_empty() ||
+               b.active_add_chunk == ci.to_u32() || !free_seen[ci] {
+                fail BufferError.TreeCorrupted { code: 38u64 }
+            }
+        } else if free_seen[ci] {
+            fail BufferError.TreeCorrupted { code: 39u64 }
+        }
     }
 }

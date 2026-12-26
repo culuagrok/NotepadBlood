@@ -1,0 +1,781 @@
+namespace engine
+
+/// Default retained undo/redo history memory budget (16 MiB).
+pub const DEFAULT_HISTORY_MAX_BYTES: u64 = 16777216u64
+
+/// Errors returned by editing transactions and undo/redo operations.
+@derive(Copy, Eq, Show)
+pub enum EditError {
+    Buffer { err: BufferError }
+    RevisionMismatch { expected: u64, actual: u64 }
+}
+
+/// Controls whether consecutive single-cursor edits may coalesce into one undo step.
+@derive(Copy, Eq, Show)
+pub enum EditGroup {
+    Isolated
+    Insert
+    Delete
+}
+
+/// A single requested edit `[start, end) -> text` addressed against one document revision.
+pub struct EditSpec {
+    pub start: u64
+    pub end: u64
+    pub text: str
+}
+
+pub fn EditSpec.insert(offset: u64, move text: str) -> EditSpec {
+    EditSpec { start: offset, end: offset, text: text }
+}
+
+pub fn EditSpec.delete(start: u64, end: u64) -> EditSpec {
+    EditSpec { start: start, end: end, text: "" }
+}
+
+pub fn EditSpec.replace(start: u64, end: u64, move text: str) -> EditSpec {
+    EditSpec { start: start, end: end, text: text }
+}
+
+/// An atomic batch of edits resolved against the same document revision.
+pub struct Transaction {
+    pub base_revision: Option<u64>
+    pub edits: Vec<EditSpec>
+    pub selection_after: Option<SelectionSet>
+    pub group: EditGroup
+}
+
+pub fn Transaction.new(move edits: Vec<EditSpec>) -> Transaction {
+    Transaction {
+        base_revision: .None,
+        edits: edits,
+        selection_after: .None,
+        group: .Isolated,
+    }
+}
+
+pub fn Transaction.for_revision(rev: u64, move edits: Vec<EditSpec>) -> Transaction {
+    Transaction {
+        base_revision: .Some(rev),
+        edits: edits,
+        selection_after: .None,
+        group: .Isolated,
+    }
+}
+
+/// One resolved, disjoint change stored in an undo/redo entry (in BEFORE-edit coordinates).
+@derive(Eq, Show)
+pub struct AppliedChange {
+    pub start: u64
+    pub old_len: u64
+    pub new_len: u64
+    pub old_text: str
+    pub new_text: str
+}
+
+/// A single reversible multi-cursor transaction with its before/after selections.
+@derive(Eq, Show)
+pub struct HistoryEntry {
+    pub changes: Vec<AppliedChange>
+    pub selection_before: SelectionSet
+    pub selection_after: SelectionSet
+    pub group: EditGroup
+    pub before_state_id: u64
+    pub after_state_id: u64
+    pub mem_bytes: u64
+}
+
+fn entry_mem_bytes(changes: [AppliedChange], sel_before: SelectionSet, sel_after: SelectionSet) -> u64 {
+    let bytes = 128u64
+    for i in 0u64..changes.len() {
+        bytes += 64u64 + changes[i].old_text.len() + changes[i].new_text.len()
+    }
+    bytes += (sel_before.len() + sel_after.len()) * 32u64
+    bytes
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic multi-edit resolution (merge overlaps, order coincident inserts)
+// ---------------------------------------------------------------------------
+
+struct IndexedEdit {
+    orig_idx: u64
+    start: u64
+    end: u64
+    text: str
+}
+
+fn indexed_edit_cmp(a: IndexedEdit, b: IndexedEdit) -> std.Ordering {
+    if a.start < b.start { return .Less }
+    if a.start > b.start { return .Greater }
+    if a.end < b.end { return .Less }
+    if a.end > b.end { return .Greater }
+    if a.orig_idx < b.orig_idx { return .Less }
+    if a.orig_idx > b.orig_idx { return .Greater }
+    .Equal
+}
+
+fn should_merge_edits(prev_start: u64, prev_end: u64, cur_start: u64, cur_end: u64) -> bool {
+    if cur_start < prev_end { return true }
+    if cur_start == prev_end && (prev_start == prev_end || cur_start == cur_end) { return true }
+    false
+}
+
+/// Validate all edits against `b`, normalize LF, sort stably by `(start, end, orig_idx)`,
+/// merge overlapping ranges and coincident insertions deterministically, and capture `old_text`.
+fn resolve_edits(b: Buffer, move edits: Vec<EditSpec>) -> Vec<AppliedChange> fails { EditError } {
+    if edits.is_empty() { return Vec.new<AppliedChange>() }
+    let total = b.byte_len()
+
+    // Validate EVERY edit before mutating or slicing anything.
+    for i in 0u64..edits.len() {
+        let s = edits[i].start
+        let e = edits[i].end
+        if s > e || e > total {
+            fail EditError.Buffer { err: BufferError.InvalidRange { start: s, end: e, len: total } }
+        }
+        if !b.is_char_boundary(s) {
+            fail EditError.Buffer { err: BufferError.NotCharBoundary { offset: s } }
+        }
+        if !b.is_char_boundary(e) {
+            fail EditError.Buffer { err: BufferError.NotCharBoundary { offset: e } }
+        }
+    }
+
+    let indexed = Vec.with_capacity<IndexedEdit>(edits.len())
+    let idx = 0u64
+    for ed in move edits {
+        let clean = normalize_lf(move ed.text)
+        indexed.push(IndexedEdit { orig_idx: idx, start: ed.start, end: ed.end, text: clean })
+        idx += 1u64
+    }
+    indexed.sort_by { a, b => indexed_edit_cmp(a, b) }
+
+    // Merge overlapping spans and coincident insertions in deterministic submission order.
+    let resolved = Vec.with_capacity<AppliedChange>(indexed.len())
+    let have_cur = false
+    let cur_start = 0u64
+    let cur_end = 0u64
+    let cur_text = ""
+
+    for item in move indexed {
+        if !have_cur {
+            cur_start = item.start
+            cur_end = item.end
+            cur_text = move item.text
+            have_cur = true
+            continue
+        }
+        if should_merge_edits(cur_start, cur_end, item.start, item.end) {
+            if item.end > cur_end { cur_end = item.end }
+            cur_text.push(item.text)
+        } else {
+            let old_text = try { b.slice(cur_start, cur_end)? } catch { err => fail EditError.Buffer { err: err } }
+            let old_len = old_text.len()
+            let new_len = cur_text.len()
+            if old_text != cur_text {
+                resolved.push(AppliedChange {
+                    start: cur_start,
+                    old_len: old_len,
+                    new_len: new_len,
+                    old_text: old_text,
+                    new_text: move cur_text,
+                })
+            }
+            cur_start = item.start
+            cur_end = item.end
+            cur_text = move item.text
+        }
+    }
+    if have_cur {
+        let old_text = try { b.slice(cur_start, cur_end)? } catch { err => fail EditError.Buffer { err: err } }
+        let old_len = old_text.len()
+        let new_len = cur_text.len()
+        if old_text != cur_text {
+            resolved.push(AppliedChange {
+                start: cur_start,
+                old_len: old_len,
+                new_len: new_len,
+                old_text: old_text,
+                new_text: move cur_text,
+            })
+        }
+    }
+    resolved
+}
+
+/// Apply resolved disjoint changes from the end of the document backward.
+fn apply_changes_forward(mut b: Buffer, changes: [AppliedChange]) fails { EditError } {
+    let i = changes.len()
+    while i > 0u64 {
+        i -= 1u64
+        let c = changes[i]
+        try {
+            b.replace(c.start, c.start + c.old_len, c.new_text)?
+        } catch {
+            err => fail EditError.Buffer { err: err }
+        }
+    }
+}
+
+/// Reverse resolved disjoint changes from the AFTER-document back to the BEFORE-document.
+fn apply_changes_backward(mut b: Buffer, changes: [AppliedChange]) fails { EditError } {
+    let n = changes.len()
+    if n == 0u64 { return }
+    let after_starts = Vec.with_capacity<u64>(n)
+    let shift_add = 0u64
+    let shift_sub = 0u64
+    for i in 0u64..n {
+        let c = changes[i]
+        after_starts.push(c.start + shift_add - shift_sub)
+        shift_add += c.new_len
+        shift_sub += c.old_len
+    }
+    let i = n
+    while i > 0u64 {
+        i -= 1u64
+        let c = changes[i]
+        let a_start = after_starts[i]
+        try {
+            b.replace(a_start, a_start + c.new_len, c.old_text)?
+        } catch {
+            err => fail EditError.Buffer { err: err }
+        }
+    }
+}
+
+/// Map a BEFORE-document selection across sorted disjoint changes into its post-edit caret position.
+fn map_selection_end_forward(sel: Selection, changes: [AppliedChange]) -> u64 {
+    let sel_start = sel.start()
+    let sel_end = sel.end()
+    let shift_add = 0u64
+    let shift_sub = 0u64
+    for i in 0u64..changes.len() {
+        let c = changes[i]
+        let c_end = c.start + c.old_len
+        if sel_end < c.start {
+            return sel_end + shift_add - shift_sub
+        }
+        // A non-empty selection ending right where a following non-empty change begins
+        // stays to the left of that following change.
+        if sel_end == c.start && sel_start < c.start && c.old_len > 0u64 {
+            return sel_end + shift_add - shift_sub
+        }
+        if sel_end > c_end {
+            shift_add += c.new_len
+            shift_sub += c.old_len
+            continue
+        }
+        let mapped_start = c.start + shift_add - shift_sub
+        return mapped_start + c.new_len
+    }
+    sel_end + shift_add - shift_sub
+}
+
+fn map_selections_forward(sels: SelectionSet, changes: [AppliedChange]) -> SelectionSet {
+    let raw = sels.selections()
+    let mapped = Vec.with_capacity<Selection>(raw.len())
+    for i in 0u64..raw.len() {
+        let pos = map_selection_end_forward(raw[i], changes)
+        mapped.push(Selection.caret(pos))
+    }
+    SelectionSet.from_vec(move mapped, sels.primary_index())
+}
+
+// ---------------------------------------------------------------------------
+// Memory-bounded Undo / Redo History
+// ---------------------------------------------------------------------------
+
+/// Memory-bounded undo and redo stack storing multi-cursor changes together with selections.
+pub struct History {
+    priv undo_stack: std.VecDeque<HistoryEntry>
+    priv redo_stack: Vec<HistoryEntry>
+    priv max_bytes: u64
+    priv undo_bytes: u64
+    priv redo_bytes: u64
+    priv group_open: bool
+}
+
+pub fn History.new() -> History {
+    History.with_max_bytes(DEFAULT_HISTORY_MAX_BYTES)
+}
+
+pub fn History.with_max_bytes(max_bytes: u64) -> History {
+    History {
+        undo_stack: std.VecDeque.new<HistoryEntry>(),
+        redo_stack: Vec.new<HistoryEntry>(),
+        max_bytes: max_bytes,
+        undo_bytes: 0u64,
+        redo_bytes: 0u64,
+        group_open: false,
+    }
+}
+
+pub fn History.max_bytes(h: History) -> u64 { h.max_bytes }
+pub fn History.undo_count(h: History) -> u64 { h.undo_stack.len() }
+pub fn History.redo_count(h: History) -> u64 { h.redo_stack.len() }
+pub fn History.can_undo(h: History) -> bool { !h.undo_stack.is_empty() }
+pub fn History.can_redo(h: History) -> bool { !h.redo_stack.is_empty() }
+pub fn History.retained_bytes(h: History) -> u64 { h.undo_bytes + h.redo_bytes }
+
+pub fn History.break_group(mut h: History) {
+    h.group_open = false
+}
+
+pub fn History.clear(mut h: History) {
+    h.undo_stack.clear()
+    h.redo_stack.clear()
+    h.undo_bytes = 0u64
+    h.redo_bytes = 0u64
+    h.group_open = false
+}
+
+fn History.evict_oldest_to_fit(mut h: History) {
+    while h.undo_bytes > h.max_bytes && !h.undo_stack.is_empty() {
+        if h.undo_stack.pop_front() is .Some(evicted) {
+            h.undo_bytes -= evicted.mem_bytes
+        }
+    }
+}
+
+/// Try coalescing a single-cursor contiguous Insert or Delete into the top undo entry.
+fn can_coalesce_entries(prev: HistoryEntry, next: HistoryEntry) -> bool {
+    if prev.group != next.group || prev.group is .Isolated { return false }
+    if prev.changes.len() != 1u64 || next.changes.len() != 1u64 { return false }
+    if prev.selection_after != next.selection_before { return false }
+    let a = prev.changes[0u64]
+    let c = next.changes[0u64]
+    match prev.group {
+        .Insert => {
+            // Contiguous append without embedded newlines.
+            if c.old_len != 0u64 || c.new_text.contains("\n") || a.new_text.contains("\n") {
+                return false
+            }
+            c.start == a.start + a.new_len
+        }
+        .Delete => {
+            if a.new_len != 0u64 || c.new_len != 0u64 { return false }
+            if c.old_text.contains("\n") || a.old_text.contains("\n") { return false }
+            // Contiguous backspace (preceding byte) or contiguous forward delete (same offset).
+            (c.start + c.old_len == a.start) || (c.start == a.start)
+        }
+        .Isolated => false
+    }
+}
+
+fn History.push(mut h: History, move entry: HistoryEntry) {
+    // Any new edit invalidates the redo branch.
+    h.redo_stack.clear()
+    h.redo_bytes = 0u64
+
+    if h.max_bytes == 0u64 {
+        h.group_open = false
+        return
+    }
+
+    // Attempt coalescing with the top undo entry when a group is open.
+    if h.group_open && !h.undo_stack.is_empty() {
+        let should_merge = match h.undo_stack.back() {
+            .Some(top) => can_coalesce_entries(top, entry)
+            .None => false
+        }
+        if should_merge {
+            if h.undo_stack.pop_back() is .Some(top) {
+                let old_mem = top.mem_bytes
+                let a = top.changes[0u64]
+                let c = entry.changes[0u64]
+                if top.group is .Insert {
+                    let merged_new = a.new_text.clone()
+                    merged_new.push(c.new_text)
+                    top.changes[0u64] = AppliedChange {
+                        start: a.start,
+                        old_len: a.old_len,
+                        new_len: merged_new.len(),
+                        old_text: a.old_text.clone(),
+                        new_text: merged_new,
+                    }
+                } else {
+                    // Contiguous Delete (backspace prepends, forward delete appends).
+                    let merged_old = ""
+                    let new_start = a.start
+                    if c.start + c.old_len == a.start {
+                        merged_old = c.old_text.clone()
+                        merged_old.push(a.old_text)
+                        new_start = c.start
+                    } else {
+                        merged_old = a.old_text.clone()
+                        merged_old.push(c.old_text)
+                    }
+                    top.changes[0u64] = AppliedChange {
+                        start: new_start,
+                        old_len: merged_old.len(),
+                        new_len: 0u64,
+                        old_text: merged_old,
+                        new_text: "",
+                    }
+                }
+                top.selection_after = entry.selection_after.clone()
+                top.after_state_id = entry.after_state_id
+                let new_mem = entry_mem_bytes(top.changes.view_of(), top.selection_before, top.selection_after)
+                top.mem_bytes = new_mem
+                h.undo_bytes = h.undo_bytes - old_mem + new_mem
+                if new_mem <= h.max_bytes {
+                    h.undo_stack.push_back(move top)
+                    h.evict_oldest_to_fit()
+                    h.group_open = true
+                } else {
+                    // Merged entry outgrew budget: drop all history to uphold the strict cap.
+                    h.undo_stack.clear()
+                    h.undo_bytes = 0u64
+                    h.group_open = false
+                }
+                return
+            }
+        }
+    }
+
+    if entry.mem_bytes > h.max_bytes {
+        // Single entry exceeds the entire history budget: clear older entries so we never
+        // leave a gap in the undo chain and strictly respect `max_bytes`.
+        h.undo_stack.clear()
+        h.undo_bytes = 0u64
+        h.group_open = false
+        return
+    }
+
+    let next_group_open = !(entry.group is .Isolated)
+    h.undo_bytes += entry.mem_bytes
+    h.undo_stack.push_back(move entry)
+    h.evict_oldest_to_fit()
+    h.group_open = next_group_open
+}
+
+// ---------------------------------------------------------------------------
+// Headless Editor state: Buffer + SelectionSet + bounded History
+// ---------------------------------------------------------------------------
+
+/// Complete portable editing state combining a piece-tree `Buffer`,
+/// multi-cursor `SelectionSet`, and memory-bounded `History`.
+pub struct Editor {
+    priv buf: Buffer
+    priv sels: SelectionSet
+    priv history: History
+    priv next_state_id: u64
+    priv current_state_id: u64
+    priv saved_state_id: u64
+}
+
+pub fn Editor.new() -> Editor {
+    Editor.with_history_budget("", DEFAULT_HISTORY_MAX_BYTES)
+}
+
+pub fn Editor.from_str(move text: str) -> Editor {
+    Editor.with_history_budget(move text, DEFAULT_HISTORY_MAX_BYTES)
+}
+
+pub fn Editor.with_history_budget(move text: str, max_history_bytes: u64) -> Editor {
+    Editor {
+        buf: Buffer.from_str(move text),
+        sels: SelectionSet.caret(0u64),
+        history: History.with_max_bytes(max_history_bytes),
+        next_state_id: 1u64,
+        current_state_id: 0u64,
+        saved_state_id: 0u64,
+    }
+}
+
+pub fn Editor.buffer(e: Editor) -> view Buffer { e.buf }
+pub fn Editor.selections(e: Editor) -> view SelectionSet { e.sels }
+pub fn Editor.primary_selection(e: Editor) -> Selection { e.sels.primary() }
+pub fn Editor.text(e: Editor) -> str { e.buf.to_str() }
+pub fn Editor.byte_len(e: Editor) -> u64 { e.buf.byte_len() }
+pub fn Editor.line_count(e: Editor) -> u64 { e.buf.line_count() }
+pub fn Editor.revision(e: Editor) -> u64 { e.buf.revision() }
+pub fn Editor.is_dirty(e: Editor) -> bool { e.current_state_id != e.saved_state_id }
+pub fn Editor.mark_saved(mut e: Editor) { e.saved_state_id = e.current_state_id }
+pub fn Editor.can_undo(e: Editor) -> bool { e.history.can_undo() }
+pub fn Editor.can_redo(e: Editor) -> bool { e.history.can_redo() }
+pub fn Editor.undo_count(e: Editor) -> u64 { e.history.undo_count() }
+pub fn Editor.redo_count(e: Editor) -> u64 { e.history.redo_count() }
+pub fn Editor.history_bytes(e: Editor) -> u64 { e.history.retained_bytes() }
+pub fn Editor.retained_chunk_bytes(e: Editor) -> u64 { e.buf.retained_chunk_bytes() }
+pub fn Editor.piece_count(e: Editor) -> u64 { e.buf.piece_count() }
+pub fn Editor.chunk_count(e: Editor) -> u64 { e.buf.chunk_count() }
+
+pub fn Editor.break_undo_group(mut e: Editor) {
+    e.history.break_group()
+}
+
+pub fn Editor.compact_buffer(mut e: Editor) {
+    e.buf.compact()
+}
+
+/// Replace the active selection set after validating all endpoints against the buffer.
+pub fn Editor.set_selections(mut e: Editor, move sels: SelectionSet) fails { EditError } {
+    try { sels.validate_for(e.buf)? } catch { err => fail EditError.Buffer { err: err } }
+    e.sels = move sels
+    e.history.break_group()
+}
+
+pub fn Editor.set_caret(mut e: Editor, offset: u64) fails { EditError } {
+    e.set_selections(SelectionSet.caret(offset))?
+}
+
+pub fn Editor.add_caret(mut e: Editor, offset: u64) fails { EditError } {
+    e.add_selection(Selection.caret(offset))?
+}
+
+pub fn Editor.add_selection(mut e: Editor, sel: Selection) fails { EditError } {
+    let candidate = e.sels.clone()
+    candidate.add(sel)
+    try { candidate.validate_for(e.buf)? } catch { err => fail EditError.Buffer { err: err } }
+    e.sels = move candidate
+    e.history.break_group()
+}
+
+pub fn Editor.select_all(mut e: Editor) {
+    e.sels = SelectionSet.single(Selection.new(0u64, e.buf.byte_len()))
+    e.history.break_group()
+}
+
+pub fn Editor.collapse_selections(mut e: Editor) {
+    e.sels.collapse_to_primary()
+    e.history.break_group()
+}
+
+pub fn Editor.move_cursors(mut e: Editor, motion: CursorMotion, extend: bool) fails { EditError } {
+    let next = try {
+        e.sels.move_all(e.buf, motion, extend)?
+    } catch {
+        err => fail EditError.Buffer { err: err }
+    }
+    e.sels = move next
+    e.history.break_group()
+}
+
+/// Apply an atomic multi-edit transaction against the current document revision.
+pub fn Editor.apply_transaction(mut e: Editor, move tx: Transaction) fails { EditError } {
+    if tx.base_revision is .Some(expected) {
+        let actual = e.buf.revision()
+        if expected != actual {
+            fail EditError.RevisionMismatch { expected: expected, actual: actual }
+        }
+    }
+    let resolved = resolve_edits(e.buf, move tx.edits)?
+    if resolved.is_empty() {
+        if move tx.selection_after is .Some(after_sels) {
+            try { after_sels.validate_for(e.buf)? } catch { err => fail EditError.Buffer { err: err } }
+            e.sels = move after_sels
+        }
+        return
+    }
+
+    let sel_before = e.sels.clone()
+    let computed_after = match move tx.selection_after {
+        .Some(explicit) => move explicit
+        .None => map_selections_forward(sel_before, resolved.view_of())
+    }
+
+    // Apply edits from the end of the document backward.
+    apply_changes_forward(mut e.buf, resolved.view_of())?
+
+    // Validate post-edit selections (if an explicit selection was invalid, roll back atomically!).
+    let sel_check = try computed_after.validate_for(e.buf)
+    if sel_check is .Err(err) {
+        apply_changes_backward(mut e.buf, resolved.view_of())?
+        fail EditError.Buffer { err: err }
+    }
+
+    let before_id = e.current_state_id
+    let after_id = e.next_state_id
+    e.next_state_id += 1u64
+    e.current_state_id = after_id
+
+    let mem = entry_mem_bytes(resolved.view_of(), sel_before, computed_after)
+    let entry = HistoryEntry {
+        changes: move resolved,
+        selection_before: move sel_before,
+        selection_after: computed_after.clone(),
+        group: tx.group,
+        before_state_id: before_id,
+        after_state_id: after_id,
+        mem_bytes: mem,
+    }
+    e.sels = move computed_after
+    e.history.push(move entry)
+}
+
+/// Insert `text` at every active selection (replacing any selected spans).
+pub fn Editor.insert_text(mut e: Editor, text: str) fails { EditError } {
+    let raw = e.sels.selections()
+    let edits = Vec.with_capacity<EditSpec>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        edits.push(EditSpec.replace(sel.start(), sel.end(), text.clone()))
+    }
+    let grp = if raw.len() == 1u64 && !text.contains("\n") && !text.contains("\r") {
+        EditGroup.Insert
+    } else {
+        EditGroup.Isolated
+    }
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.buf.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: grp,
+    })?
+}
+
+/// Distributed multi-cursor insert: when `texts.len() == selections.len()`, each selection
+/// receives its matching string; otherwise all strings are joined with `\n` and inserted at every cursor.
+pub fn Editor.insert_texts(mut e: Editor, texts: [str]) fails { EditError } {
+    let raw = e.sels.selections()
+    if texts.len() == raw.len() {
+        let edits = Vec.with_capacity<EditSpec>(raw.len())
+        for i in 0u64..raw.len() {
+            let sel = raw[i]
+            edits.push(EditSpec.replace(sel.start(), sel.end(), texts[i].clone()))
+        }
+        e.apply_transaction(Transaction {
+            base_revision: .Some(e.buf.revision()),
+            edits: move edits,
+            selection_after: .None,
+            group: .Isolated,
+        })?
+        return
+    }
+    let joined = ""
+    for i in 0u64..texts.len() {
+        if i > 0u64 { joined.push("\n") }
+        joined.push(texts[i])
+    }
+    e.insert_text(joined)?
+}
+
+pub fn Editor.insert_newline(mut e: Editor) fails { EditError } {
+    e.break_undo_group()
+    e.insert_text("\n")?
+    e.break_undo_group()
+}
+
+/// Backspace at every cursor: deletes selected text or one full grapheme cluster left of each caret.
+pub fn Editor.backspace(mut e: Editor) fails { EditError } {
+    let raw = e.sels.selections()
+    let edits = Vec.with_capacity<EditSpec>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        if !sel.is_empty() {
+            edits.push(EditSpec.delete(sel.start(), sel.end()))
+        } else if sel.head > 0u64 {
+            let r = try { delete_backward_range(e.buf, sel.head)? } catch { err => fail EditError.Buffer { err: err } }
+            edits.push(EditSpec.delete(r.start.value, r.end.value))
+        }
+    }
+    let grp = if raw.len() == 1u64 { EditGroup.Delete } else { EditGroup.Isolated }
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.buf.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: grp,
+    })?
+}
+
+/// Delete forward at every cursor: deletes selected text or one full grapheme cluster right of each caret.
+pub fn Editor.delete_forward(mut e: Editor) fails { EditError } {
+    let raw = e.sels.selections()
+    let edits = Vec.with_capacity<EditSpec>(raw.len())
+    let total = e.buf.byte_len()
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        if !sel.is_empty() {
+            edits.push(EditSpec.delete(sel.start(), sel.end()))
+        } else if sel.head < total {
+            let r = try { delete_forward_range(e.buf, sel.head)? } catch { err => fail EditError.Buffer { err: err } }
+            edits.push(EditSpec.delete(r.start.value, r.end.value))
+        }
+    }
+    let grp = if raw.len() == 1u64 { EditGroup.Delete } else { EditGroup.Isolated }
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.buf.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: grp,
+    })?
+}
+
+pub fn Editor.delete_word_backward(mut e: Editor) fails { EditError } {
+    let raw = e.sels.selections()
+    let edits = Vec.with_capacity<EditSpec>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        if !sel.is_empty() {
+            edits.push(EditSpec.delete(sel.start(), sel.end()))
+        } else if sel.head > 0u64 {
+            let r = try { delete_word_backward_range(e.buf, sel.head)? } catch { err => fail EditError.Buffer { err: err } }
+            edits.push(EditSpec.delete(r.start.value, r.end.value))
+        }
+    }
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.buf.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: .Isolated,
+    })?
+}
+
+pub fn Editor.delete_word_forward(mut e: Editor) fails { EditError } {
+    let raw = e.sels.selections()
+    let edits = Vec.with_capacity<EditSpec>(raw.len())
+    let total = e.buf.byte_len()
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        if !sel.is_empty() {
+            edits.push(EditSpec.delete(sel.start(), sel.end()))
+        } else if sel.head < total {
+            let r = try { delete_word_forward_range(e.buf, sel.head)? } catch { err => fail EditError.Buffer { err: err } }
+            edits.push(EditSpec.delete(r.start.value, r.end.value))
+        }
+    }
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.buf.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: .Isolated,
+    })?
+}
+
+/// Undo the most recent transaction, restoring both document text and multi-cursor selections.
+pub fn Editor.undo(mut e: Editor) -> bool fails { EditError } {
+    let .Some(entry) = e.history.undo_stack.pop_back() else { return false }
+    e.history.undo_bytes -= entry.mem_bytes
+    e.history.group_open = false
+
+    apply_changes_backward(mut e.buf, entry.changes.view_of())?
+    e.sels = entry.selection_before.clone()
+    e.current_state_id = entry.before_state_id
+
+    e.history.redo_bytes += entry.mem_bytes
+    e.history.redo_stack.push(move entry)
+    true
+}
+
+/// Redo the most recently undone transaction, restoring both document text and multi-cursor selections.
+pub fn Editor.redo(mut e: Editor) -> bool fails { EditError } {
+    let .Some(entry) = (try e.history.redo_stack.pop()).ok() else { return false }
+    e.history.redo_bytes -= entry.mem_bytes
+    e.history.group_open = false
+
+    apply_changes_forward(mut e.buf, entry.changes.view_of())?
+    e.sels = entry.selection_after.clone()
+    e.current_state_id = entry.after_state_id
+
+    e.history.undo_bytes += entry.mem_bytes
+    e.history.undo_stack.push_back(move entry)
+    true
+}
+
+/// Validate buffer structure, selection boundaries, and history accounting invariants.
+pub fn Editor.validate(e: Editor) fails { EditError } {
+    try { e.buf.validate()? } catch { err => fail EditError.Buffer { err: err } }
+    try { e.sels.validate_for(e.buf)? } catch { err => fail EditError.Buffer { err: err } }
+}

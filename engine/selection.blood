@@ -1,0 +1,237 @@
+namespace engine
+
+/// A single directed cursor/selection range in UTF-8 document byte offsets.
+/// `anchor` is where the selection started; `head` is the active caret end.
+@derive(Copy, Eq, Show)
+pub struct Selection {
+    pub anchor: u64
+    pub head: u64
+    pub goal_col: Option<u64>
+}
+
+pub fn Selection.caret(offset: u64) -> Selection {
+    Selection { anchor: offset, head: offset, goal_col: .None }
+}
+
+pub fn Selection.new(anchor: u64, head: u64) -> Selection {
+    Selection { anchor: anchor, head: head, goal_col: .None }
+}
+
+pub fn Selection.with_goal(anchor: u64, head: u64, goal_col: Option<u64>) -> Selection {
+    Selection { anchor: anchor, head: head, goal_col: goal_col }
+}
+
+pub fn Selection.start(s: Selection) -> u64 {
+    if s.anchor <= s.head { s.anchor } else { s.head }
+}
+
+pub fn Selection.end(s: Selection) -> u64 {
+    if s.anchor >= s.head { s.anchor } else { s.head }
+}
+
+pub fn Selection.range(s: Selection) -> ByteRange {
+    ByteRange.new(s.start(), s.end())
+}
+
+pub fn Selection.len(s: Selection) -> u64 {
+    s.end() - s.start()
+}
+
+pub fn Selection.is_empty(s: Selection) -> bool {
+    s.anchor == s.head
+}
+
+pub fn Selection.is_reversed(s: Selection) -> bool {
+    s.head < s.anchor
+}
+
+/// Merge two overlapping or caret-touching selections, preserving the direction
+/// of `prefer_reversed` when the merged result is non-empty.
+fn merge_two(a: Selection, b: Selection, prefer_reversed: bool) -> Selection {
+    let lo = std.num.min(a.start(), b.start())
+    let hi = std.num.max(a.end(), b.end())
+    if lo == hi {
+        return Selection.caret(lo)
+    }
+    if prefer_reversed {
+        Selection.new(hi, lo)
+    } else {
+        Selection.new(lo, hi)
+    }
+}
+
+fn should_merge_sorted(a: Selection, b: Selection) -> bool {
+    let a_end = a.end()
+    let b_start = b.start()
+    if b_start < a_end { return true }
+    if b_start == a_end && (a.is_empty() || b.is_empty()) { return true }
+    false
+}
+
+/// A non-empty, sorted, non-overlapping set of selections with one designated primary selection.
+@derive(Eq, Show)
+pub struct SelectionSet {
+    priv ranges: Vec<Selection>
+    priv primary: u64
+}
+
+@derive(Copy)
+struct TaggedSel {
+    sel: Selection
+    orig_idx: u64
+    is_primary: bool
+}
+
+fn tagged_sel_cmp(a: TaggedSel, b: TaggedSel) -> std.Ordering {
+    let as0 = a.sel.start()
+    let bs0 = b.sel.start()
+    if as0 < bs0 { return .Less }
+    if as0 > bs0 { return .Greater }
+    let ae0 = a.sel.end()
+    let be0 = b.sel.end()
+    if ae0 < be0 { return .Less }
+    if ae0 > be0 { return .Greater }
+    if a.orig_idx < b.orig_idx { return .Less }
+    if a.orig_idx > b.orig_idx { return .Greater }
+    .Equal
+}
+
+pub fn SelectionSet.caret(offset: u64) -> SelectionSet {
+    let ranges = Vec.with_capacity<Selection>(1u64)
+    ranges.push(Selection.caret(offset))
+    SelectionSet { ranges: ranges, primary: 0u64 }
+}
+
+pub fn SelectionSet.single(sel: Selection) -> SelectionSet {
+    let ranges = Vec.with_capacity<Selection>(1u64)
+    ranges.push(sel)
+    SelectionSet { ranges: ranges, primary: 0u64 }
+}
+
+/// Normalize an arbitrary list of selections: sort by `(start, end, orig_idx)`,
+/// merge overlapping or caret-touching selections, and preserve the primary cursor.
+/// An empty list falls back to a single caret at byte 0.
+pub fn SelectionSet.from_vec(move sels: Vec<Selection>, primary_idx: u64) -> SelectionSet {
+    if sels.is_empty() {
+        return SelectionSet.caret(0u64)
+    }
+    let clamped_primary = if primary_idx < sels.len() { primary_idx } else { sels.len() - 1u64 }
+    let tagged = Vec.with_capacity<TaggedSel>(sels.len())
+    for i in 0u64..sels.len() {
+        tagged.push(TaggedSel {
+            sel: sels[i],
+            orig_idx: i,
+            is_primary: i == clamped_primary,
+        })
+    }
+    tagged.sort_by { a, b => tagged_sel_cmp(a, b) }
+
+    let out = Vec.with_capacity<Selection>(tagged.len())
+    let new_primary = 0u64
+    let cur_sel = tagged[0u64].sel
+    let cur_primary = tagged[0u64].is_primary
+
+    for i in 1u64..tagged.len() {
+        let next = tagged[i]
+        if should_merge_sorted(cur_sel, next.sel) {
+            let prefer_rev = if next.is_primary {
+                next.sel.is_reversed()
+            } else if cur_primary {
+                cur_sel.is_reversed()
+            } else {
+                next.sel.is_reversed()
+            }
+            cur_sel = merge_two(cur_sel, next.sel, prefer_rev)
+            if next.is_primary { cur_primary = true }
+        } else {
+            if cur_primary { new_primary = out.len() }
+            out.push(cur_sel)
+            cur_sel = next.sel
+            cur_primary = next.is_primary
+        }
+    }
+    if cur_primary { new_primary = out.len() }
+    out.push(cur_sel)
+    SelectionSet { ranges: out, primary: new_primary }
+}
+
+pub fn SelectionSet.len(s: SelectionSet) -> u64 {
+    s.ranges.len()
+}
+
+pub fn SelectionSet.primary_index(s: SelectionSet) -> u64 {
+    s.primary
+}
+
+pub fn SelectionSet.primary(s: SelectionSet) -> Selection {
+    s.ranges[s.primary]
+}
+
+pub fn SelectionSet.selections(s: SelectionSet) -> [Selection] {
+    s.ranges.view_of()
+}
+
+pub fn SelectionSet.get(s: SelectionSet, idx: u64) -> Option<Selection> {
+    if idx < s.ranges.len() { .Some(s.ranges[idx]) } else { .None }
+}
+
+/// Add a selection and make it (or the merged selection containing it) primary.
+pub fn SelectionSet.add(mut s: SelectionSet, sel: Selection) {
+    let all = s.ranges.clone()
+    let new_idx = all.len()
+    all.push(sel)
+    s = SelectionSet.from_vec(move all, new_idx)
+}
+
+/// Collapse all cursors down to the single primary selection.
+pub fn SelectionSet.collapse_to_primary(mut s: SelectionSet) {
+    let p = s.primary()
+    s = SelectionSet.single(p)
+}
+
+/// Verify every selection endpoint is within `0..=b.byte_len()` and on a UTF-8 char boundary.
+pub fn SelectionSet.validate_for(s: SelectionSet, b: Buffer) fails { BufferError } {
+    let total = b.byte_len()
+    for i in 0u64..s.ranges.len() {
+        let sel = s.ranges[i]
+        if sel.anchor > total {
+            fail BufferError.OutOfBounds { offset: sel.anchor, len: total }
+        }
+        if sel.head > total {
+            fail BufferError.OutOfBounds { offset: sel.head, len: total }
+        }
+        if !b.is_char_boundary(sel.anchor) {
+            fail BufferError.NotCharBoundary { offset: sel.anchor }
+        }
+        if !b.is_char_boundary(sel.head) {
+            fail BufferError.NotCharBoundary { offset: sel.head }
+        }
+    }
+}
+
+/// Move all selections in `s` by `motion`, optionally extending each selection from its anchor.
+/// Overlapping selections after movement are automatically merged.
+pub fn SelectionSet.move_all(s: SelectionSet, b: Buffer, motion: CursorMotion, extend: bool) -> SelectionSet fails { BufferError } {
+    s.validate_for(b)?
+    let moved = Vec.with_capacity<Selection>(s.ranges.len())
+    for i in 0u64..s.ranges.len() {
+        let sel = s.ranges[i]
+        if !extend && !sel.is_empty() {
+            if motion is .Left {
+                moved.push(Selection.caret(sel.start()))
+                continue
+            }
+            if motion is .Right {
+                moved.push(Selection.caret(sel.end()))
+                continue
+            }
+        }
+        let (new_head, new_goal) = move_offset(b, sel.head, sel.goal_col, motion)?
+        if extend {
+            moved.push(Selection.with_goal(sel.anchor, new_head, new_goal))
+        } else {
+            moved.push(Selection.with_goal(new_head, new_head, new_goal))
+        }
+    }
+    SelectionSet.from_vec(move moved, s.primary)
+}

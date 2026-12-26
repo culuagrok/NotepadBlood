@@ -1,0 +1,425 @@
+namespace engine
+
+/// Cursor movement commands supported by the portable editor engine.
+@derive(Copy, Eq, Show)
+pub enum CursorMotion {
+    Left
+    Right
+    WordLeft
+    WordRight
+    Up
+    Down
+    LineStart
+    LineStartSmart
+    LineEnd
+    DocStart
+    DocEnd
+    PageUp { lines: u64 }
+    PageDown { lines: u64 }
+}
+
+// ---------------------------------------------------------------------------
+// Bounded-window UAX #29 extended grapheme cluster navigation
+// ---------------------------------------------------------------------------
+
+fn floor_boundary_in_buffer(b: Buffer, offset: u64) -> u64 {
+    let total = b.byte_len()
+    let pos = if offset > total { total } else { offset }
+    while pos > 0u64 && !b.is_char_boundary(pos) {
+        pos -= 1u64
+    }
+    pos
+}
+
+/// Find a safe window start `<= offset` within `[line_start, offset]` for UAX #29
+/// context (including Regional Indicator pairs and ASCII bases before combining marks).
+fn grapheme_window_start(b: Buffer, line_start: u64, offset: u64, min_back: u64) -> u64 fails { BufferError } {
+    let target = if offset - line_start > min_back { offset - min_back } else { line_start }
+    let pos = floor_boundary_in_buffer(b, target)
+    if pos < line_start { pos = line_start }
+    // Walk back across any non-ASCII run so Regional Indicator parity and combining
+    // sequences are never split by the left window boundary.
+    while pos > line_start {
+        let prev_b = b.byte_at(pos - 1u64)?
+        if prev_b < 128u8 {
+            // Include at least one ASCII base byte before a non-ASCII run so
+            // combining marks attached to ASCII (e.g. `e` + U+0301) stay together.
+            pos -= 1u64
+            break
+        }
+        pos -= 1u64
+        while pos > line_start && !b.is_char_boundary(pos) {
+            pos -= 1u64
+        }
+    }
+    pos
+}
+
+/// Byte offset of the end of the extended grapheme cluster (UAX #29) starting at `offset`.
+/// Returns `offset` when already at EOF. Never materializes an entire large line.
+pub fn next_grapheme_offset(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    let total = b.byte_len()
+    if offset > total {
+        fail BufferError.OutOfBounds { offset: offset, len: total }
+    }
+    if !b.is_char_boundary(offset) {
+        fail BufferError.NotCharBoundary { offset: offset }
+    }
+    if offset == total { return total }
+
+    // Fast path for plain ASCII not followed by a non-ASCII combining mark.
+    let b0 = b.byte_at(offset)?
+    if b0 < 128u8 {
+        if offset + 1u64 == total || b0 < 32u8 || b0 == 127u8 {
+            return offset + 1u64
+        }
+        let b1 = b.byte_at(offset + 1u64)?
+        if b1 < 128u8 {
+            return offset + 1u64
+        }
+    }
+
+    let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+    let line_start = offset - lc.col_bytes
+    let line_end = b.line_end_byte(lc.line)?.value
+    let win_start = grapheme_window_start(b, line_start, offset, 32u64)?
+    let fwd = 128u64
+    loop {
+        let win_end = if fwd >= line_end - offset { line_end } else { floor_boundary_in_buffer(b, offset + fwd) }
+        if win_end <= offset { win_end = line_end }
+        let win = b.slice(win_start, win_end)?
+        let rel = offset - win_start
+        let next_rel = std.text.next_grapheme_bytes(win, rel)
+        if next_rel < win.len() || win_end == line_end {
+            return win_start + next_rel
+        }
+        fwd = fwd * 2u64
+    }
+}
+
+/// Byte offset of the start of the extended grapheme cluster (UAX #29) ending at `offset`.
+/// Returns `0` when already at byte 0. Never materializes an entire large line.
+pub fn prev_grapheme_offset(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    let total = b.byte_len()
+    if offset > total {
+        fail BufferError.OutOfBounds { offset: offset, len: total }
+    }
+    if !b.is_char_boundary(offset) {
+        fail BufferError.NotCharBoundary { offset: offset }
+    }
+    if offset == 0u64 { return 0u64 }
+
+    // Fast path for plain ASCII not preceded by a non-ASCII scalar.
+    let b0 = b.byte_at(offset - 1u64)?
+    if b0 < 128u8 {
+        if offset == 1u64 || b0 < 32u8 || b0 == 127u8 {
+            return offset - 1u64
+        }
+        let b_prev = b.byte_at(offset - 2u64)?
+        if b_prev < 128u8 {
+            return offset - 1u64
+        }
+    }
+
+    // `b0 == '\n'` was already handled by `b0 < 32u8`, so `offset` is strictly after `line_start`.
+    let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+    let line_start = offset - lc.col_bytes
+    let back = 128u64
+    loop {
+        let win_start = grapheme_window_start(b, line_start, offset, back)?
+        let win = b.slice(win_start, offset)?
+        let prev_rel = std.text.prev_grapheme_bytes(win, win.len())
+        if prev_rel > 0u64 || win_start == line_start {
+            return win_start + prev_rel
+        }
+        back = back * 2u64
+    }
+}
+
+/// True if `offset` sits on a valid UAX #29 extended grapheme cluster boundary.
+pub fn is_grapheme_boundary(b: Buffer, offset: u64) -> bool {
+    let total = b.byte_len()
+    if offset > total || !b.is_char_boundary(offset) { return false }
+    if offset == 0u64 || offset == total { return true }
+    let prev = (try prev_grapheme_offset(b, offset)).ok() ?? 0u64
+    let next = (try next_grapheme_offset(b, prev)).ok() ?? total
+    next == offset
+}
+
+/// Clamp and snap an arbitrary byte offset to a valid grapheme boundary `<= offset`.
+pub fn snap_to_grapheme_boundary(b: Buffer, offset: u64) -> u64 {
+    let pos = floor_boundary_in_buffer(b, offset)
+    if pos == 0u64 || pos == b.byte_len() { return pos }
+    if is_grapheme_boundary(b, pos) { return pos }
+    (try prev_grapheme_offset(b, pos)).ok() ?? 0u64
+}
+
+// ---------------------------------------------------------------------------
+// Word boundary navigation (grapheme-aligned)
+// ---------------------------------------------------------------------------
+
+// Word classes: 0 = newline, 1 = horizontal whitespace, 2 = word, 3 = punctuation/symbol.
+fn is_ascii_word(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) ||
+        (c >= 65u8 && c <= 90u8) ||
+        (c >= 97u8 && c <= 122u8) ||
+        c == 95u8
+}
+
+fn grapheme_class(b: Buffer, start: u64, end: u64) -> u8 fails { BufferError } {
+    let b0 = b.byte_at(start)?
+    if b0 == 10u8 { return 0u8 }
+    if b0 == 32u8 || b0 == 9u8 { return 1u8 }
+    if b0 < 128u8 {
+        return if is_ascii_word(b0) { 2u8 } else { 3u8 }
+    }
+    let seg = b.slice(start, end)?
+    let dec = std.text.decode_char(seg, 0u64)
+    if std.text.is_whitespace(dec.c) { return 1u8 }
+    if std.text.is_alphanumeric(dec.c) { return 2u8 }
+    3u8
+}
+
+/// Move backward by one word boundary from `offset`.
+pub fn prev_word_offset(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    let total = b.byte_len()
+    if offset > total { fail BufferError.OutOfBounds { offset: offset, len: total } }
+    if !b.is_char_boundary(offset) { fail BufferError.NotCharBoundary { offset: offset } }
+    if offset == 0u64 { return 0u64 }
+
+    let pos = prev_grapheme_offset(b, offset)?
+    let cls = grapheme_class(b, pos, offset)?
+    // Stepping across a newline stops right before that newline.
+    if cls == 0u8 { return pos }
+
+    // Skip any horizontal whitespace immediately left of the cursor.
+    if cls == 1u8 {
+        while pos > 0u64 {
+            let p2 = prev_grapheme_offset(b, pos)?
+            let c2 = grapheme_class(b, p2, pos)?
+            if c2 != 1u8 { break }
+            pos = p2
+        }
+        if pos == 0u64 { return 0u64 }
+        let p2 = prev_grapheme_offset(b, pos)?
+        let c2 = grapheme_class(b, p2, pos)?
+        if c2 == 0u8 { return pos }
+        cls = c2
+        pos = p2
+    }
+
+    // Consume the contiguous run of `cls` (word or punctuation).
+    while pos > 0u64 {
+        let p2 = prev_grapheme_offset(b, pos)?
+        let c2 = grapheme_class(b, p2, pos)?
+        if c2 != cls { break }
+        pos = p2
+    }
+    pos
+}
+
+/// Move forward by one word boundary from `offset`.
+pub fn next_word_offset(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    let total = b.byte_len()
+    if offset > total { fail BufferError.OutOfBounds { offset: offset, len: total } }
+    if !b.is_char_boundary(offset) { fail BufferError.NotCharBoundary { offset: offset } }
+    if offset == total { return total }
+
+    let next = next_grapheme_offset(b, offset)?
+    let cls = grapheme_class(b, offset, next)?
+    if cls == 0u8 { return next }
+
+    let pos = next
+    // Consume the current run (word, punctuation, or whitespace).
+    while pos < total {
+        let n2 = next_grapheme_offset(b, pos)?
+        let c2 = grapheme_class(b, pos, n2)?
+        if c2 != cls { break }
+        pos = n2
+    }
+    // If we started in whitespace, also advance through the following word/punct run.
+    if cls == 1u8 && pos < total {
+        let n2 = next_grapheme_offset(b, pos)?
+        let c2 = grapheme_class(b, pos, n2)?
+        if c2 != 0u8 {
+            pos = n2
+            while pos < total {
+                let n3 = next_grapheme_offset(b, pos)?
+                let c3 = grapheme_class(b, pos, n3)?
+                if c3 != c2 { break }
+                pos = n3
+            }
+        }
+    }
+    pos
+}
+
+/// Select the word (or whitespace/punctuation token) at `offset`.
+pub fn word_range_at(b: Buffer, offset: u64) -> ByteRange fails { BufferError } {
+    let total = b.byte_len()
+    if offset > total { fail BufferError.OutOfBounds { offset: offset, len: total } }
+    if !b.is_char_boundary(offset) { fail BufferError.NotCharBoundary { offset: offset } }
+    if total == 0u64 { return ByteRange.new(0u64, 0u64) }
+
+    let probe_start = offset
+    let probe_end = offset
+    if offset < total {
+        probe_end = next_grapheme_offset(b, offset)?
+        let cls = grapheme_class(b, probe_start, probe_end)?
+        if cls == 0u8 && offset > 0u64 {
+            probe_start = prev_grapheme_offset(b, offset)?
+            probe_end = offset
+        }
+    } else {
+        probe_start = prev_grapheme_offset(b, offset)?
+    }
+    let target_cls = grapheme_class(b, probe_start, probe_end)?
+    if target_cls == 0u8 {
+        return ByteRange.new(offset, offset)
+    }
+
+    let start = probe_start
+    while start > 0u64 {
+        let p = prev_grapheme_offset(b, start)?
+        if grapheme_class(b, p, start)? != target_cls { break }
+        start = p
+    }
+    let end = probe_end
+    while end < total {
+        let n = next_grapheme_offset(b, end)?
+        if grapheme_class(b, end, n)? != target_cls { break }
+        end = n
+    }
+    ByteRange.new(start, end)
+}
+
+// ---------------------------------------------------------------------------
+// Line & vertical cursor motion with goal column preservation
+// ---------------------------------------------------------------------------
+
+/// Count extended grapheme clusters from `line_start` to `offset` without copying the line.
+pub fn grapheme_col_at(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+    let pos = offset - lc.col_bytes
+    let col = 0u64
+    while pos < offset {
+        pos = next_grapheme_offset(b, pos)?
+        col += 1u64
+    }
+    col
+}
+
+/// Find the byte offset at `target_col` graphemes into `line`, clamping at `line_end`.
+pub fn offset_at_grapheme_col(b: Buffer, line: u64, target_col: u64) -> u64 fails { BufferError } {
+    let r = b.line_byte_range(line)?
+    let pos = r.start.value
+    let end = r.end.value
+    let col = 0u64
+    while col < target_col && pos < end {
+        pos = next_grapheme_offset(b, pos)?
+        col += 1u64
+    }
+    pos
+}
+
+fn line_first_non_ws(b: Buffer, line: u64) -> u64 fails { BufferError } {
+    let r = b.line_byte_range(line)?
+    let pos = r.start.value
+    let end = r.end.value
+    while pos < end {
+        let c = b.byte_at(pos)?
+        if c != 32u8 && c != 9u8 { break }
+        pos += 1u64
+    }
+    pos
+}
+
+/// Compute the new `(offset, goal_col)` after applying `motion` to a single cursor.
+pub fn move_offset(b: Buffer, offset: u64, goal_col: Option<u64>, motion: CursorMotion) -> (u64, Option<u64>) fails { BufferError } {
+    let total = b.byte_len()
+    if offset > total { fail BufferError.OutOfBounds { offset: offset, len: total } }
+    if !b.is_char_boundary(offset) { fail BufferError.NotCharBoundary { offset: offset } }
+
+    match motion {
+        .Left => (prev_grapheme_offset(b, offset)?, .None)
+        .Right => (next_grapheme_offset(b, offset)?, .None)
+        .WordLeft => (prev_word_offset(b, offset)?, .None)
+        .WordRight => (next_word_offset(b, offset)?, .None)
+        .LineStart => {
+            let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+            (offset - lc.col_bytes, .None)
+        }
+        .LineStartSmart => {
+            let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+            let line_start = offset - lc.col_bytes
+            let indent_end = line_first_non_ws(b, lc.line)?
+            let next_pos = if offset == indent_end { line_start } else { indent_end }
+            (next_pos, .None)
+        }
+        .LineEnd => {
+            let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+            (b.line_end_byte(lc.line)?.value, .None)
+        }
+        .DocStart => (0u64, .None)
+        .DocEnd => (total, .None)
+        .Up => {
+            let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+            let gcol = goal_col ?? grapheme_col_at(b, offset)?
+            if lc.line == 0u64 {
+                return (0u64, .Some(gcol))
+            }
+            let target = offset_at_grapheme_col(b, lc.line - 1u64, gcol)?
+            (target, .Some(gcol))
+        }
+        .Down => {
+            let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+            let gcol = goal_col ?? grapheme_col_at(b, offset)?
+            let last_line = b.line_count() - 1u64
+            if lc.line == last_line {
+                return (total, .Some(gcol))
+            }
+            let target = offset_at_grapheme_col(b, lc.line + 1u64, gcol)?
+            (target, .Some(gcol))
+        }
+        .PageUp { lines } => {
+            let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+            let gcol = goal_col ?? grapheme_col_at(b, offset)?
+            let target_line = if lc.line > lines { lc.line - lines } else { 0u64 }
+            let target = offset_at_grapheme_col(b, target_line, gcol)?
+            (target, .Some(gcol))
+        }
+        .PageDown { lines } => {
+            let lc = b.byte_to_line_col(ByteOffset.new(offset))?
+            let gcol = goal_col ?? grapheme_col_at(b, offset)?
+            let last_line = b.line_count() - 1u64
+            let rem = last_line - lc.line
+            let target_line = if lines >= rem { last_line } else { lc.line + lines }
+            let target = offset_at_grapheme_col(b, target_line, gcol)?
+            (target, .Some(gcol))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Deletion range helpers (grapheme & word aware)
+// ---------------------------------------------------------------------------
+
+pub fn delete_backward_range(b: Buffer, offset: u64) -> ByteRange fails { BufferError } {
+    let start = prev_grapheme_offset(b, offset)?
+    ByteRange.new(start, offset)
+}
+
+pub fn delete_forward_range(b: Buffer, offset: u64) -> ByteRange fails { BufferError } {
+    let end = next_grapheme_offset(b, offset)?
+    ByteRange.new(offset, end)
+}
+
+pub fn delete_word_backward_range(b: Buffer, offset: u64) -> ByteRange fails { BufferError } {
+    let start = prev_word_offset(b, offset)?
+    ByteRange.new(start, offset)
+}
+
+pub fn delete_word_forward_range(b: Buffer, offset: u64) -> ByteRange fails { BufferError } {
+    let end = next_word_offset(b, offset)?
+    ByteRange.new(offset, end)
+}
