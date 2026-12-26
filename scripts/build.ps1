@@ -18,7 +18,10 @@ try {
     Invoke-BloodStep @('build', $mode, '-o', 'build/NotepadBlood.exe')
     & "$PSScriptRoot/icon.ps1" (Resolve-Path build/NotepadBlood.exe).Path
     if (!$Dev) {
-        Compress-Archive -Path build/NotepadBlood.exe,LICENSE -DestinationPath build/NotepadBlood-win-x64.zip -Force
+        $archive = 'NotepadBlood-win-x64.zip'
+        Compress-Archive -Path build/NotepadBlood.exe,LICENSE -DestinationPath "build/$archive" -Force
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath "build/$archive").Hash.ToLowerInvariant()
+        "$hash  $archive" | Set-Content -LiteralPath build/SHA256SUMS -Encoding ascii
     }
     "[$(Get-Date -Format o)] Ready: build/NotepadBlood.exe" | Tee-Object -Append $log
 } finally {

@@ -11,7 +11,9 @@ From the project root, run
 .\build\NotepadBlood.exe
 ~~~
 
-The script checks the package, runs Blood tests with `-Test`, builds the executable and embeds the icon and version details. The release ZIP contains the executable and LICENSE. Use `-Dev` for an unoptimized build. Close running copies before rebuilding.
+The script checks the package, runs Blood tests with `-Test`, builds the executable and embeds the icon and version details. Use `-Dev` for an unoptimized build. Close running copies before rebuilding.
+
+The two release assets are `build/NotepadBlood-win-x64.zip` and `build/SHA256SUMS`. The archive contains only the executable and LICENSE. The checksum covers the ZIP. Keep the pair from the same build because the executable includes a build timestamp.
 
 ## Verification
 
