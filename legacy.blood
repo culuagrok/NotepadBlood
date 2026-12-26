@@ -1,0 +1,132 @@
+namespace notepad
+
+extern service Legacy {
+    fn decode(cp: i32, src: [u8], mut dst: [u16]) -> u64 = "np_legacy_decode"
+    fn encode(cp: i32, src: [u16], mut dst: [u8]) -> u64 = "np_legacy_encode"
+}
+
+fn legacy_name(cmd: i32) -> str {
+    match cmd {
+        200 => "Windows-1252"
+        201 => "ISO-8859-1"
+        202 => "ISO-8859-15"
+        203 => "Windows-1250"
+        204 => "Windows-1251"
+        205 => "KOI8-R"
+        206 => "Windows-1253"
+        207 => "Windows-1254"
+        208 => "Windows-1255"
+        209 => "Windows-1256"
+        210 => "Windows-874"
+        211 => "Windows-1258"
+        212 => "Shift_JIS"
+        213 => "EUC-JP"
+        214 => "GBK"
+        215 => "GB18030"
+        216 => "Big5"
+        217 => "EUC-KR"
+        _ => ""
+    }
+}
+
+fn legacy_code(enc: str) -> i32 {
+    match enc {
+        "Windows-1252" => 1252
+        "ISO-8859-1" => 28591
+        "ISO-8859-15" => 28605
+        "Windows-1250" => 1250
+        "Windows-1251" => 1251
+        "KOI8-R" => 20866
+        "Windows-1253" => 1253
+        "Windows-1254" => 1254
+        "Windows-1255" => 1255
+        "Windows-1256" => 1256
+        "Windows-874" => 874
+        "Windows-1258" => 1258
+        "Shift_JIS" => 932
+        "EUC-JP" => 20932
+        "GBK" => 936
+        "GB18030" => 54936
+        "Big5" => 950
+        "EUC-KR" => 949
+        _ => 0
+    }
+}
+
+fn legacy_text(cp: i32, raw: [u8]) -> str needs { Legacy } fails { std.Malformed } {
+    if cp == 0 { fail std.Malformed { at: 0 } }
+    if raw.len() == 0 { return "" }
+    let buf = Vec.new<u16>()
+    let n = Legacy.decode(cp, raw, mut buf)
+    if n == 0 { fail std.Malformed { at: 0 } }
+    buf = Vec.filled<u16>(n, 0)
+    if Legacy.decode(cp, raw, mut buf) != n { fail std.Malformed { at: 0 } }
+    let text = std.utf16.utf16_to_utf8_strict(buf)?
+    if text.contains("\x00") { fail std.Malformed { at: 0 } }
+    text
+}
+
+fn legacy_bytes(cp: i32, text: str) -> Vec<u8> needs { Legacy } fails { std.Malformed } {
+    if cp == 0 { fail std.Malformed { at: 0 } }
+    let buf = Vec.new<u8>()
+    if text.is_empty() { return buf }
+    let units = std.utf16.utf8_to_utf16(text)
+    let n = Legacy.encode(cp, units, mut buf)
+    if n == 0 { fail std.Malformed { at: 0 } }
+    buf = Vec.filled<u8>(n, 0)
+    if Legacy.encode(cp, units, mut buf) != n || legacy_text(cp, buf)? != text {
+        fail std.Malformed { at: 0 }
+    }
+    buf
+}
+
+fn read_legacy(path: str, enc: str) -> Document needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed } {
+    if legacy_code(enc) == 0 { fail std.Malformed { at: 0 } }
+    read_as(path, enc)?
+}
+
+fn read_as(path: str, enc: str) -> Document needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed } {
+    decode_as(path, std.sys.Fs.read(path)?, enc)?
+}
+
+test "legacy fallback, explicit reloading, and refused lossy writes" {
+    provide { std.sys.MemFs, Legacy } {
+        let raw: Vec<u8> = [192, 128, 13, 10]
+        std.sys.Fs.write_atomic("note.txt", raw)?
+        let western = read_file("note.txt")?
+        assert western.encoding == "Windows-1252" && western.text == "À€\n"
+        let russian = read_legacy("note.txt", "Windows-1251")?
+        assert russian.text == "АЂ\n" && russian.eol == "CRLF"
+        assert encoded(russian)? == raw
+        russian.text = "📝"
+        russian.dirty = true
+        let written: Option<()> = try store_file(mut russian, "note.txt")
+        assert written.is_none()
+        assert russian.dirty && std.sys.Fs.read("note.txt")? == raw
+    }
+}
+
+test "legacy multibyte input preserves characters and rejects truncation" {
+    provide { Legacy } {
+        let euc: Vec<u8> = [164, 162]
+        assert legacy_bytes(legacy_code("EUC-JP"), "あ")? == euc
+        let sjis: Vec<u8> = [130, 160]
+        assert legacy_text(932, sjis)? == "あ"
+        assert legacy_bytes(932, "あ")? == sjis
+        assert (try legacy_text(932, sjis[0..1])).is_err()
+    }
+}
+
+test "legacy menu encodings round trip representative text" {
+    provide { Legacy } {
+        let samples = ["€", "Ñ", "€", "Č", "Ж", "Ж", "Ω", "Ğ", "א", "ب", "ก", "Đ",
+                       "あ", "あ", "汉", "📝", "漢", "한"]
+        for i in 0..samples.len() {
+            let name = legacy_name(200 + i.to_i32())
+            let cp = legacy_code(name)
+            assert go_encoding(std.text.lower(name)) == name
+            let bytes: Option<Vec<u8>> = try legacy_bytes(cp, samples[i])
+            assert bytes.is_some()
+        }
+    }
+}

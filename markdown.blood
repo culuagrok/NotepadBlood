@@ -1,0 +1,140 @@
+namespace notepad
+
+// Spans are triples of UTF-16 start, exclusive end and style (see preview.h).
+// RichEdit stores one CR per paragraph, including blank lines.
+struct Markdown {
+    body: str = ""
+    spans: Vec<u64> = []
+    units: u64 = 0
+}
+
+fn md_append(mut doc: Markdown, text: str, style: u64) {
+    if text.is_empty() { return }
+    let start = doc.units
+    doc.body.push(text)
+    for c in text.chars() {
+        doc.units += if c > 65535 { 2u64 } else { 1u64 }
+    }
+    if style > 0 {
+        doc.spans.push(start)
+        doc.spans.push(doc.units)
+        doc.spans.push(style)
+    }
+}
+
+// Only consume a delimiter when there is a matching nonempty closing span.
+fn md_inline(mut doc: Markdown, text: str, base: u64) {
+    let start = 0u64
+    let i = 0u64
+    while i < text.len() {
+        let b = text.byte(i)
+        if b != 42 && b != 96 && b != 95 && b != 126 {
+            i += 1
+            continue
+        }
+        let pair = i+1 < text.len() && text.byte(i+1) == b
+        if (b == 126 && !pair) || (b == 95 && i > 0 && text.byte(i-1) != 32) {
+            i += 1
+            continue
+        }
+        let size = if pair && b != 96 { 2u64 } else { 1u64 }
+        let at = i+size
+        let end = text.find_from(text[i..at], at) ?? text.len()
+        if end == text.len() || end == at || text.byte(at) == 32 {
+            i = at
+            continue
+        }
+        md_append(mut doc, text[start..i], base)
+        let kind = if b == 96 { 7u64 } else if b == 126 { 12u64 } else if pair { 10u64 } else { 11u64 }
+        md_append(mut doc, text[at..end], base*16+kind)
+        i = end+size
+        start = i
+    }
+    md_append(mut doc, text[start..text.len()], base)
+}
+
+fn md_line(mut doc: Markdown, line: str) {
+    let s = line.trim()
+    let level = 0u64
+    while level < s.len() && level < 6 && s.byte(level) == 35 { level += 1 }
+    if s == "<!-- tasks -->" { md_append(mut doc, "Tasks", 2) }
+    else if s == "<!-- accounts -->" { md_append(mut doc, "Accounts", 2) }
+    else if s == "<!-- subscriptions -->" { md_append(mut doc, "Subscriptions", 2) }
+    else if s.starts_with("<!-- kanban:") && s.ends_with("-->") { md_append(mut doc, "Kanban", 2) }
+    else if level > 0 && level < s.len() && s.byte(level) == 32 {
+        md_inline(mut doc, s[level+1..s.len()], level)
+    } else if s.starts_with("> ") {
+        md_append(mut doc, "│  ", 8)
+        md_inline(mut doc, s[2..s.len()], 8)
+    } else if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
+        let item = s[2..s.len()]
+        if item.starts_with("[ ] ") || item.starts_with("[x] ") || item.starts_with("[X] ") {
+            md_append(mut doc, if item.byte(1) == 32 { "☐  " } else { "☑  " }, 9)
+            md_inline(mut doc, item[4..item.len()], 0)
+        } else {
+            md_append(mut doc, "•  ", 9)
+            md_inline(mut doc, item, 0)
+        }
+    } else if s == "---" || s == "***" || s == "___" {
+        md_append(mut doc, "──────────────────────", 9)
+    } else if s.starts_with("|") && s.ends_with("|") && s.len() > 1 {
+        let cells = s[1..s.len()-1].clone().split("|")
+        for j in 0..cells.len() {
+            if j > 0 { md_append(mut doc, "\t", 0) }
+            let cell = cells[j].trim()
+            if cell.contains("---") && cell.replace("-", "").replace(":", "").is_empty() {
+                md_append(mut doc, "────", 9)
+            } else {
+                md_inline(mut doc, cell, 0)
+            }
+        }
+    } else {
+        md_inline(mut doc, line, 0)
+    }
+}
+
+fn markdown(text: str) -> Markdown {
+    let doc = Markdown {}
+    let fence = ""
+    let first = true
+    for line in text.split("\n") {
+        let s = line.trim()
+        if fence.is_empty() && (s.starts_with("```") || s.starts_with("~~~")) {
+            fence = s[0..3].clone()
+            continue
+        }
+        if !fence.is_empty() && s == fence {
+            fence = ""
+            continue
+        }
+        if first { first = false } else { md_append(mut doc, "\r", 0) }
+        if fence.is_empty() { md_line(mut doc, line) }
+        else { md_append(mut doc, line, 7) }
+    }
+    doc
+}
+
+fn show_preview(text: str, enabled: bool) needs { Desktop } {
+    if !enabled {
+        Desktop.preview(0, wide(""), Vec.new<u64>())
+        return
+    }
+    let doc = markdown(text)
+    Desktop.preview(1, wide(doc.body), doc.spans)
+}
+
+test "markdown maps rich text positions across emoji and hard breaks" {
+    let doc = markdown("# 🌷\n**Hội** and _tea_")
+    assert doc.body == "🌷\rHội and tea"
+    assert doc.spans[1] == 2
+    assert doc.spans[3] == 3
+    assert doc.spans[4] == 6
+    assert doc.units == std.utf16.utf8_to_utf16(doc.body).len()
+}
+
+test "markdown preserves fenced code and incomplete emphasis" {
+    let doc = markdown("- [x] Hello\n~~~go\n  *literal*\n~~~\n**draft")
+    assert doc.body == "☑  Hello\r  *literal*\r**draft"
+    assert markdown("| A | B |\n| --- | :---: |").body == "A\tB\r────\t────"
+}
+

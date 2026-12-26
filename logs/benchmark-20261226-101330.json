@@ -1,0 +1,26 @@
+{
+  "date": "2026-12-26T10:13:30.6887659+07:00",
+  "rounds": 8,
+  "os": "Microsoft Windows NT 10.0.26100.0",
+  "cpu": "AMD Ryzen 7 4800H with Radeon Graphics",
+  "logical_cpus": 16,
+  "go": "go version go1.27.5 windows/amd64",
+  "files": {
+    "10MiB": {
+      "size": 10485760,
+      "sha256": "FBEDA03AA85220C72575991326009EBE80120BB946D00C597596F90A247DB166"
+    },
+    "Blood": {
+      "size": 616960,
+      "sha256": "E1D0455453AD5742213F1C870FDA6CA106A17A4E6530DDBB2132720A4BE046B5"
+    },
+    "1MiB": {
+      "size": 1048576,
+      "sha256": "C91A99D797CAFAD66B89817B4A62E7DD7AB4D170879DBE0AEBC0D196F40292C7"
+    },
+    "Go": {
+      "size": 35957760,
+      "sha256": "F04DAF373FF2D91D76272B5169DD8B59B3ED5EC910F1257E41853FF58E3FA590"
+    }
+  }
+}

@@ -1,0 +1,50 @@
+namespace notepad
+
+test "Windows editor preserves multiline Unicode, edits and tab selection" {
+    provide { Desktop } {
+        assert Desktop.start(1) == 1
+        defer Desktop.finish()
+        let s = Session {}
+        assert append_tab(mut s, Document { text: "Hội An 📝\n中文\n" })
+        assert fetch(0)? == "Hội An 📝\n中文\n"
+        assert append_tab(mut s, Document {})
+        Desktop.insert(wide("new\ntext"))
+        assert Desktop.next() == 90
+        assert capture(mut s)
+        assert s.tabs[1].text == "new\ntext"
+        activate(mut s, 0)
+        s.wrap = false
+        s.theme = 2
+        appearance(s)
+        assert fetch(1)? == "Hội An 📝\n中文\n"
+        Desktop.insert(wide("a\nb\n"))
+        assert fetch(0)? == "a\nb\n"
+        Desktop.remove(0)
+        Desktop.select(0)
+        assert fetch(0)? == "new\ntext"
+    }
+}
+
+test "Windows file and session survive atomic replacement and restart" {
+    provide { std.sys.Host, Legacy } {
+        let tmp = std.r#test.TempDir.with_prefix("notepad-blood")?
+        defer tmp.close_quiet()
+        let file = tmp.join("Việt.txt")?
+        let path = tmp.join("session.json")?
+        let d = Document { text: "first\n", dirty: true }
+        store_file(mut d, file)?
+        assert std.sys.Fs.read_text(file)? == "first\r\n"
+        d.text = "second\n"
+        store_file(mut d, file)?
+        let s = Session {}
+        s.tabs.push(move d)
+        checkpoint(s, path)?
+        s.tabs[0].dirty = true
+        s.tabs[0].text = "unsaved\n"
+        checkpoint(s, path)?
+        let loaded = restore(path)?
+        assert loaded.tabs[0].text == "unsaved\n"
+        assert loaded.tabs[0].base == .Some("second\n")
+        assert read_file(file)?.text == "second\n"
+    }
+}

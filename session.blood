@@ -1,0 +1,90 @@
+namespace notepad
+
+@derive(std.Json)
+struct Session {
+    tabs: Vec<Document> = []
+    active: u64 = 0
+    theme: u64 = 0
+    zoom: u64 = 100
+    wrap: bool = true
+    pinned: bool = false
+    paper: bool = false
+    preview: bool = false
+    sticky: bool = false
+}
+
+fn Session.find(s: Session, path: str) -> Option<u64> {
+    let key = std.text.lower(path)
+    for i in 0..s.tabs.len() {
+        if std.text.lower(s.tabs[i].path) == key { return .Some(i) }
+    }
+    .None
+}
+
+fn Session.close(mut s: Session, mut history: Vec<Document>) {
+    let .Some(doc) = s.tabs.try_remove(s.active) else { return }
+    history.push(move doc)
+    if history.len() > 20 { let _ = history.try_remove(0) }
+    if s.active >= s.tabs.len() && s.active > 0 { s.active -= 1 }
+}
+
+fn checkpoint(s: Session, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Only edited documents need backups. Reopen clean files from disk.
+    let saved = s.clone()
+    for doc in mut saved.tabs {
+        if !doc.dirty {
+            doc.text = ""
+            doc.base = .None
+        }
+    }
+    std.sys.Fs.write_atomic(path, std.json.encode(saved))?
+}
+
+fn restore(path: str) -> Session needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if !std.sys.Fs.exists(path)? { return Session {} }
+    let s = std.json.decode<Session>(std.sys.Fs.read_text(path)?)?
+    if s.active >= s.tabs.len() { s.active = 0 }
+    s.zoom = std.num.clamp(s.zoom, 50, 300)
+    if s.theme > 6 { s.theme = 0 }
+    let i = 0u64
+    loop {
+        if i >= s.tabs.len() { break }
+        if !s.tabs[i].dirty && !s.tabs[i].path.is_empty() {
+            let loaded: Option<Document> = try read_as(s.tabs[i].path, s.tabs[i].encoding)
+            if loaded is .Some(doc) { s.tabs[i] = doc.clone() }
+            else {
+                let _ = s.tabs.try_remove(i)
+                if s.active > 0 && (i < s.active || s.active >= s.tabs.len()) { s.active -= 1 }
+                continue
+            }
+        }
+        i += 1
+    }
+    s
+}
+
+test "closing and reopening retains edited notes and bounds history" {
+    let s = Session {}
+    let history = Vec.new<Document>()
+    for i in 0..25 {
+        s.tabs.push(Document { text: "$i", dirty: true })
+        s.close(mut history)
+    }
+    assert history.len() == 20 && history[0].text == "5"
+    assert history.pop()?.text == "24"
+}
+
+test "round trip session and refresh clean files only" {
+    provide { std.sys.MemFs, Legacy } {
+        let s = Session { zoom: 125, active: 1, theme: 2 }
+        s.tabs.push(Document { path: "file.txt", text: "old" })
+        s.tabs.push(Document { text: "unsaved\n📝", dirty: true })
+        checkpoint(s, "session.json")?
+        std.sys.write_text("file.txt", "new")?
+        let loaded = restore("session.json")?
+        assert loaded.tabs.len() == 2 && loaded.active == 1 && loaded.zoom == 125
+        assert loaded.tabs[0].text == "new" && loaded.tabs[1].text == "unsaved\n📝"
+    }
+}
+
+

@@ -1,0 +1,184 @@
+namespace notepad
+
+// Native handles and each undo stack stay in Win32. Borrowed UTF-16
+// strings are NUL-terminated and live only for the duration of the call.
+extern service Desktop {
+    fn preview(enabled: i32, text: [u16], spans: [u64]) = "np_preview"
+    fn fullpath(text: [u16], mut buf: [u16]) -> u64 = "np_fullpath"
+    fn start(hidden: i32) -> i32 = "np_start"
+    fn finish() = "np_finish"
+    fn next() -> i32 = "np_next"
+    fn add(text: [u16]) -> i32 = "np_add"
+    fn remove(index: u64) = "np_remove"
+    fn select(index: u64) = "np_select"
+    fn label(index: u64, caption: [u16], info: [u16]) = "np_label"
+    fn style(theme: u64, zoom: u64, flags: u64) = "np_style"
+    fn length(mode: i32) -> u64 = "np_length"
+    fn copy(mode: i32, mut buf: [u16]) -> u64 = "np_copy"
+    fn insert(text: [u16]) = "np_insert"
+    fn replace(text: [u16]) = "np_replace"
+    fn dialog(mode: i32, text: [u16]) -> i32 = "np_dialog"
+    fn choose(save: i32) -> i32 = "np_choose"
+}
+
+fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
+
+fn message(mode: i32, text: str) -> i32 needs { Desktop } {
+    Desktop.dialog(mode, wide(text))
+}
+
+fn warn(text: str) needs { Desktop } { let _ = message(0, text) }
+
+fn fetch(mode: i32) -> str needs { Desktop } fails { std.Malformed } {
+    let n = Desktop.length(mode) + 1
+    let buf = Vec.filled<u16>(n, 0)
+    let count = Desktop.copy(mode, mut buf)
+    if count >= n { fail std.Malformed { at: n } }
+    normalize(std.utf16.utf16_to_utf8_strict(buf[0..count])?)
+}
+
+fn capture(mut s: Session) -> bool needs { Desktop } {
+    let result = try fetch(0)
+    if result is .Ok(text) {
+        s.tabs[s.active].text = text.clone()
+        return true
+    }
+    warn("Cannot read the editor contents safely. Your file has not been saved.")
+    false
+}
+
+fn label(s: Session) needs { Desktop } {
+    let doc = s.tabs[s.active]
+    let name = if doc.path.is_empty() { "Untitled" } else { std.path.file_name_in(.Windows, doc.path) ?? doc.path.clone() }
+    let title = if doc.dirty { "*$name" } else { name.clone() }
+    let info = doc.encoding.clone()
+    info.push("     ")
+    info.push(doc.eol)
+    let zoom = s.zoom
+    info.push("     $zoom%")
+    Desktop.label(s.active, wide(title), wide(info))
+}
+
+fn appearance(s: Session) needs { Desktop } {
+    let flags = if s.wrap { 1u64 } else { 0u64 }
+    if s.pinned { flags += 2 }
+    if s.paper { flags += 4 }
+    if s.sticky { flags += 8 }
+    Desktop.style(s.theme, s.zoom, flags)
+}
+
+fn activate(mut s: Session, i: u64) needs { Desktop } {
+    s.active = i
+    Desktop.select(i)
+    label(s)
+}
+
+fn append_tab(mut s: Session, move doc: Document) -> bool needs { Desktop } {
+    if Desktop.add(wide(doc.text)) == 0 {
+        warn("Could not create an editor for this document.")
+        return false
+    }
+    let i = s.tabs.len()
+    s.tabs.push(move doc)
+    activate(mut s, i)
+    true
+}
+
+fn open_path(mut s: Session, file: str) needs { Desktop, std.sys.Fs, Legacy } {
+    let buf = Vec.filled<u16>(32768, 0)
+    let n = Desktop.fullpath(wide(file), mut buf)
+    if n == 0 || n >= buf.len() {
+        warn("Cannot resolve this file path.")
+        return
+    }
+    let path = std.utf16.utf16_to_utf8_strict(buf[0..n]) ?? file.clone()
+    if s.find(path) is .Some(i) {
+        activate(mut s, i)
+        return
+    }
+    let loaded: Option<Document> = try read_file(path)
+    if loaded is .Some(doc) {
+        let _ = append_tab(mut s, doc.clone())
+    } else {
+        warn("Cannot open $path\n\nCheck access and file type. Binary files and malformed Unicode are unsupported.")
+    }
+}
+
+fn save(mut s: Session, i: u64, save_as: bool) -> bool needs { Desktop, std.sys.Fs, Legacy } {
+    let path = s.tabs[i].path.clone()
+    if save_as || path.is_empty() {
+        if Desktop.choose(1) == 0 { return false }
+        path = fetch(2) ?? ""
+        if path.is_empty() { return false }
+        if s.find(path) is .Some(other) && other != i {
+            warn("That file is open in another tab.")
+            return false
+        }
+    }
+    if path == s.tabs[i].path {
+        let current = try std.sys.Fs.read(path)
+        let changed = match current {
+            .Ok(raw) => std.hash.xxh64(raw, 0) != s.tabs[i].fingerprint,
+            .Err(_) => true,
+        }
+        if changed {
+            if current is .Ok(raw) && s.tabs[i].base is .Some(base) {
+                let disk = try decode_as(path, raw, s.tabs[i].saved_encoding)
+                if disk is .Ok(doc) {
+                    let choice = message(2, "$path changed on disk.\n\nYes — merge and review before saving\nNo — overwrite with this tab\nCancel — leave both unchanged")
+                    if choice == 6 {
+                        let merged = merge(base, s.tabs[i].text, doc.text)
+                        Desktop.replace(wide(merged.text))
+                        s.tabs[i].fingerprint = doc.fingerprint
+                        s.tabs[i].saved_encoding = doc.encoding.clone()
+                        s.tabs[i].base = .Some(doc.text.clone())
+                        s.tabs[i].dirty = true
+                        s.tabs[i].text = merged.text.clone()
+                        if merged.conflicts != 0 { warn("Review the sections marked <<<<<<< yours before saving.") }
+                        return false
+                    }
+                    if choice != 7 { return false }
+                } else {
+                    warn("The changed file cannot be decoded. Use Save As to keep both versions.")
+                    return false
+                }
+            } else if message(1, "$path changed on disk or is unavailable.\nOverwrite it with this tab?") != 6 { return false }
+        }
+    }
+    let written: Option<()> = try store_file(mut s.tabs[i], path)
+    if written.is_none() {
+        warn("Unable to save $path. Check file access or try UTF-8 if the encoding cannot represent this text.")
+        return false
+    }
+    true
+}
+
+fn persist(s: Session, path: str) -> bool needs { Desktop, std.sys.Fs } {
+    if (try checkpoint(s, path)).is_ok() { return true }
+    warn("Could not back up the session to $path. Save your work before exiting.")
+    false
+}
+
+pub fn main() {
+    provide { std.sys.Host, Desktop, Legacy } {
+        let root = std.sys.Env.var("LOCALAPPDATA") ?? "."
+        let dir = std.path.join(root, "NotepadBlood")
+        let path = std.path.join(dir, "session.json")
+        if Desktop.start(0) == 0 { return }
+        defer Desktop.finish()
+        if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+            warn("Cannot create session directory $dir")
+            return
+        }
+        let saved: Option<Session> = try restore(path)
+        if saved is .Some(state) {
+            let s = state.clone()
+            run(mut s, path, std.os.args())
+        } else {
+            warn("Cannot restore $path. Copy or rename it before restarting to protect your notes.")
+        }
+    }
+}
+
+
+

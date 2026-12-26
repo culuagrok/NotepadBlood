@@ -1,0 +1,166 @@
+namespace notepad
+
+// NotepadGo session v1 stores tabs directly. v2 groups them by window.
+@derive(Copy, std.Json)
+struct GoStamp {
+    mod: i64 = 0
+    size: u64 = 0
+}
+
+@derive(std.Json)
+struct GoTab {
+    id: str = ""
+    path: str = ""
+    encoding: str = ""
+    eol: str = ""
+    savedEncoding: str = ""
+    edited: bool = false
+    stamp: GoStamp = GoStamp {}
+}
+
+@derive(std.Json)
+struct GoWindow {
+    tabs: Vec<GoTab> = []
+}
+
+@derive(std.Json)
+struct GoSession {
+    version: u64
+    windows: Vec<GoWindow> = []
+    tabs: Vec<GoTab> = []
+}
+
+fn go_encoding(id: str) -> str {
+    for i in 200..218 {
+        let name = legacy_name(i.to_i32())
+        if std.text.lower(name) == id { return name }
+    }
+    match id {
+        "utf-8" => "UTF-8"
+        "utf-8-bom" => "UTF-8 BOM"
+        "utf-16le" => "UTF-16 LE"
+        "utf-16be" => "UTF-16 BE"
+        _ => ""
+    }
+}
+
+// Go's newID hex-encodes eight random bytes. Never interpret an ID as a path.
+fn go_id(id: str) -> bool {
+    if id.len() != 16 { return false }
+    for i in 0..16 {
+        let c = id.byte(i)
+        if !(c >= 48 && c <= 57 || c >= 97 && c <= 102) { return false }
+    }
+    true
+}
+
+fn go_disk(t: GoTab) -> Option<Document> needs { std.sys.Fs, Legacy } {
+    // Exclude UNC, device namespaces and alternate streams.
+    if t.path.contains("\x00") || !std.path.is_abs_in(.Windows, t.path) || t.path.len() < 3 ||
+       t.path.byte(1) != 58 || t.path[2..t.path.len()].contains(":") { return .None }
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(t.path)
+    let .Some(st) = info else { return .None }
+    if !(st.kind is .File) { return .None }
+    if t.edited && (t.stamp.mod == 0 || st.modified.ns != t.stamp.mod || st.len != t.stamp.size) { return .None }
+    let disk: Option<Document> = try read_as(t.path, go_encoding(t.savedEncoding))
+    let .Some(doc) = disk else { return .None }
+    let after: Option<std.sys.Stat> = try std.sys.Fs.stat(t.path)
+    let .Some(now) = after else { return .None }
+    if now.modified.ns != st.modified.ns || now.len != st.len { return .None }
+    if !t.savedEncoding.is_empty() && go_encoding(t.savedEncoding) != doc.encoding { return .None }
+    disk
+}
+
+fn go_tab(dir: str, t: GoTab) -> Option<Document> needs { std.sys.Fs, Legacy } {
+    if !go_id(t.id) { return .None }
+    if !t.edited { return go_disk(t) }
+    let path = std.path.join(dir, "${t.id}.txt")
+    let folder: Option<std.sys.Stat> = try std.sys.Fs.stat(dir)
+    let .Some(parent) = folder else { return .None }
+    if !(parent.kind is .Dir) { return .None }
+    let info: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    let .Some(st) = info else { return .None }
+    if !(st.kind is .File) { return .None }
+    let backup: Option<str> = try std.sys.Fs.read_text(path)
+    let .Some(text) = backup else { return .None }
+    if text.contains("\x00") { return .None }
+    let enc = go_encoding(t.encoding)
+    let doc = Document { dirty: true, text: normalize(text),
+        eol: match t.eol { "lf" => "LF", "cr" => "CR", _ => "CRLF" } }
+    if !enc.is_empty() {
+        doc.encoding = enc.clone()
+        if t.eol == "lf" || t.eol == "cr" || t.eol == "crlf" {
+            if go_disk(t) is .Some(disk) {
+                doc.path = disk.path.clone()
+                doc.fingerprint = disk.fingerprint
+                doc.base = disk.base.clone()
+                doc.saved_encoding = disk.saved_encoding.clone()
+            }
+        }
+    }
+    .Some(move doc)
+}
+
+fn import_notes(path: str) -> Vec<Document> needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let data = std.json.decode<GoSession>(std.sys.Fs.read_text(path)?)?
+    let out = Vec.new<Document>()
+    if data.version != 1 && data.version != 2 { return out }
+    let parent: Option<str> = try std.path.parent_in(.Windows, path)
+    let dir = std.path.join(parent.unwrap_or("."), "backup")
+    if data.windows.is_empty() {
+        data.windows.push(GoWindow { tabs: data.tabs.clone() })
+    }
+    for w in data.windows {
+        for t in w.tabs {
+            if go_tab(dir, t) is .Some(doc) { out.push(doc.clone()) }
+        }
+    }
+    out
+}
+
+test "import v2 recovers edited backups without changing the source" {
+    provide { std.sys.MemFs, Legacy } {
+        std.sys.Fs.make_dir_all("Session/backup")?
+        let source = "Session/backup/0123456789abcdef.txt"
+        std.sys.write_text(source, "Hội An\n📝")?
+        std.sys.write_text("Session/session.json", "{\"version\":2,\"windows\":[{\"active\":0,\"tabs\":[{\"id\":\"0123456789abcdef\",\"edited\":true,\"encoding\":\"utf-16le\",\"eol\":\"lf\"}]}]}")?
+        let docs = import_notes("Session/session.json")?
+        assert docs.len() == 1 && docs[0].dirty && docs[0].path.is_empty()
+        assert docs[0].encoding == "UTF-16 LE" && docs[0].eol == "LF"
+        assert docs[0].text == "Hội An\n📝" && std.sys.Fs.read_text(source)? == docs[0].text
+    }
+}
+
+test "import rejects traversal and Windows device names" {
+    assert !go_id("../0123456789abc") && !go_id("..\\0123456789abc")
+    assert !go_id("NUL") && !go_id("0123456789abcde:")
+}
+
+test "import v1 detaches stale backups and skips missing ones" {
+    provide { std.sys.MemFs, Legacy } {
+        std.sys.Fs.make_dir_all("Session/backup")?
+        std.sys.write_text("Session/backup/0123456789abcdef.txt", "edited")?
+        std.sys.write_text("Session/session.json", "{\"version\":1,\"tabs\":[{\"id\":\"0123456789abcdef\",\"path\":\"C:/doc.txt\",\"edited\":true,\"encoding\":\"utf-8\",\"eol\":\"lf\",\"stamp\":{\"mod\":123,\"size\":4}},{\"id\":\"abcdef0123456789\",\"edited\":true}]}")?
+        std.sys.Fs.make_dir_all("C:/")?
+        std.sys.write_text("C:/doc.txt", "disk")?
+        let docs = import_notes("Session/session.json")?
+        assert docs.len() == 1 && docs[0].dirty && docs[0].path.is_empty()
+        assert docs[0].text == "edited"
+        let clean = GoTab { path: "C:/doc.txt", savedEncoding: "utf-8" }
+        assert go_disk(clean).is_some()
+        std.sys.Fs.set_times(clean.path, .Omit, .At { value: std.time.Timestamp { ns: 1000000000 } })?
+        let st = std.sys.Fs.stat(clean.path)?
+        assert st.modified.ns != 0
+        clean.stamp = GoStamp { mod: st.modified.ns, size: st.len }
+        clean.edited = true
+        clean.encoding = "utf-8"
+        clean.eol = "lf"
+        clean.id = "0123456789abcdef"
+        let attached = go_tab("Session/backup", clean)
+        assert attached.is_some()
+        if attached is .Some(doc) {
+            assert doc.path == clean.path && doc.base.unwrap_or("") == "disk"
+            assert doc.dirty && doc.text == "edited"
+        }
+    }
+}

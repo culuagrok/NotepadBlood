@@ -1,0 +1,162 @@
+namespace notepad
+
+fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, Legacy } {
+    let history = Vec.new<Document>()
+    let selected = s.active
+    for i in 0..s.tabs.len() {
+        if Desktop.add(wide(s.tabs[i].text)) == 0 {
+            warn("Could not restore all tabs. The session file was left unchanged.")
+            return
+        }
+        activate(mut s, i)
+    }
+    if !s.tabs.is_empty() { activate(mut s, selected) }
+    for file in args {
+        open_path(mut s, file)
+    }
+    if s.tabs.is_empty() && !append_tab(mut s, Document {}) { return }
+    appearance(s)
+    if s.preview { show_preview(s.tabs[s.active].text, !s.sticky) }
+    let pending = true
+    let modified = false
+    loop {
+        let cmd = Desktop.next()
+        let i = s.active
+        // EN_CHANGE only marks the tab. Copy the text once at a command
+        // boundary or the next checkpoint, never on each keystroke.
+        if cmd == 90 {
+            if !s.tabs[i].dirty {
+                s.tabs[i].dirty = true
+                label(s)
+            }
+            pending = true
+            modified = true
+            continue
+        }
+        if cmd == 91 && !pending { continue }
+        if modified {
+            if !capture(mut s) { continue }
+            modified = false
+        }
+        if cmd == 92 {
+            if s.preview && !s.sticky { show_preview(s.tabs[i].text, true) }
+            continue
+        }
+        if cmd == 91 || cmd == 0 {
+            let ok = persist(s, path)
+            if cmd == 0 && (ok || message(1, "Quit without a session backup? Unsaved notes could be lost.") == 6) { break }
+            pending = false
+            continue
+        }
+        pending = true
+        if cmd >= 1000 {
+            let index = (cmd - 1000).to_u64()
+            if index < s.tabs.len() { activate(mut s, index) }
+        } else if cmd == 1 {
+            let _ = append_tab(mut s, Document {})
+        } else if cmd == 2 || cmd == 11 {
+            if cmd == 11 || Desktop.choose(0) != 0 {
+                let file = fetch(2) ?? ""
+                if !file.is_empty() { open_path(mut s, file) }
+            }
+        } else if cmd == 12 && Desktop.choose(0) != 0 {
+            let source = fetch(2) ?? ""
+            let docs: Option<Vec<Document>> = try import_notes(source)
+            if docs is .Some(notes) {
+                if notes.is_empty() { warn("No readable tabs were found in that session.") }
+                for doc in notes {
+                    let imported = doc.clone()
+                    if !doc.path.is_empty() && s.find(doc.path).is_some() {
+                        if !doc.dirty { continue }
+                        imported.path = ""
+                        imported.base = .None
+                    }
+                    if !append_tab(mut s, move imported) { break }
+                }
+            } else {
+                warn("Unable to import the NotepadGo session. Select its session.json with the backup folder alongside it.")
+            }
+        } else if cmd == 3 || cmd == 4 {
+            let _ = save(mut s, i, cmd == 4)
+        } else if cmd == 5 {
+            for j in 0..s.tabs.len() {
+                if s.tabs[j].dirty {
+                    activate(mut s, j)
+                    if !save(mut s, j, false) { break }
+                    label(s)
+                }
+            }
+            activate(mut s, i)
+        } else if cmd == 6 {
+            if s.tabs[i].dirty {
+                let answer = message(2, "Save changes before closing this tab?")
+                if answer != 7 && (answer != 6 || !save(mut s, i, false)) { continue }
+            }
+            Desktop.remove(i)
+            s.close(mut history)
+            if s.tabs.is_empty() && !append_tab(mut s, Document {}) { return }
+            let next = s.active
+            activate(mut s, next)
+        } else if cmd == 7 && !history.is_empty() {
+            let last = history.len() - 1
+            let reopened = history[last].clone()
+            if !reopened.path.is_empty() && s.find(reopened.path).is_some() {
+                // Another tab has since opened this file. Keep the recovered
+                // contents independent so a save cannot replace that tab.
+                reopened.path = ""
+                reopened.base = .None
+                reopened.dirty = true
+            }
+            if append_tab(mut s, move reopened) { let _ = history.try_remove(last) }
+        } else if cmd == 8 || cmd == 9 {
+            let n = s.tabs.len()
+            let next = if cmd == 8 { (i + 1) % n } else { (i + n - 1) % n }
+            activate(mut s, next)
+        } else if cmd >= 20 && cmd <= 26 {
+            s.theme = (cmd - 20).to_u64()
+        } else if cmd == 27 { s.theme = if s.theme == 1 { 0 } else { 1 } }
+        else if cmd == 28 { s.wrap = !s.wrap }
+        else if cmd == 29 { s.pinned = !s.pinned }
+        else if cmd == 30 { s.zoom = std.num.min(300, s.zoom + 10) }
+        else if cmd == 31 { s.zoom = std.num.max(50, s.zoom - 10) }
+        else if cmd == 32 { s.zoom = 100 }
+        else if cmd == 33 { s.paper = !s.paper }
+        else if cmd == 34 { s.sticky = !s.sticky }
+        else if cmd == 35 { s.preview = !s.preview }
+        else if cmd >= 200 && cmd <= 217 {
+            s.tabs[i].encoding = legacy_name(cmd)
+            s.tabs[i].dirty = true
+        } else if cmd >= 300 && cmd <= 317 {
+            let file = s.tabs[i].path.clone()
+            if file.is_empty() || s.tabs[i].dirty {
+                warn("Save this tab before reloading its bytes with another encoding.")
+                continue
+            }
+            let loaded: Option<Document> = try read_legacy(file, legacy_name(cmd - 100))
+            if loaded is .Some(doc) {
+                Desktop.replace(wide(doc.text))
+                s.tabs[i] = doc.clone()
+            } else { warn("Could not read this file in the selected encoding.") }
+        }
+        else if cmd >= 40 && cmd <= 47 {
+            let input = try fetch(1)
+            if input is .Ok(text) {
+                let output = try transform(cmd, text)
+                if output is .Ok(result) { Desktop.insert(wide(result)) }
+                else { warn("The selection cannot be converted to text.") }
+            }
+        } else if cmd >= 50 && cmd <= 53 {
+            Desktop.insert(wide(template(cmd)))
+        } else if cmd >= 60 && cmd <= 66 {
+            if cmd <= 62 {
+                s.tabs[i].eol = match cmd { 60 => "CRLF", 61 => "LF", _ => "CR" }
+            } else {
+                s.tabs[i].encoding = match cmd { 63 => "UTF-8", 64 => "UTF-8 BOM", 65 => "UTF-16 LE", _ => "UTF-16 BE" }
+            }
+            s.tabs[i].dirty = true
+        }
+        if cmd >= 20 && cmd <= 34 { appearance(s) }
+        if s.preview || cmd == 35 { show_preview(s.tabs[s.active].text, s.preview && !s.sticky) }
+        label(s)
+    }
+}

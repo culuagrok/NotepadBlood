@@ -1,0 +1,152 @@
+namespace notepad
+
+// Port of textfile.Merge. Lines retain their terminators so removing a
+// final newline counts as a change. A zero mapping means a deleted line.
+fn parts(text: str) -> Vec<str> {
+    let result = Vec.new<str>()
+    let start = 0u64
+    for i in 0..text.len() {
+        if text.byte(i) == 10 {
+            result.push(text[start..i + 1].clone())
+            start = i + 1
+        }
+    }
+    if start < text.len() { result.push(text[start..text.len()].clone()) }
+    result
+}
+
+// Myers shortest edit script. Bound the history for very different files.
+// Past the bound, preserve common ends and flag the entire middle for review.
+fn align(a: Vec<str>, b: Vec<str>) -> Vec<u64> {
+    let paired = Vec.filled<u64>(a.len(), 0)
+    let start = 0u64
+    loop {
+        if start == a.len() || start == b.len() || a[start] != b[start] { break }
+        paired[start] = start + 1
+        start += 1
+    }
+    let n = a.len()
+    let m = b.len()
+    loop {
+        if n == start || m == start || a[n - 1] != b[m - 1] { break }
+        paired[n - 1] = m
+        n -= 1
+        m -= 1
+    }
+    if n == start || m == start { return paired }
+    let limit = std.num.min(2000u64, n + m - start * 2)
+    let trace = Vec.new<Vec<u64>>()
+    for d in 0..=limit {
+        // Row j on frontier d has j deletions and d-j insertions.
+        let row = Vec.new<u64>()
+        for j in 0..=d {
+            let x = start
+            if d > 0 {
+                if j == 0 || (j < d && trace[d - 1][j - 1] < trace[d - 1][j]) {
+                    x = trace[d - 1][j]
+                } else { x = trace[d - 1][j - 1] + 1 }
+            }
+            let y = x - j + (d - j)
+            loop {
+                if x >= n || y >= m || a[x] != b[y] { break }
+                x += 1
+                y += 1
+            }
+            row.push(x)
+            if x == n && y == m {
+                let col = j
+                let depth = d
+                loop {
+                    if depth == 0 { break }
+                    let up = col == 0 || (col < depth && trace[depth - 1][col - 1] < trace[depth - 1][col])
+                    if !up { col -= 1 }
+                    depth -= 1
+                    let px = trace[depth][col]
+                    let py = px - col + (depth - col)
+                    loop {
+                        if x <= px || y <= py { break }
+                        paired[x - 1] = y
+                        x -= 1
+                        y -= 1
+                    }
+                    x = px
+                    y = py
+                }
+                return paired
+            }
+        }
+        trace.push(move row)
+    }
+    paired
+}
+
+struct Merge {
+    text: str = ""
+    conflicts: u64 = 0
+}
+
+fn chunk(lines: Vec<str>, start: u64, end: u64) -> str {
+    let s = ""
+    for i in start..end { s.push(lines[i]) }
+    s
+}
+
+fn side(mut out: str, text: str) {
+    out.push(text)
+    if !text.is_empty() && !text.ends_with("\n") { out.push("\n") }
+}
+
+fn merge(base: str, mine: str, disk: str) -> Merge {
+    let original = parts(base)
+    let a = parts(mine)
+    let b = parts(disk)
+    let ma = align(original, a)
+    let mb = align(original, b)
+    let result = Merge {}
+    let prev = 0u64
+    let ia = 0u64
+    let ib = 0u64
+    for i in 0..=original.len() {
+        let last = i == original.len()
+        if !last && (ma[i] == 0 || mb[i] == 0) { continue }
+        let end_a = if last { a.len() } else { ma[i] - 1 }
+        let end_b = if last { b.len() } else { mb[i] - 1 }
+        if i != prev || end_a != ia || end_b != ib {
+            let before = chunk(original, prev, i)
+            let left = chunk(a, ia, end_a)
+            let right = chunk(b, ib, end_b)
+            if left == right || right == before { result.text.push(left) }
+            else if left == before { result.text.push(right) }
+            else {
+                result.conflicts += 1
+                result.text.push("<<<<<<< yours\n")
+                side(mut result.text, left)
+                result.text.push("=======\n")
+                side(mut result.text, right)
+                result.text.push(">>>>>>> on disk\n")
+            }
+        }
+        if !last { result.text.push(original[i]) }
+        prev = i + 1
+        ia = end_a + 1
+        ib = end_b + 1
+    }
+    result
+}
+
+test "merge independent edits, insertions and deletions" {
+    let base = "one\ntwo\nthree\nfour\nfive\n"
+    let r = merge(base, "one\ntwo\nthree\nmine\nfour\nfive\n", "one\nthree\nfour\nfive\n")
+    assert r.conflicts == 0
+    assert r.text == "one\nthree\nmine\nfour\nfive\n"
+    let both = merge(base, "ONE\ntwo\nthree\nfour\nmine\n", "one\ntwo\nTHREE\nfour\ntheirs\n")
+    assert both.conflicts == 1
+    assert both.text == "ONE\ntwo\nTHREE\nfour\n<<<<<<< yours\nmine\n=======\ntheirs\n>>>>>>> on disk\n"
+}
+
+test "merge preserves empty text and missing final newline" {
+    assert merge("a\n", "", "a\n").text == ""
+    assert merge("a\n", "a\n", "").text == ""
+    assert merge("", "mine", "theirs").text == "<<<<<<< yours\nmine\n=======\ntheirs\n>>>>>>> on disk\n"
+    assert merge("a\nb\nc", "x\nb\nc", "a\nb\ny").text == "x\nb\ny"
+}
