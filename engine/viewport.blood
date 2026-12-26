@@ -1,0 +1,361 @@
+namespace engine
+
+/// Configuration of the read-only or interactive editor viewport.
+@derive(Copy, Eq, Show)
+pub struct ViewportConfig {
+    pub width_px: u32
+    pub height_px: u32
+    pub padding_x_dip: u32
+    pub padding_y_dip: u32
+    pub font_points: u32
+    pub zoom_pct: u32
+    pub dpi: u32
+    pub wrap: bool
+    pub theme: ThemeKind
+}
+
+pub fn ViewportConfig.default() -> ViewportConfig {
+    ViewportConfig {
+        width_px: 800u32,
+        height_px: 600u32,
+        padding_x_dip: 10u32,
+        padding_y_dip: 6u32,
+        font_points: 12u32,
+        zoom_pct: 100u32,
+        dpi: 96u32,
+        wrap: true,
+        theme: .Light,
+    }
+}
+
+pub fn ViewportConfig.width_dip(cfg: ViewportConfig) -> f64 {
+    px_to_dip(cfg.width_px, cfg.dpi)
+}
+
+pub fn ViewportConfig.height_dip(cfg: ViewportConfig) -> f64 {
+    px_to_dip(cfg.height_px, cfg.dpi)
+}
+
+/// Available horizontal text layout width in DIPs (excluding left/right padding).
+pub fn ViewportConfig.text_width_dip(cfg: ViewportConfig) -> f64 {
+    let w = cfg.width_dip() - (cfg.padding_x_dip.to_f64() * 2.0)
+    if w > 32.0 { w } else { 32.0 }
+}
+
+/// Available horizontal text layout width in physical pixels (0 when wrap is off).
+pub fn ViewportConfig.wrap_width_px(cfg: ViewportConfig) -> u32 {
+    if !cfg.wrap { return 0u32 }
+    dip_to_px(cfg.text_width_dip(), cfg.dpi)
+}
+
+/// Vertical and horizontal scroll position of a viewport.
+@derive(Copy, Eq, Show)
+pub struct ScrollState {
+    pub top_line: u64
+    pub sub_line_millidip: u64
+    pub scroll_x_millidip: u64
+}
+
+pub fn ScrollState.origin() -> ScrollState {
+    ScrollState { top_line: 0u64, sub_line_millidip: 0u64, scroll_x_millidip: 0u64 }
+}
+
+pub fn ScrollState.sub_line_dip(s: ScrollState) -> f64 {
+    s.sub_line_millidip.to_f64() / 1000.0
+}
+
+pub fn ScrollState.scroll_x_dip(s: ScrollState) -> f64 {
+    s.scroll_x_millidip.to_f64() / 1000.0
+}
+
+/// Half-open logical line window `[first_line, end_line)` intersecting the viewport.
+@derive(Copy, Eq, Show)
+pub struct VisibleLineRange {
+    pub first_line: u64
+    pub end_line: u64
+    pub first_y_millidip: i64
+}
+
+pub fn VisibleLineRange.first_y_dip(r: VisibleLineRange) -> f64 {
+    r.first_y_millidip.to_f64() / 1000.0
+}
+
+/// Prepared line payload ready to pass across the Windows DirectWrite boundary.
+pub struct VisibleLinePayload {
+    pub key: LayoutKey
+    pub line: u64
+    pub text_utf16: Vec<u16>
+    pub style_spans: Vec<Utf16StyleSpan>
+    pub selection_spans: Vec<Utf16SelectionSpan>
+    pub carets_u16: Vec<u32>
+}
+
+/// Portable viewport state: scrolling, zoom, wrap, theme, DPI, and cached line metrics.
+pub struct Viewport {
+    priv cfg: ViewportConfig
+    priv scroll: ScrollState
+    priv cache: LayoutCache
+}
+
+pub fn Viewport.new(cfg: ViewportConfig) -> Viewport {
+    let clamped = ViewportConfig {
+        width_px: cfg.width_px,
+        height_px: cfg.height_px,
+        padding_x_dip: cfg.padding_x_dip,
+        padding_y_dip: cfg.padding_y_dip,
+        font_points: std.num.clamp(cfg.font_points, 6u32, 72u32),
+        zoom_pct: std.num.clamp(cfg.zoom_pct, 50u32, 300u32),
+        dpi: if cfg.dpi < 48u32 { 96u32 } else { cfg.dpi },
+        wrap: cfg.wrap,
+        theme: cfg.theme,
+    }
+    Viewport {
+        cfg: clamped,
+        scroll: ScrollState.origin(),
+        cache: LayoutCache.new(256u64),
+    }
+}
+
+pub fn Viewport.default() -> Viewport {
+    Viewport.new(ViewportConfig.default())
+}
+
+pub fn Viewport.config(vp: Viewport) -> ViewportConfig { vp.cfg }
+pub fn Viewport.scroll_state(vp: Viewport) -> ScrollState { vp.scroll }
+pub fn Viewport.palette(vp: Viewport) -> ThemePalette { ThemePalette.for_theme(vp.cfg.theme) }
+pub fn Viewport.cache_hits(vp: Viewport) -> u64 { vp.cache.hits() }
+pub fn Viewport.cache_misses(vp: Viewport) -> u64 { vp.cache.misses() }
+pub fn Viewport.cached_count(vp: Viewport) -> u64 { vp.cache.len() }
+
+pub fn Viewport.layout_key(vp: Viewport, revision: u64, line: u64) -> LayoutKey {
+    LayoutKey {
+        revision: revision,
+        line: line,
+        wrap_width_px: vp.cfg.wrap_width_px(),
+        font_points: vp.cfg.font_points,
+        zoom_pct: vp.cfg.zoom_pct,
+        dpi: vp.cfg.dpi,
+        wrap: vp.cfg.wrap,
+    }
+}
+
+pub fn Viewport.set_size(mut vp: Viewport, width_px: u32, height_px: u32, dpi: u32) {
+    vp.cfg.width_px = width_px
+    vp.cfg.height_px = height_px
+    vp.cfg.dpi = if dpi < 48u32 { 96u32 } else { dpi }
+}
+
+pub fn Viewport.set_zoom(mut vp: Viewport, zoom_pct: u32) {
+    vp.cfg.zoom_pct = std.num.clamp(zoom_pct, 50u32, 300u32)
+}
+
+pub fn Viewport.zoom_in(mut vp: Viewport) {
+    let next = if vp.cfg.zoom_pct <= 290u32 { vp.cfg.zoom_pct + 10u32 } else { 300u32 }
+    vp.set_zoom(next)
+}
+
+pub fn Viewport.zoom_out(mut vp: Viewport) {
+    let next = if vp.cfg.zoom_pct >= 60u32 { vp.cfg.zoom_pct - 10u32 } else { 50u32 }
+    vp.set_zoom(next)
+}
+
+pub fn Viewport.reset_zoom(mut vp: Viewport) {
+    vp.set_zoom(100u32)
+}
+
+pub fn Viewport.set_wrap(mut vp: Viewport, wrap: bool) {
+    vp.cfg.wrap = wrap
+    if wrap {
+        vp.scroll.scroll_x_millidip = 0u64
+    }
+}
+
+pub fn Viewport.set_theme(mut vp: Viewport, theme: ThemeKind) {
+    vp.cfg.theme = theme
+}
+
+pub fn Viewport.set_font_points(mut vp: Viewport, font_points: u32) {
+    vp.cfg.font_points = std.num.clamp(font_points, 6u32, 72u32)
+}
+
+pub fn Viewport.record_line_metrics(mut vp: Viewport, revision: u64, metrics: LineMetrics) {
+    let key = vp.layout_key(revision, metrics.line)
+    vp.cache.put(key, metrics)
+}
+
+pub fn Viewport.line_height_dip(vp: Viewport, revision: u64, line: u64) -> f64 {
+    let key = vp.layout_key(revision, line)
+    match vp.cache.peek(key) {
+        .Some(m) => m.height_dip()
+        .None => default_line_height_dip(vp.cfg.font_points, vp.cfg.zoom_pct)
+    }
+}
+
+/// Clamp `scroll` against the document's current line count.
+pub fn Viewport.clamp_scroll(mut vp: Viewport, b: Buffer) {
+    let lines = b.line_count()
+    let last = if lines > 0u64 { lines - 1u64 } else { 0u64 }
+    if vp.scroll.top_line > last {
+        vp.scroll.top_line = last
+        vp.scroll.sub_line_millidip = 0u64
+    }
+    let top_h_md = (vp.line_height_dip(b.revision(), vp.scroll.top_line) * 1000.0).to_u64()
+    if top_h_md > 0u64 && vp.scroll.sub_line_millidip >= top_h_md {
+        vp.scroll.sub_line_millidip = top_h_md - 1u64
+    }
+    if vp.cfg.wrap {
+        vp.scroll.scroll_x_millidip = 0u64
+    }
+}
+
+/// Scroll vertically by a signed number of logical lines (overflow-safe).
+pub fn Viewport.scroll_by_lines(mut vp: Viewport, b: Buffer, delta_lines: i64) {
+    let lines = b.line_count()
+    let last = if lines > 0u64 { lines - 1u64 } else { 0u64 }
+    if delta_lines >= 0i64 {
+        let step = delta_lines.to_u64()
+        let rem = last - vp.scroll.top_line
+        vp.scroll.top_line = if step >= rem { last } else { vp.scroll.top_line + step }
+    } else {
+        // Guard against i64.MIN negation overflow.
+        let step = if delta_lines == std.i64.MIN { std.u64.MAX } else { (0i64 - delta_lines).to_u64() }
+        vp.scroll.top_line = if step >= vp.scroll.top_line { 0u64 } else { vp.scroll.top_line - step }
+    }
+    vp.scroll.sub_line_millidip = 0u64
+}
+
+/// Scroll vertically and horizontally by DIP deltas (advancing or rewinding `top_line` cleanly).
+pub fn Viewport.scroll_by_dip(mut vp: Viewport, b: Buffer, delta_y_dip: f64, delta_x_dip: f64) {
+    vp.clamp_scroll(b)
+    let rev = b.revision()
+    let lines = b.line_count()
+    let last = if lines > 0u64 { lines - 1u64 } else { 0u64 }
+
+    if delta_y_dip > 0.0 {
+        let rem_y = delta_y_dip + vp.scroll.sub_line_dip()
+        while vp.scroll.top_line < last {
+            let lh = vp.line_height_dip(rev, vp.scroll.top_line)
+            if rem_y < lh { break }
+            rem_y -= lh
+            vp.scroll.top_line += 1u64
+        }
+        let cur_h = vp.line_height_dip(rev, vp.scroll.top_line)
+        let clamped_sub = if rem_y >= cur_h { cur_h - 0.001 } else if rem_y < 0.0 { 0.0 } else { rem_y }
+        vp.scroll.sub_line_millidip = (clamped_sub * 1000.0).to_u64()
+    } else if delta_y_dip < 0.0 {
+        let up = 0.0 - delta_y_dip
+        let cur_sub = vp.scroll.sub_line_dip()
+        if up <= cur_sub {
+            vp.scroll.sub_line_millidip = ((cur_sub - up) * 1000.0).to_u64()
+        } else {
+            let rem_up = up - cur_sub
+            while vp.scroll.top_line > 0u64 && rem_up > 0.0 {
+                vp.scroll.top_line -= 1u64
+                let lh = vp.line_height_dip(rev, vp.scroll.top_line)
+                if rem_up <= lh {
+                    vp.scroll.sub_line_millidip = ((lh - rem_up) * 1000.0).to_u64()
+                    rem_up = 0.0
+                    break
+                }
+                rem_up -= lh
+            }
+            if rem_up > 0.0 {
+                vp.scroll.top_line = 0u64
+                vp.scroll.sub_line_millidip = 0u64
+            }
+        }
+    }
+
+    if !vp.cfg.wrap {
+        let next_x = vp.scroll.scroll_x_dip() + delta_x_dip
+        vp.scroll.scroll_x_millidip = if next_x <= 0.0 { 0u64 } else { (next_x * 1000.0).to_u64() }
+    } else {
+        vp.scroll.scroll_x_millidip = 0u64
+    }
+}
+
+pub fn Viewport.scroll_to_line(mut vp: Viewport, b: Buffer, line: u64) {
+    let lines = b.line_count()
+    let last = if lines > 0u64 { lines - 1u64 } else { 0u64 }
+    vp.scroll.top_line = if line > last { last } else { line }
+    vp.scroll.sub_line_millidip = 0u64
+}
+
+/// Compute the minimal range of logical lines intersecting the viewport height.
+/// Runs in O(visible_lines) — independent of total document size.
+pub fn Viewport.visible_lines(vp: Viewport, b: Buffer) -> VisibleLineRange {
+    let total_lines = b.line_count()
+    if total_lines == 0u64 {
+        return VisibleLineRange { first_line: 0u64, end_line: 0u64, first_y_millidip: 0i64 }
+    }
+    let first = if vp.scroll.top_line >= total_lines { total_lines - 1u64 } else { vp.scroll.top_line }
+    let pad_y = vp.cfg.padding_y_dip.to_f64()
+    let sub_y = vp.scroll.sub_line_dip()
+    let y = pad_y - sub_y
+    let limit_y = vp.cfg.height_dip()
+    let rev = b.revision()
+
+    let line = first
+    let cur_y = y
+    while line < total_lines && cur_y < limit_y {
+        cur_y += vp.line_height_dip(rev, line)
+        line += 1u64
+    }
+    if line == first && first < total_lines {
+        line = first + 1u64
+    }
+    let first_y_md = (y * 1000.0).to_i64()
+    VisibleLineRange { first_line: first, end_line: line, first_y_millidip: first_y_md }
+}
+
+/// Prepare one visible logical line (UTF-16 text, UTF-16 style spans, selections, and caret)
+/// for shaping and drawing by the DirectWrite/Direct2D adapter.
+pub fn Viewport.prepare_line(
+    vp: Viewport,
+    b: Buffer,
+    line: u64,
+    spans: [StyleSpan],
+    sels: Option<view SelectionSet>,
+) -> VisibleLinePayload fails { BufferError } {
+    let r = b.line_byte_range(line)?
+    let line_start = r.start.value
+    let line_end = r.end.value
+    let text_u16 = b.line_to_utf16(line)?
+    let style_u16 = style_spans_to_utf16(b, line, spans)?
+    let sel_u16 = Vec.new<Utf16SelectionSpan>()
+    let carets = Vec.new<u32>()
+
+    if sels is .Some(set) {
+        let raw_sels = set.selections()
+        for i in 0u64..raw_sels.len() {
+            let sel = raw_sels[i]
+            if sel.head >= line_start && sel.head <= line_end {
+                let u16p = b.byte_to_utf16_pos(ByteOffset.new(sel.head))?
+                carets.push(u16p.col_utf16.to_u32())
+            }
+            let s0 = sel.start()
+            let s1 = sel.end()
+            if s1 > line_start && s0 < line_end {
+                let clamp_s = if s0 < line_start { line_start } else { s0 }
+                let clamp_e = if s1 > line_end { line_end } else { s1 }
+                let u0 = b.byte_to_utf16_pos(ByteOffset.new(clamp_s))?
+                let u1 = b.byte_to_utf16_pos(ByteOffset.new(clamp_e))?
+                if u1.col_utf16 > u0.col_utf16 {
+                    sel_u16.push(Utf16SelectionSpan {
+                        start_u16: u0.col_utf16.to_u32(),
+                        len_u16: (u1.col_utf16 - u0.col_utf16).to_u32(),
+                    })
+                }
+            }
+        }
+    }
+
+    VisibleLinePayload {
+        key: vp.layout_key(b.revision(), line),
+        line: line,
+        text_utf16: text_u16,
+        style_spans: style_u16,
+        selection_spans: sel_u16,
+        carets_u16: carets,
+    }
+}

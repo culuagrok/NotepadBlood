@@ -1,0 +1,147 @@
+namespace engine
+
+test "theme palettes, DIP conversions, and font scaling match spec" {
+    let light = ThemePalette.for_theme(.Light)
+    let dark = ThemePalette.for_theme(.Dark)
+    assert light.page.to_rgb_u32() == 0xffffffu32
+    assert light.ink.to_rgb_u32() == 0x181a1fu32
+    assert light.keyword.to_rgb_u32() == 0x7435b5u32
+    assert dark.page.to_rgb_u32() == 0x181a1fu32
+    assert dark.ink.to_rgb_u32() == 0xeceff4u32
+    assert dark.keyword.to_rgb_u32() == 0xd2a4ffu32
+    assert light.color_for(.String) == light.string
+    assert dark.color_for(.Comment) == dark.comment
+
+    // 12pt at 100% zoom = 16.0 DIPs; at 150% zoom = 24.0 DIPs.
+    assert font_size_dip(12u32, 100u32) == 16.0
+    assert font_size_dip(12u32, 150u32) == 24.0
+    assert font_size_dip(12u32, 50u32) == 8.0
+    assert font_size_dip(12u32, 999u32) == 48.0 // clamped at 300%
+
+    // DPI conversions at 96 (100%), 144 (150%), and 192 (200%).
+    assert px_to_dip(800u32, 96u32) == 800.0
+    assert px_to_dip(1200u32, 144u32) == 800.0
+    assert px_to_dip(1600u32, 192u32) == 800.0
+    assert dip_to_px(100.0, 96u32) == 100u32
+    assert dip_to_px(100.0, 144u32) == 150u32
+    assert dip_to_px(100.0, 192u32) == 200u32
+}
+
+test "style_spans_to_utf16 converts UTF-8 spans accurately across multi-byte and surrogate emoji" {
+    // "const x = \"Hội 📝\" // 42"
+    let line = "const x = \"Hội 📝\" // 42"
+    let b = Buffer.from_str(line.clone())
+    let kw_end = 5u64
+    let str_start = 10u64
+    let str_end = str_start + "\"Hội 📝\"".len()
+    let cmt_start = str_end + 1u64
+    let cmt_end = line.len()
+
+    let spans = [
+        StyleSpan.new(0u64, kw_end, .Keyword),
+        StyleSpan.new(str_start, str_end, .String),
+        StyleSpan.new(cmt_start, cmt_end, .Comment),
+        StyleSpan.new(5u64, 10u64, .Plain), // Plain skipped
+    ]
+    let u16_spans = style_spans_to_utf16(b, 0u64, spans)?
+    assert u16_spans.len() == 3u64
+    assert u16_spans[0u64] == Utf16StyleSpan { start_u16: 0u32, len_u16: 5u32, kind: .Keyword }
+    // "\"Hội 📝\"" in UTF-16: " (1) + H (1) + ộ (1) + i (1) + space (1) + 📝 (2) + " (1) = 8 units!
+    assert u16_spans[1u64] == Utf16StyleSpan { start_u16: 10u32, len_u16: 8u32, kind: .String }
+    // "// 42" starts at UTF-16 unit 19, length 5.
+    assert u16_spans[2u64] == Utf16StyleSpan { start_u16: 19u32, len_u16: 5u32, kind: .Comment }
+}
+
+test "LayoutCache keys by revision, width, font, zoom, DPI, and wrap with LRU eviction" {
+    let cache = LayoutCache.new(2u64)
+    let k0 = LayoutKey { revision: 1u64, line: 0u64, wrap_width_px: 800u32, font_points: 12u32, zoom_pct: 100u32, dpi: 96u32, wrap: true }
+    let k1 = LayoutKey { revision: 1u64, line: 1u64, wrap_width_px: 800u32, font_points: 12u32, zoom_pct: 100u32, dpi: 96u32, wrap: true }
+    let k2 = LayoutKey { revision: 2u64, line: 0u64, wrap_width_px: 800u32, font_points: 12u32, zoom_pct: 100u32, dpi: 96u32, wrap: true }
+
+    assert cache.get(k0).is_none()
+    assert cache.misses() == 1u64
+
+    cache.put(k0, LineMetrics.new(0u64, 1u32, 21.6, 120.0))
+    cache.put(k1, LineMetrics.new(1u64, 2u32, 43.2, 780.0))
+    assert cache.len() == 2u64
+
+    // Touch k0 so k1 becomes LRU.
+    let m0 = cache.get(k0)
+    assert m0.is_some()
+    assert cache.hits() == 1u64
+
+    // Inserting k2 (new revision) evicts k1 while keeping k0.
+    cache.put(k2, LineMetrics.new(0u64, 1u32, 21.6, 130.0))
+    assert cache.len() == 2u64
+    assert cache.peek(k0).is_some()
+    assert cache.peek(k1).is_none()
+    assert cache.peek(k2).is_some()
+
+    // Changing DPI, zoom, or wrap width misses cleanly.
+    let k_dpi = LayoutKey { dpi: 144u32, ..k0 }
+    let k_zoom = LayoutKey { zoom_pct: 120u32, ..k0 }
+    let k_width = LayoutKey { wrap_width_px: 600u32, ..k0 }
+    assert cache.peek(k_dpi).is_none()
+    assert cache.peek(k_zoom).is_none()
+    assert cache.peek(k_width).is_none()
+}
+
+test "Viewport visible window, scrolling, wrapping, zoom, and line preparation" {
+    let text = std.text.repeat("line of code\n", 1000u64)
+    let b = Buffer.from_str(move text)
+    let vp = Viewport.default()
+    vp.set_size(800u32, 220u32, 96u32)
+
+    // Visible range only covers lines intersecting the 220 DIP viewport (~10-12 lines out of 1001).
+    let vis = vp.visible_lines(b)
+    assert vis.first_line == 0u64
+    assert vis.end_line > 8u64 && vis.end_line < 20u64
+
+    // Scroll down by 500 lines and check overflow-safe clamping (including i64.MIN / i64.MAX).
+    vp.scroll_by_lines(b, 500i64)
+    assert vp.scroll_state().top_line == 500u64
+    let vis_mid = vp.visible_lines(b)
+    assert vis_mid.first_line == 500u64
+    assert vis_mid.end_line > 508u64 && vis_mid.end_line < 520u64
+
+    vp.scroll_by_lines(b, std.i64.MAX)
+    assert vp.scroll_state().top_line == b.line_count() - 1u64
+    vp.scroll_by_lines(b, std.i64.MIN)
+    assert vp.scroll_state().top_line == 0u64
+
+    // Smooth DIP scrolling advances across cached wrapped line heights.
+    vp.record_line_metrics(b.revision(), LineMetrics.new(0u64, 3u32, 60.0, 780.0))
+    vp.scroll_by_dip(b, 70.0, 40.0)
+    assert vp.scroll_state().top_line == 1u64
+    assert vp.scroll_state().scroll_x_dip() == 0.0 // wrap is ON -> horizontal scroll stays 0
+
+    // Turning wrap OFF allows horizontal scrolling; turning it back ON resets scroll_x.
+    vp.set_wrap(false)
+    vp.scroll_by_dip(b, 0.0, 125.0)
+    assert vp.scroll_state().scroll_x_dip() == 125.0
+    vp.set_wrap(true)
+    assert vp.scroll_state().scroll_x_dip() == 0.0
+
+    // Zoom changes affect layout key and line height.
+    let key_before = vp.layout_key(b.revision(), 0u64)
+    vp.zoom_in()
+    vp.zoom_in()
+    assert vp.config().zoom_pct == 120u32
+    assert vp.layout_key(b.revision(), 0u64) != key_before
+    vp.reset_zoom()
+    assert vp.config().zoom_pct == 100u32
+
+    // Prepare line payload with UTF-16 text, style spans, selection, and caret.
+    let ed = Editor.from_str("let v = \"📝\"\nsecond")
+    ed.set_selections(SelectionSet.single(Selection.new(4u64, ed.buffer().line_end_byte(0u64)?.value)))?
+    let spans = [StyleSpan.new(0u64, 3u64, .Keyword)]
+    let payload = vp.prepare_line(ed.buffer(), 0u64, spans, .Some(ed.selections()))?
+    assert payload.line == 0u64
+    assert payload.text_utf16.len() == 12u64 // let v = " (9) + 📝 (2) + " (1)
+    assert payload.style_spans.len() == 1u64
+    assert payload.style_spans[0u64] == Utf16StyleSpan { start_u16: 0u32, len_u16: 3u32, kind: .Keyword }
+    assert payload.selection_spans.len() == 1u64
+    assert payload.selection_spans[0u64] == Utf16SelectionSpan { start_u16: 4u32, len_u16: 8u32 }
+    assert payload.carets_u16.len() == 1u64
+    assert payload.carets_u16[0u64] == 12u32
+}

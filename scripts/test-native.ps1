@@ -5,10 +5,15 @@ Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $dir = New-Item -ItemType Directory -Path "build/native-$([guid]::NewGuid().ToString('N'))"
     $compiler = if (Test-Path .tools/llvm/bin/clang.exe) { '.tools/llvm/bin/clang.exe' } else { 'clang' }
-    foreach ($test in 'search','syntax','commands') {
+    foreach ($test in 'search','syntax','commands','viewport') {
         $exe = Join-Path $dir "$test.exe"
         $sources = @("native/tests/$test.c")
-        & $compiler @sources -o $exe -fuse-ld=lld -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32
+        $extra = @()
+        if ($test -eq 'viewport') {
+            $sources += 'native/viewport.cpp'
+            $extra = @('-fno-exceptions', '-fno-rtti', '-lole32', '-ld2d1', '-ldwrite')
+        }
+        & $compiler @sources @extra -o $exe -fuse-ld=lld -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32
         if ($LASTEXITCODE) { throw "$test compiler error" }
         $proc = Start-Process $exe -WindowStyle Hidden -PassThru -WorkingDirectory $PWD -Environment @{LOCALAPPDATA=$dir.FullName} -RedirectStandardOutput "$dir/$test.out" -RedirectStandardError "$dir/$test.err"
         try {

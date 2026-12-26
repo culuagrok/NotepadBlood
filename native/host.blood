@@ -28,3 +28,19 @@ pub extern service Legacy {
     fn decode(cp: i32, src: [u8], mut dst: [u16]) -> u64 = "np_legacy_decode"
     fn encode(cp: i32, src: [u16], mut dst: [u8]) -> u64 = "np_legacy_encode"
 }
+
+pub extern service ViewportHost {
+    fn open(software_only: i32) -> u64 = "np_vp_open"
+    fn close(handle: u64) = "np_vp_close"
+    fn configure(handle: u64, font: [u16], font_points: f32, zoom_pct: u32, dpi: u32, dark: i32, wrap: i32) = "np_vp_configure"
+    fn resize(handle: u64, width_px: u32, height_px: u32) = "np_vp_resize"
+    fn scroll(handle: u64, scroll_y_dip: f32, scroll_x_dip: f32) = "np_vp_scroll"
+    fn begin_frame(handle: u64, revision: u64, line_count: u32) -> i32 = "np_vp_begin_frame"
+    fn push_line(handle: u64, slot_idx: u32, line_index: u64, text: [u16], styles: [u32], sels: [u32], caret_u16: i32) -> i32 = "np_vp_push_line"
+    fn end_frame(handle: u64) -> i32 = "np_vp_end_frame"
+    fn draw_dib(handle: u64, mut pixels: [u32], width_px: u32, height_px: u32) -> i32 = "np_vp_draw_dib"
+    fn hit_point(handle: u64, x_dip: f32, y_dip: f32, mut out_u64: [u64], mut out_f32: [f32]) -> i32 = "np_vp_hit_point"
+    fn query_caret(handle: u64, line_index: u64, col_u16: u32, mut out_f32: [f32], mut out_row: [u32]) -> i32 = "np_vp_query_caret"
+    fn query_line(handle: u64, line_index: u64, mut out_rows: [u32], mut out_h: [f32]) -> i32 = "np_vp_query_line"
+    fn query_stats(handle: u64, mut out_u64: [u64]) = "np_vp_query_stats"
+}

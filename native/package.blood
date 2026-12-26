@@ -1,11 +1,14 @@
 Package {
     name: "native"
     version: "0.2.0"
+    test_deps: [
+        Dep { name: "engine", source: .Path { path: "../engine" }, caps: [] }
+    ]
     ffi: Ffi {
         symbols: ["np_*"]
         windows: Link {
-            c_sources: ["windows.c", "legacy.c"]
-            libs: ["user32", "gdi32", "comctl32", "comdlg32", "shell32", "advapi32"]
+            c_sources: ["windows.c", "legacy.c", "viewport.cpp"]
+            libs: ["user32", "gdi32", "comctl32", "comdlg32", "shell32", "advapi32", "ole32", "d2d1", "dwrite"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }
     }

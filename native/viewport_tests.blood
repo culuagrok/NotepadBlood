@@ -1,0 +1,90 @@
+namespace native
+
+test "Blood engine Buffer and Viewport drive DirectWrite/Direct2D rendering and hit testing" {
+    provide { ViewportHost } {
+        let ed = engine.Editor.from_str("const msg = \"Hội An 📝\"; // ok\nreturn 42;")
+        let vp = engine.Viewport.default()
+        vp.set_size(480u32, 120u32, 96u32)
+        vp.set_wrap(false)
+        vp.set_theme(.Dark)
+
+        let h = ViewportHost.open(1)
+        assert h != 0u64
+        defer ViewportHost.close(h)
+
+        let font = std.utf16.utf8_to_utf16("Consolas")
+        ViewportHost.configure(h, font, 12.0f32, 100u32, 96u32, 1, 0)
+        ViewportHost.resize(h, 480u32, 120u32)
+
+        let vis = vp.visible_lines(ed.buffer())
+        assert vis.first_line == 0u64 && vis.end_line == 2u64
+        assert ViewportHost.begin_frame(h, ed.revision(), 2u32) == 1
+
+        // Line 0 styled spans computed directly by engine.Viewport.prepare_line.
+        let s0 = [
+            engine.StyleSpan.new(0u64, 5u64, .Keyword),
+            engine.StyleSpan.new(12u64, 12u64 + "\"Hội An 📝\"".len(), .String),
+        ]
+        let p0 = vp.prepare_line(ed.buffer(), 0u64, s0, .Some(ed.selections()))?
+        let style_triples0 = Vec.new<u32>()
+        for sp in p0.style_spans {
+            style_triples0.push(sp.start_u16)
+            style_triples0.push(sp.len_u16)
+            style_triples0.push(sp.kind.to_u32())
+        }
+        let empty_u32 = Vec.new<u32>()
+        assert ViewportHost.push_line(h, 0u32, 0u64, p0.text_utf16, style_triples0, empty_u32, 0) == 1
+
+        let p1 = vp.prepare_line(ed.buffer(), 1u64, [engine.StyleSpan.new(0u64, 6u64, .Keyword)], .None)?
+        let style_triples1 = Vec.new<u32>()
+        for sp in p1.style_spans {
+            style_triples1.push(sp.start_u16)
+            style_triples1.push(sp.len_u16)
+            style_triples1.push(sp.kind.to_u32())
+        }
+        assert ViewportHost.push_line(h, 1u32, 1u64, p1.text_utf16, style_triples1, empty_u32, -1) == 1
+        assert ViewportHost.end_frame(h) == 1
+
+        // Render to a 480x120 BGRA DIB and verify dark theme page background + purple keyword glyphs!
+        let pixels = Vec.filled<u32>(480u64 * 120u64, 0u32)
+        assert ViewportHost.draw_dib(h, mut pixels, 480u32, 120u32) == 1
+        assert (pixels[0u64] & 0x00ffffffu32) == 0x181a1fu32
+
+        let colored = 0u64
+        for y in 4u64..28u64 {
+            for x in 8u64..70u64 {
+                let px = pixels[y * 480u64 + x]
+                let b = px & 0xffu32
+                let g = (px >> 8u32) & 0xffu32
+                let r = (px >> 16u32) & 0xffu32
+                // Dark theme keyword (#d2a4ff) has strong blue+red over green.
+                if b > g + 30u32 && r > g + 15u32 {
+                    colored += 1u64
+                }
+            }
+        }
+        assert colored > 15u64
+
+        // Round-trip caret -> DirectWrite hit test -> engine UTF-16-to-UTF-8 byte offset on emoji boundary!
+        let emoji_end_byte = 12u64 + "\"Hội An 📝".len()
+        let u16_pos = ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(emoji_end_byte))?
+        let cf = Vec.filled<f32>(3u64, 0.0f32)
+        let cr = Vec.filled<u32>(1u64, 0u32)
+        assert ViewportHost.query_caret(h, 0u64, u16_pos.col_utf16.to_u32(), mut cf, mut cr) == 1
+
+        let hu = Vec.filled<u64>(5u64, 0u64)
+        let hf = Vec.filled<f32>(3u64, 0.0f32)
+        assert ViewportHost.hit_point(h, cf[0u64] + 0.5f32, cf[1u64] + cf[2u64] * 0.5f32, mut hu, mut hf) == 1
+        assert hu[0u64] == 0u64
+        let back_byte = ed.buffer().utf16_pos_to_byte(engine.Utf16Pos.new(hu[0u64], hu[1u64]))?
+        assert back_byte.value == emoji_end_byte
+
+        // Record measured metrics into engine.Viewport's cache.
+        let rows_out = Vec.filled<u32>(1u64, 0u32)
+        let h_out = Vec.filled<f32>(1u64, 0.0f32)
+        assert ViewportHost.query_line(h, 0u64, mut rows_out, mut h_out) == 1
+        assert rows_out[0u64] == 1u32
+        vp.record_line_metrics(ed.revision(), engine.LineMetrics.new(0u64, rows_out[0u64], h_out[0u64].to_f64(), 300.0))
+        assert vp.cached_count() == 1u64
+    }
+}

@@ -1,0 +1,319 @@
+namespace engine
+
+/// Syntax highlight categories shared between the engine and rendering adapters.
+@derive(Copy, Eq, Show)
+pub enum StyleKind {
+    Plain
+    Keyword
+    String
+    Number
+    Comment
+    Key
+}
+
+/// Visual theme selection for the viewport renderer.
+@derive(Copy, Eq, Show)
+pub enum ThemeKind {
+    Light
+    Dark
+}
+
+/// 8-bit sRGB color with alpha.
+@derive(Copy, Eq, Show)
+pub struct ColorRgba {
+    pub r: u8
+    pub g: u8
+    pub b: u8
+    pub a: u8
+}
+
+pub fn ColorRgba.rgb(r: u8, g: u8, b: u8) -> ColorRgba {
+    ColorRgba { r: r, g: g, b: b, a: 255u8 }
+}
+
+pub fn ColorRgba.rgba(r: u8, g: u8, b: u8, a: u8) -> ColorRgba {
+    ColorRgba { r: r, g: g, b: b, a: a }
+}
+
+pub fn ColorRgba.to_rgb_u32(c: ColorRgba) -> u32 {
+    (c.r.to_u32() << 16u32) | (c.g.to_u32() << 8u32) | c.b.to_u32()
+}
+
+/// Complete viewport color palette for a theme, matching Notepad Blood's light/dark design.
+@derive(Copy, Eq, Show)
+pub struct ThemePalette {
+    pub page: ColorRgba
+    pub ink: ColorRgba
+    pub accent: ColorRgba
+    pub selection_bg: ColorRgba
+    pub caret: ColorRgba
+    pub keyword: ColorRgba
+    pub string: ColorRgba
+    pub number: ColorRgba
+    pub comment: ColorRgba
+    pub key: ColorRgba
+}
+
+pub fn ThemePalette.for_theme(theme: ThemeKind) -> ThemePalette {
+    match theme {
+        .Light => ThemePalette {
+            page: ColorRgba.rgb(255u8, 255u8, 255u8),
+            ink: ColorRgba.rgb(24u8, 26u8, 31u8),
+            accent: ColorRgba.rgb(37u8, 99u8, 235u8),
+            selection_bg: ColorRgba.rgba(37u8, 99u8, 235u8, 64u8),
+            caret: ColorRgba.rgb(24u8, 26u8, 31u8),
+            keyword: ColorRgba.rgb(116u8, 53u8, 181u8),   // #7435b5
+            string: ColorRgba.rgb(165u8, 57u8, 19u8),     // #a53913
+            number: ColorRgba.rgb(6u8, 87u8, 187u8),      // #0657bb
+            comment: ColorRgba.rgb(37u8, 112u8, 68u8),    // #257044
+            key: ColorRgba.rgb(0u8, 104u8, 119u8),        // #006877
+        }
+        .Dark => ThemePalette {
+            page: ColorRgba.rgb(24u8, 26u8, 31u8),
+            ink: ColorRgba.rgb(236u8, 239u8, 244u8),
+            accent: ColorRgba.rgb(96u8, 165u8, 250u8),
+            selection_bg: ColorRgba.rgba(96u8, 165u8, 250u8, 84u8),
+            caret: ColorRgba.rgb(236u8, 239u8, 244u8),
+            keyword: ColorRgba.rgb(210u8, 164u8, 255u8),  // #d2a4ff
+            string: ColorRgba.rgb(255u8, 181u8, 151u8),   // #ffb597
+            number: ColorRgba.rgb(135u8, 193u8, 255u8),   // #87c1ff
+            comment: ColorRgba.rgb(150u8, 203u8, 148u8),  // #96cb94
+            key: ColorRgba.rgb(103u8, 219u8, 218u8),      // #67dbda
+        }
+    }
+}
+
+pub fn ThemePalette.color_for(p: ThemePalette, kind: StyleKind) -> ColorRgba {
+    match kind {
+        .Plain => p.ink
+        .Keyword => p.keyword
+        .String => p.string
+        .Number => p.number
+        .Comment => p.comment
+        .Key => p.key
+    }
+}
+
+pub fn StyleKind.to_u32(kind: StyleKind) -> u32 {
+    match kind {
+        .Plain => 0u32
+        .Keyword => 1u32
+        .String => 2u32
+        .Number => 3u32
+        .Comment => 4u32
+        .Key => 5u32
+    }
+}
+
+/// Line-local styled byte range `[start_byte, end_byte)` within a single logical line.
+@derive(Copy, Eq, Show)
+pub struct StyleSpan {
+    pub start_byte: u64
+    pub end_byte: u64
+    pub kind: StyleKind
+}
+
+pub fn StyleSpan.new(start_byte: u64, end_byte: u64, kind: StyleKind) -> StyleSpan {
+    StyleSpan { start_byte: start_byte, end_byte: end_byte, kind: kind }
+}
+
+/// Line-local styled UTF-16 range `[start_u16, start_u16 + len_u16)` for DirectWrite.
+@derive(Copy, Eq, Show)
+pub struct Utf16StyleSpan {
+    pub start_u16: u32
+    pub len_u16: u32
+    pub kind: StyleKind
+}
+
+/// Line-local UTF-16 selection highlight range `[start_u16, start_u16 + len_u16)`.
+@derive(Copy, Eq, Show)
+pub struct Utf16SelectionSpan {
+    pub start_u16: u32
+    pub len_u16: u32
+}
+
+/// Cache key identifying a shaped line layout by text revision, width, font, zoom, and DPI.
+@derive(Copy, Eq, Show)
+pub struct LayoutKey {
+    pub revision: u64
+    pub line: u64
+    pub wrap_width_px: u32
+    pub font_points: u32
+    pub zoom_pct: u32
+    pub dpi: u32
+    pub wrap: bool
+}
+
+/// Measured layout metrics returned by the platform shaping layer (e.g. DirectWrite).
+@derive(Copy, Eq, Show)
+pub struct LineMetrics {
+    pub line: u64
+    pub visual_rows: u32
+    pub height_millidip: u64
+    pub max_width_millidip: u64
+}
+
+pub fn LineMetrics.new(line: u64, visual_rows: u32, height_dip: f64, max_width_dip: f64) -> LineMetrics {
+    let rows = if visual_rows == 0u32 { 1u32 } else { visual_rows }
+    let h = if height_dip > 0.0 { (height_dip * 1000.0).to_u64() } else { 1000u64 }
+    let w = if max_width_dip > 0.0 { (max_width_dip * 1000.0).to_u64() } else { 0u64 }
+    LineMetrics { line: line, visual_rows: rows, height_millidip: h, max_width_millidip: w }
+}
+
+pub fn LineMetrics.height_dip(m: LineMetrics) -> f64 {
+    m.height_millidip.to_f64() / 1000.0
+}
+
+pub fn LineMetrics.max_width_dip(m: LineMetrics) -> f64 {
+    m.max_width_millidip.to_f64() / 1000.0
+}
+
+/// Result of converting a viewport point `(x_dip, y_dip)` to document & visual coordinates.
+@derive(Copy, Eq, Show)
+pub struct HitTestResult {
+    pub line: u64
+    pub col_utf16: u64
+    pub byte_offset: ByteOffset
+    pub visual_pos: VisualPos
+    pub is_trailing: bool
+    pub is_inside: bool
+}
+
+/// Font size in device-independent pixels (DIPs, 96 per inch) for DirectWrite.
+pub fn font_size_dip(font_points: u32, zoom_pct: u32) -> f64 {
+    let pts = std.num.clamp(font_points, 6u32, 72u32)
+    let zoom = std.num.clamp(zoom_pct, 50u32, 300u32)
+    (pts.to_f64() * (96.0 / 72.0)) * (zoom.to_f64() / 100.0)
+}
+
+/// Default estimated logical line height in DIPs before DirectWrite measures a line.
+pub fn default_line_height_dip(font_points: u32, zoom_pct: u32) -> f64 {
+    font_size_dip(font_points, zoom_pct) * 1.35
+}
+
+/// Convert physical pixels to DIPs at the given DPI (clamped >= 96).
+pub fn px_to_dip(pixels: u32, dpi: u32) -> f64 {
+    let eff_dpi = if dpi < 48u32 { 96u32 } else { dpi }
+    (pixels.to_f64() * 96.0) / eff_dpi.to_f64()
+}
+
+/// Convert DIPs to physical pixels at the given DPI (clamped >= 96).
+pub fn dip_to_px(dip: f64, dpi: u32) -> u32 {
+    let eff_dpi = if dpi < 48u32 { 96u32 } else { dpi }
+    if dip <= 0.0 { return 0u32 }
+    ((dip * eff_dpi.to_f64()) / 96.0 + 0.5).to_u32()
+}
+
+/// Convert line-local UTF-8 `StyleSpan`s into exact UTF-16 spans for DirectWrite.
+/// Clamps and skips empty or out-of-range spans without materializing the line.
+pub fn style_spans_to_utf16(b: Buffer, line: u64, spans: [StyleSpan]) -> Vec<Utf16StyleSpan> fails { BufferError } {
+    let r = b.line_byte_range(line)?
+    let line_start = r.start.value
+    let line_len = r.len()
+    let out = Vec.with_capacity<Utf16StyleSpan>(spans.len())
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.kind is .Plain { continue }
+        if sp.start_byte >= sp.end_byte || sp.start_byte >= line_len { continue }
+        let s_byte = sp.start_byte
+        let e_byte = if sp.end_byte > line_len { line_len } else { sp.end_byte }
+        let s_pos = b.byte_to_utf16_pos(ByteOffset.new(line_start + s_byte))?
+        let e_pos = b.byte_to_utf16_pos(ByteOffset.new(line_start + e_byte))?
+        if e_pos.col_utf16 > s_pos.col_utf16 {
+            out.push(Utf16StyleSpan {
+                start_u16: s_pos.col_utf16.to_u32(),
+                len_u16: (e_pos.col_utf16 - s_pos.col_utf16).to_u32(),
+                kind: sp.kind,
+            })
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Bounded Layout Metrics Cache keyed by (revision, line, width, font, zoom, dpi, wrap)
+// ---------------------------------------------------------------------------
+
+struct CacheSlot {
+    key: LayoutKey
+    metrics: LineMetrics
+    last_used: u64
+    occupied: bool
+}
+
+/// Bounded portable cache of measured line layouts keyed by text revision,
+/// wrap width, font size, zoom, and DPI.
+pub struct LayoutCache {
+    priv slots: Vec<CacheSlot>
+    priv capacity: u64
+    priv clock: u64
+    priv hits: u64
+    priv misses: u64
+}
+
+pub fn LayoutCache.new(capacity: u64) -> LayoutCache {
+    let cap = if capacity == 0u64 { 1u64 } else { capacity }
+    LayoutCache {
+        slots: Vec.with_capacity<CacheSlot>(cap),
+        capacity: cap,
+        clock: 0u64,
+        hits: 0u64,
+        misses: 0u64,
+    }
+}
+
+pub fn LayoutCache.len(c: LayoutCache) -> u64 { c.slots.len() }
+pub fn LayoutCache.hits(c: LayoutCache) -> u64 { c.hits }
+pub fn LayoutCache.misses(c: LayoutCache) -> u64 { c.misses }
+
+pub fn LayoutCache.clear(mut c: LayoutCache) {
+    c.slots.clear()
+}
+
+pub fn LayoutCache.get(mut c: LayoutCache, key: LayoutKey) -> Option<LineMetrics> {
+    for i in 0u64..c.slots.len() {
+        if c.slots[i].occupied && c.slots[i].key == key {
+            c.clock += 1u64
+            c.slots[i].last_used = c.clock
+            c.hits += 1u64
+            return .Some(c.slots[i].metrics)
+        }
+    }
+    c.misses += 1u64
+    .None
+}
+
+pub fn LayoutCache.peek(c: LayoutCache, key: LayoutKey) -> Option<LineMetrics> {
+    for i in 0u64..c.slots.len() {
+        if c.slots[i].occupied && c.slots[i].key == key {
+            return .Some(c.slots[i].metrics)
+        }
+    }
+    .None
+}
+
+pub fn LayoutCache.put(mut c: LayoutCache, key: LayoutKey, metrics: LineMetrics) {
+    c.clock += 1u64
+    let stamp = c.clock
+    for i in 0u64..c.slots.len() {
+        if c.slots[i].occupied && c.slots[i].key == key {
+            c.slots[i].metrics = metrics
+            c.slots[i].last_used = stamp
+            return
+        }
+    }
+    if c.slots.len() < c.capacity {
+        c.slots.push(CacheSlot { key: key, metrics: metrics, last_used: stamp, occupied: true })
+        return
+    }
+    // Evict least-recently-used slot.
+    let victim = 0u64
+    let oldest = c.slots[0u64].last_used
+    for i in 1u64..c.slots.len() {
+        if c.slots[i].last_used < oldest {
+            oldest = c.slots[i].last_used
+            victim = i
+        }
+    }
+    c.slots[victim] = CacheSlot { key: key, metrics: metrics, last_used: stamp, occupied: true }
+}
