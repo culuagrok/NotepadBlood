@@ -1,0 +1,351 @@
+namespace engine
+
+const SEARCH_WINDOW_BYTES: u64 = 65536u64
+
+/// Options controlling literal document search and replacement.
+@derive(Copy, Eq, Show)
+pub struct SearchOptions {
+    pub case_sensitive: bool = false
+    pub whole_word: bool = false
+    pub wrap_around: bool = true
+}
+
+pub fn SearchOptions.default() -> SearchOptions {
+    SearchOptions { case_sensitive: false, whole_word: false, wrap_around: true }
+}
+
+/// Half-open UTF-8 byte range `[start, end)` of a search match in `Buffer`.
+@derive(Copy, Eq, Show)
+pub struct SearchMatch {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn is_ascii_word_byte(c: u8) -> bool {
+    (c >= 48u8 && c <= 57u8) ||
+        (c >= 65u8 && c <= 90u8) ||
+        (c >= 97u8 && c <= 122u8) ||
+        c == 95u8
+}
+
+priv fn is_word_scalar_at(b: Buffer, offset: u64) -> bool {
+    let total = b.byte_len()
+    if offset >= total { return false }
+    let c = (try b.byte_at(offset)).ok() ?? 0u8
+    if c < 128u8 { return is_ascii_word_byte(c) }
+    let end = (try next_grapheme_offset(b, offset)).ok() ?? total
+    let seg = (try b.slice(offset, end)).ok() ?? ""
+    if seg.is_empty() { return false }
+    let dec = std.text.decode_char(seg, 0u64)
+    std.text.is_alphanumeric(dec.c)
+}
+
+priv fn is_word_scalar_before(b: Buffer, offset: u64) -> bool {
+    if offset == 0u64 { return false }
+    let prev = (try prev_grapheme_offset(b, offset)).ok() ?? 0u64
+    is_word_scalar_at(b, prev)
+}
+
+/// True when `[start, end)` sits on Unicode word boundaries on both ends.
+pub fn is_whole_word_match(b: Buffer, start: u64, end: u64) -> bool {
+    !is_word_scalar_before(b, start) && !is_word_scalar_at(b, end)
+}
+
+priv fn ascii_lower_byte(c: u8) -> u8 {
+    if c >= 65u8 && c <= 90u8 { c + 32u8 } else { c }
+}
+
+/// Match `needle` starting at byte index `pos` inside `hay`, returning matched byte end in `hay`.
+priv fn match_at_in_window(hay: str, pos: u64, needle: str, case_sensitive: bool, needle_ascii: bool) -> Option<u64> {
+    let hraw: [u8] = hay
+    let nraw: [u8] = needle
+    let hlen = hraw.len()
+    let nlen = nraw.len()
+
+    if case_sensitive {
+        if pos + nlen > hlen { return .None }
+        for k in 0u64..nlen {
+            if hraw[pos + k] != nraw[k] { return .None }
+        }
+        return .Some(pos + nlen)
+    }
+
+    if needle_ascii {
+        if pos + nlen > hlen { return .None }
+        for k in 0u64..nlen {
+            if ascii_lower_byte(hraw[pos + k]) != ascii_lower_byte(nraw[k]) { return .None }
+        }
+        return .Some(pos + nlen)
+    }
+
+    // Full Unicode case-insensitive scalar-by-scalar fold comparison preserving exact byte length.
+    let hi = pos
+    let ni = 0u64
+    while ni < nlen {
+        if hi >= hlen { return .None }
+        let hd = std.text.decode_char(hay, hi)
+        let nd = std.text.decode_char(needle, ni)
+        if std.text.fold_char(hd.c) != std.text.fold_char(nd.c) {
+            return .None
+        }
+        hi += hd.len
+        ni += nd.len
+    }
+    .Some(hi)
+}
+
+priv fn is_all_ascii(s: str) -> bool {
+    let raw: [u8] = s
+    std.bytes.find_non_ascii(raw, 0u64, raw.len()) == raw.len()
+}
+
+/// Find all non-overlapping literal matches in `[range_start, range_end)` by streaming
+/// overlapping 64 KiB windows across piece boundaries (never materializing huge documents).
+pub fn find_all_in_range(
+    b: Buffer,
+    range_start: u64,
+    range_end: u64,
+    needle: str,
+    opts: SearchOptions,
+) -> Vec<SearchMatch> fails { BufferError } {
+    let out = Vec.new<SearchMatch>()
+    let total = b.byte_len()
+    if range_start > range_end || range_end > total {
+        fail BufferError.InvalidRange { start: range_start, end: range_end, len: total }
+    }
+    if !b.is_char_boundary(range_start) {
+        fail BufferError.NotCharBoundary { offset: range_start }
+    }
+    if !b.is_char_boundary(range_end) {
+        fail BufferError.NotCharBoundary { offset: range_end }
+    }
+    let clean_needle = normalize_lf(needle.clone())
+    if clean_needle.is_empty() || range_start == range_end {
+        return out
+    }
+    let nlen = clean_needle.len()
+    let needle_ascii = is_all_ascii(clean_needle)
+    let first_byte = {
+        let nr: [u8] = clean_needle
+        if opts.case_sensitive { nr[0u64] } else { ascii_lower_byte(nr[0u64]) }
+    }
+
+    let min_win = if nlen * 2u64 + 64u64 > SEARCH_WINDOW_BYTES { nlen * 2u64 + 64u64 } else { SEARCH_WINDOW_BYTES }
+    let cursor = range_start
+    while cursor < range_end {
+        let win_end = if range_end - cursor > min_win { cursor + min_win } else { range_end }
+        while win_end < range_end && !b.is_char_boundary(win_end) {
+            win_end -= 1u64
+        }
+        if win_end <= cursor { win_end = range_end }
+
+        let win = b.slice(cursor, win_end)?
+        let wlen = win.len()
+        // Safe stop limit: stop scanning starts near the right window edge so matches spanning
+        // into the next window are found once when the window slides forward.
+        let overlap = if nlen * 2u64 + 16u64 > 64u64 { nlen * 2u64 + 16u64 } else { 64u64 }
+        let scan_limit = if win_end < range_end && wlen > overlap { wlen - overlap } else { wlen }
+
+        let i = 0u64
+        let next_cursor = win_end
+        while i < scan_limit {
+            let matched_end: Option<u64> = if needle_ascii {
+                let wr: [u8] = win
+                let b0 = if opts.case_sensitive { wr[i] } else { ascii_lower_byte(wr[i]) }
+                if b0 == first_byte {
+                    match_at_in_window(win, i, clean_needle, opts.case_sensitive, true)
+                } else {
+                    .None
+                }
+            } else {
+                match_at_in_window(win, i, clean_needle, opts.case_sensitive, false)
+            }
+
+            if matched_end is .Some(end_rel) {
+                let abs_start = cursor + i
+                let abs_end = cursor + end_rel
+                if !opts.whole_word || is_whole_word_match(b, abs_start, abs_end) {
+                    out.push(SearchMatch { start: abs_start, end: abs_end })
+                    i = end_rel
+                    if win_end < range_end && i >= scan_limit {
+                        next_cursor = cursor + i
+                        break
+                    }
+                    continue
+                }
+            }
+
+            // Advance by 1 UTF-8 scalar.
+            let wr: [u8] = win
+            let c = wr[i]
+            if c < 128u8 {
+                i += 1u64
+            } else {
+                let step = std.text.scalar_len(c)
+                i += if step == 0u64 || i + step > wlen { 1u64 } else { step }
+            }
+        }
+
+        if win_end == range_end { break }
+        if next_cursor == win_end {
+            let slide = cursor + scan_limit
+            while slide < range_end && !b.is_char_boundary(slide) {
+                slide += 1u64
+            }
+            cursor = if slide > cursor { slide } else { win_end }
+        } else {
+            cursor = next_cursor
+        }
+    }
+    out
+}
+
+/// Find all non-overlapping literal matches in the entire buffer.
+pub fn find_all(b: Buffer, needle: str, opts: SearchOptions) -> Vec<SearchMatch> fails { BufferError } {
+    find_all_in_range(b, 0u64, b.byte_len(), needle, opts)?
+}
+
+/// Find all matches contained within logical `line` (for visible-viewport match highlighting).
+pub fn find_matches_in_line(b: Buffer, line: u64, needle: str, opts: SearchOptions) -> Vec<SearchMatch> fails { BufferError } {
+    let r = b.line_byte_range(line)?
+    find_all_in_range(b, r.start.value, r.end.value, needle, opts)?
+}
+
+/// Find the next literal match at or after `from_offset` (wrapping to 0 if `opts.wrap_around`).
+pub fn find_next_match(b: Buffer, needle: str, from_offset: u64, opts: SearchOptions) -> Option<SearchMatch> fails { BufferError } {
+    let total = b.byte_len()
+    let clamped = if from_offset > total { total } else { from_offset }
+    let start = snap_to_grapheme_boundary(b, clamped)
+    let after = find_all_in_range(b, start, total, needle, opts)?
+    if !after.is_empty() {
+        return .Some(after[0u64])
+    }
+    if opts.wrap_around && start > 0u64 {
+        let before = find_all_in_range(b, 0u64, total, needle, opts)?
+        if !before.is_empty() {
+            return .Some(before[0u64])
+        }
+    }
+    .None
+}
+
+/// Find the previous literal match ending at or before `before_offset` (wrapping to EOF if `opts.wrap_around`).
+pub fn find_prev_match(b: Buffer, needle: str, before_offset: u64, opts: SearchOptions) -> Option<SearchMatch> fails { BufferError } {
+    let total = b.byte_len()
+    let clamped = if before_offset > total { total } else { before_offset }
+    let all = find_all_in_range(b, 0u64, total, needle, opts)?
+    if all.is_empty() { return .None }
+    let i = all.len()
+    while i > 0u64 {
+        i -= 1u64
+        if all[i].end <= clamped {
+            return .Some(all[i])
+        }
+    }
+    if opts.wrap_around {
+        return .Some(all[all.len() - 1u64])
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Editor Search, Replace, Replace All (single-step undo), and Go to Line
+// ---------------------------------------------------------------------------
+
+/// Find the next literal match from the primary selection end and select it.
+pub fn Editor.find_next(mut e: Editor, needle: str, opts: SearchOptions) -> Option<SearchMatch> fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let from = e.primary_selection().end()
+    let found = try { find_next_match(e.buffer(), needle, from, opts)? } catch { err => fail EditError.Buffer { err: err } }
+    if found is .Some(m) {
+        e.set_selections(SelectionSet.single(Selection.new(m.start, m.end)))?
+    }
+    found
+}
+
+/// Find the previous literal match before the primary selection start and select it.
+pub fn Editor.find_prev(mut e: Editor, needle: str, opts: SearchOptions) -> Option<SearchMatch> fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let before = e.primary_selection().start()
+    let found = try { find_prev_match(e.buffer(), needle, before, opts)? } catch { err => fail EditError.Buffer { err: err } }
+    if found is .Some(m) {
+        e.set_selections(SelectionSet.single(Selection.new(m.start, m.end)))?
+    }
+    found
+}
+
+/// Replace the currently selected match with `replacement` (if it matches `needle`) and advance to the next match;
+/// otherwise select the next match without modifying text. Returns `true` if a replacement occurred.
+pub fn Editor.replace_next(mut e: Editor, needle: str, replacement: str, opts: SearchOptions) -> bool fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let prim = e.primary_selection()
+    let clean_needle = normalize_lf(needle.clone())
+    if clean_needle.is_empty() { return false }
+
+    let matches_sel = if !prim.is_empty() {
+        let cur = try { e.buffer().slice(prim.start(), prim.end())? } catch { err => fail EditError.Buffer { err: err } }
+        let matched = match_at_in_window(cur, 0u64, clean_needle, opts.case_sensitive, is_all_ascii(clean_needle))
+        match matched {
+            .Some(end_rel) => end_rel == cur.len() && (!opts.whole_word || is_whole_word_match(e.buffer(), prim.start(), prim.end()))
+            .None => false
+        }
+    } else {
+        false
+    }
+
+    if matches_sel {
+        e.break_undo_group()
+        e.apply_transaction(Transaction {
+            base_revision: .Some(e.revision()),
+            edits: [EditSpec.replace(prim.start(), prim.end(), replacement.clone())],
+            selection_after: .None,
+            group: .Isolated,
+        })?
+        e.break_undo_group()
+        let _ = e.find_next(needle, opts)?
+        return true
+    }
+
+    let _ = e.find_next(needle, opts)?
+    false
+}
+
+/// Replace ALL non-overlapping matches of `needle` with `replacement` in ONE atomic undoable transaction.
+/// Returns the number of replaced occurrences.
+pub fn Editor.replace_all(mut e: Editor, needle: str, replacement: str, opts: SearchOptions) -> u64 fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let matches = try { find_all(e.buffer(), needle, opts)? } catch { err => fail EditError.Buffer { err: err } }
+    if matches.is_empty() { return 0u64 }
+
+    let count = matches.len()
+    let edits = Vec.with_capacity<EditSpec>(count)
+    for m in matches {
+        edits.push(EditSpec.replace(m.start, m.end, replacement.clone()))
+    }
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+    count
+}
+
+/// Move the caret to the start of a 1-based line number (clamped safely to `1..=line_count`).
+/// Returns the resolved 0-based line index.
+pub fn Editor.go_to_line(mut e: Editor, line_1based: u64) -> u64 fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let total = e.line_count()
+    let target = if line_1based <= 1u64 {
+        0u64
+    } else if line_1based - 1u64 >= total {
+        total - 1u64
+    } else {
+        line_1based - 1u64
+    }
+    let off = try { e.buffer().line_start_byte(target)?.value } catch { err => fail EditError.Buffer { err: err } }
+    e.set_caret(off)?
+    target
+}

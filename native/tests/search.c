@@ -8,7 +8,7 @@
 #include <wchar.h>
 static HWND frame, tabs, editor, *edits;
 static HMENU menu_bar;
-static int count, pending, flags, theme, zoom=100, dpi=96;
+static int count, pending, engine_mode, flags, theme, zoom=100, dpi=96;
 #define CHECK(x) do { if (!(x)) {fprintf(stderr,"failed line %d: %s\n",__LINE__,#x); exit(1);} } while (0)
 static int reports;
 static int report(HWND hwnd, const WCHAR *message, const WCHAR *title, UINT type) {

@@ -34,6 +34,7 @@ static void search_select(HWND edit, CHARRANGE range) {
 
 static HWND search_window;
 static void layout(void);
+static uint64_t engine_goto_line;
 static WCHAR search_query[1024], search_replacement[1024];
 static DWORD search_options = FR_DOWN;
 
@@ -141,6 +142,11 @@ static INT_PTR CALLBACK line_dialog(HWND dlg,UINT msg,WPARAM wp,LPARAM lp) {
     if (LOWORD(wp)==IDCANCEL) { EndDialog(dlg,-1); return TRUE; }
     if (LOWORD(wp)!=IDOK) return FALSE;
     UINT line=GetDlgItemInt(dlg,20,NULL,FALSE);
+    if (engine_mode) {
+        if (line >= 1) EndDialog(dlg,(INT_PTR)line);
+        else MessageBoxW(dlg,L"Enter a line number within the document.",L"Go to line",MB_ICONWARNING);
+        return TRUE;
+    }
     // Count hard breaks, independent of word wrapping.
     WCHAR *src=search_text(editor), *at=src;
     while (at && line>1) {
@@ -165,8 +171,13 @@ static void search_command(int cmd) {
         };
         LONG pos=(LONG)DialogBoxIndirectW(GetModuleHandleW(NULL),&layout.dialog,frame,line_dialog);
         if (pos>=0) {
-            multi_clear();
-            search_select(editor,(CHARRANGE){pos,pos});
+            if (engine_mode) {
+                engine_goto_line = (uint64_t)pos;
+                pending = 124;
+            } else {
+                multi_clear();
+                search_select(editor,(CHARRANGE){pos,pos});
+            }
             SetFocus(editor);
         }
     }

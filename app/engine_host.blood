@@ -21,6 +21,8 @@ struct EngineSession {
     wrap: bool
     pinned: bool
     recovered: Vec<u64>
+    search_query: str
+    search_opts: engine.SearchOptions
 }
 
 fn engine_tab_from_doc(move doc: Document) -> EngineTab {
@@ -63,6 +65,8 @@ fn engine_session_from_restored(move s: Session) -> EngineSession {
         wrap: s.wrap,
         pinned: s.pinned,
         recovered: move s.recovered,
+        search_query: "",
+        search_opts: engine.SearchOptions.default(),
     }
 }
 
@@ -182,6 +186,23 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
                 }
                 if close_pos is .Some(cp) && cp.line == line_idx {
                     hl_triples.push(cp.col_utf16.to_u32()); hl_triples.push(1u32); hl_triples.push(1u32)
+                }
+            }
+            if !es.search_query.is_empty() {
+                let prim_sel = es.tabs[i].ed.primary_selection()
+                let matches = (try engine.find_matches_in_line(es.tabs[i].ed.buffer(), line_idx, es.search_query, es.search_opts)).ok() ?? Vec.new<engine.SearchMatch>()
+                for m in matches {
+                    let ms: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(m.start))
+                    let me: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(m.end))
+                    match (ms, me) {
+                        (.Some(sp), .Some(ep)) if sp.line == line_idx && ep.col_utf16 > sp.col_utf16 => {
+                            let kind = if !prim_sel.is_empty() && prim_sel.start() == m.start && prim_sel.end() == m.end { 3u32 } else { 2u32 }
+                            hl_triples.push(sp.col_utf16.to_u32())
+                            hl_triples.push((ep.col_utf16 - sp.col_utf16).to_u32())
+                            hl_triples.push(kind)
+                        }
+                        _ => {}
+                    }
                 }
             }
             let is_cur = if p.carets_u16.is_empty() { 0i32 } else { 1i32 }
@@ -471,6 +492,60 @@ fn engine_drain_input(mut es: EngineSession) -> bool needs { native.ViewportHost
     any_changed
 }
 
+fn engine_read_search_field(which: i32) -> str needs { native.ViewportHost } {
+    let buf = Vec.filled<u16>(1024u64, 0u16)
+    let n = native.ViewportHost.search_text(which, mut buf)
+    if n == 0u32 { return "" }
+    let count = if n.to_u64() < buf.len() { n.to_u64() } else { buf.len() - 1u64 }
+    std.utf16.utf16_to_utf8_strict(buf[0u64..count]) ?? ""
+}
+
+fn engine_sync_search_options(mut es: EngineSession) needs { native.ViewportHost } {
+    es.search_query = engine_read_search_field(0)
+    let bits = native.ViewportHost.search_state(0)
+    es.search_opts = engine.SearchOptions {
+        case_sensitive: (bits & 1u64) != 0u64,
+        whole_word: (bits & 2u64) != 0u64,
+        wrap_around: (bits & 4u64) != 0u64,
+    }
+}
+
+fn engine_update_search_status(es: EngineSession, custom: Option<str>) needs { native.ViewportHost } {
+    let msg = match custom {
+        .Some(s) => s
+        .None => {
+            if es.search_query.is_empty() || es.tabs.is_empty() {
+                ""
+            } else {
+                let i = es.active
+                if es.tabs[i].ed.byte_len() <= 2097152u64 {
+                    let all = (try engine.find_all(es.tabs[i].ed.buffer(), es.search_query, es.search_opts)).ok() ?? Vec.new<engine.SearchMatch>()
+                    if all.is_empty() {
+                        "No results"
+                    } else {
+                        let prim = es.tabs[i].ed.primary_selection()
+                        let cur = 0u64
+                        for k in 0u64..all.len() {
+                            if !prim.is_empty() && prim.start() == all[k].start && prim.end() == all[k].end {
+                                cur = k + 1u64
+                                break
+                            }
+                        }
+                        if cur > 0u64 {
+                            "$cur of ${all.len()}"
+                        } else {
+                            "${all.len()} matches"
+                        }
+                    }
+                } else {
+                    ""
+                }
+            }
+        }
+    }
+    native.ViewportHost.search_status(std.utf16.utf8_to_utf16(msg))
+}
+
 /// Main event loop for the Blood-engine backend, handling the exact same application commands
 /// as `app/events.blood` (RichEdit) with a single authoritative `engine.Editor` per tab.
 fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.Desktop, native.ViewportHost, std.sys.Fs, native.Legacy } {
@@ -606,6 +681,79 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
                     let _ = engine_apply_command(mut es, .InsertText { text: move stamp })
                 }
             }
+        }
+        else if cmd == 102 || cmd == 103 {
+            if es.search_query.is_empty() {
+                let sel_txt = (try es.tabs[i].ed.selected_text()).ok() ?? ""
+                if !sel_txt.is_empty() { es.search_query = sel_txt }
+            }
+            if !es.search_query.is_empty() {
+                if cmd == 102 {
+                    let _ = try es.tabs[i].ed.find_next(es.search_query, es.search_opts)
+                } else {
+                    let _ = try es.tabs[i].ed.find_prev(es.search_query, es.search_opts)
+                }
+                engine_update_search_status(es, .None)
+            }
+        }
+        else if cmd == 120 {
+            engine_sync_search_options(mut es)
+            engine_update_search_status(es, .None)
+        }
+        else if cmd == 121 || cmd == 122 {
+            engine_sync_search_options(mut es)
+            if !es.search_query.is_empty() {
+                if cmd == 121 {
+                    let _ = try es.tabs[i].ed.find_next(es.search_query, es.search_opts)
+                } else {
+                    let _ = try es.tabs[i].ed.find_prev(es.search_query, es.search_opts)
+                }
+            }
+            engine_update_search_status(es, .None)
+        }
+        else if cmd == 123 {
+            engine_sync_search_options(mut es)
+            if !es.search_query.is_empty() {
+                let matches = (try engine.find_all(es.tabs[i].ed.buffer(), es.search_query, es.search_opts)).ok() ?? Vec.new<engine.SearchMatch>()
+                if !matches.is_empty() {
+                    let sels = Vec.with_capacity<engine.Selection>(matches.len())
+                    for m in matches {
+                        sels.push(engine.Selection { anchor: m.start, head: m.end, goal_col: .None })
+                    }
+                    let _ = try es.tabs[i].ed.set_selections(engine.SelectionSet.from_vec(move sels, 0u64))
+                }
+            }
+        }
+        else if cmd == 124 {
+            let line1 = native.ViewportHost.search_state(1)
+            let _ = try es.tabs[i].ed.go_to_line(line1)
+        }
+        else if cmd == 125 {
+            engine_sync_search_options(mut es)
+            let repl = engine_read_search_field(1)
+            if !es.search_query.is_empty() {
+                let changed = (try es.tabs[i].ed.replace_next(es.search_query, repl, es.search_opts)).ok() ?? false
+                if changed {
+                    es.tabs[i].dirty = true
+                    es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+                }
+            }
+            engine_update_search_status(es, .None)
+        }
+        else if cmd == 126 {
+            engine_sync_search_options(mut es)
+            let repl = engine_read_search_field(1)
+            if !es.search_query.is_empty() {
+                let count = (try es.tabs[i].ed.replace_all(es.search_query, repl, es.search_opts)).ok() ?? 0u64
+                if count > 0u64 {
+                    es.tabs[i].dirty = true
+                    es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+                }
+                engine_update_search_status(es, .Some("$count replaced"))
+            }
+        }
+        else if cmd == 127 {
+            es.search_query = ""
         }
         else if cmd == 109 { let _ = try es.tabs[i].ed.select_next_occurrence() }
         else if cmd == 112 { let _ = try es.tabs[i].ed.select_all_occurrences() }

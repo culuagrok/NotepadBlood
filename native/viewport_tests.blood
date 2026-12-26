@@ -169,3 +169,39 @@ test "README TypeScript example renders visible syntax colors when ON and plain 
         }
     }
 }
+
+test "search match highlights render visibly behind matched text in Direct2D" {
+    provide { ViewportHost } {
+        let ed = engine.Editor.from_str("find alpha and alpha here")
+        let matches = engine.find_all(ed.buffer(), "alpha", engine.SearchOptions.default())?
+        assert matches.len() == 2u64
+
+        let h = ViewportHost.open(1)
+        assert h != 0u64
+        defer ViewportHost.close(h)
+        let font = std.utf16.utf8_to_utf16("Consolas")
+        ViewportHost.configure(h, font, 12.0f32, 100u32, 96u32, 0, 0)
+        ViewportHost.resize(h, 400u32, 80u32)
+
+        let text_u16 = ed.buffer().line_to_utf16(0u64)?
+        let empty = Vec.new<u32>()
+        assert ViewportHost.begin_frame(h, ed.revision(), 1u32) == 1
+        assert ViewportHost.push_line(h, 0u32, 0u64, text_u16, empty, empty, -1) == 1
+        assert ViewportHost.end_frame(h) == 1
+
+        let before = Vec.filled<u32>(400u64 * 80u64, 0u32)
+        assert ViewportHost.draw_dib(h, mut before, 400u32, 80u32) == 1
+
+        // Apply active match (kind 3) on first "alpha" and regular match (kind 2) on second "alpha".
+        let hl: Vec<u32> = [5u32, 5u32, 3u32, 15u32, 5u32, 2u32]
+        assert ViewportHost.set_line_extras(h, 0u64, 0, empty, hl) == 1
+        let after = Vec.filled<u32>(400u64 * 80u64, 0u32)
+        assert ViewportHost.draw_dib(h, mut after, 400u32, 80u32) == 1
+
+        let changed = 0u64
+        for idx in 0u64..before.len() {
+            if before[idx] != after[idx] { changed += 1u64 }
+        }
+        assert changed > 400u64
+    }
+}

@@ -22,6 +22,7 @@ static HWND find_focus(void) {
 static void find_collect(void) {
     find.n = find.more = find.stale = 0;
     find.edit = editor;
+    if (engine_mode) return;
     if (!search_window || !editor || !*search_query) return;
     LONG from=0;
     CHARRANGE hit;
@@ -52,7 +53,7 @@ static int find_at(LONG at) {
 }
 
 static void find_show(void) {
-    if (!search_window) return;
+    if (!search_window || engine_mode) return;
     WCHAR now[96] = L"";
     if (find.note) wcscpy_s(now,ARRAYSIZE(now),find.text);
     else if (*search_query && editor) {
@@ -315,6 +316,7 @@ static void find_command(int id, int notice) {
     if (find.loading) return;
     if (id == edt1 && notice == EN_CHANGE) {
         GetDlgItemTextW(search_window,edt1,search_query,ARRAYSIZE(search_query));
+        if (engine_mode) { pending = 120; return; }
         find.note = 0;
         find_update();
         if (*search_query) find_go(1,1);
@@ -328,18 +330,31 @@ static void find_command(int id, int notice) {
     if (id == IDCANCEL) { SendMessageW(search_window,WM_CLOSE,0,0); return; }
     find.note = 0;
     switch (id) {
-    case chx1: search_options ^= FR_WHOLEWORD; break;
-    case chx2: search_options ^= FR_MATCHCASE; break;
+    case chx1: search_options ^= FR_WHOLEWORD; if (engine_mode) { InvalidateRect(find_item(id),NULL,FALSE); pending = 120; return; } break;
+    case chx2: search_options ^= FR_MATCHCASE; if (engine_mode) { InvalidateRect(find_item(id),NULL,FALSE); pending = 120; return; } break;
     case FindWrap:
         search_wrap = !search_wrap;
         InvalidateRect(find_item(id),NULL,FALSE);
+        if (engine_mode) { pending = 120; return; }
         find_show();
         return;
     case IDOK: case FindPrevious: case psh1:
+        if (engine_mode) {
+            if (*search_query) pending = (id == IDOK) ? 121 : (id == FindPrevious) ? 122 : 125;
+            return;
+        }
         if (*search_query) search_next(id != FindPrevious,id == psh1);
         if (id == psh1 && !find.note) find_update();
         return;
     case FindAll:
+        if (engine_mode) {
+            if (*search_query) {
+                pending = 123;
+                PostMessageW(search_window,WM_CLOSE,0,0);
+                SetFocus(editor);
+            }
+            return;
+        }
         if (find.stale) find_collect();
         if (find.more) { find_tell(L"Too many hits",L"Find All",MB_ICONWARNING); return; }
         if (!find.n) return;
@@ -354,6 +369,7 @@ static void find_command(int id, int notice) {
         return;
     case psh2:
         if (!*search_query) return;
+        if (engine_mode) { pending = 126; return; }
         search_replace_all();
         return;
     default: return;
@@ -418,6 +434,7 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         search_window = NULL;
         free(find.hits);
         memset(&find,0,sizeof find);
+        if (engine_mode && pending < 0) pending = 127;
         layout();
         if (editor) {
             InvalidateRect(editor,NULL,FALSE);
@@ -430,16 +447,18 @@ static LRESULT CALLBACK find_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 static void search_open(int replace) {
-    CHARRANGE r;
+    CHARRANGE r = {0, 0};
     int seeded = 0;
-    SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&r);
-    if (r.cpMax > r.cpMin && r.cpMax-r.cpMin < (LONG)ARRAYSIZE(search_query)) {
-        WCHAR selected[ARRAYSIZE(search_query)];
-        GETTEXTEX request = {sizeof selected,GT_SELECTION,1200,NULL,NULL};
-        SendMessageW(editor,EM_GETTEXTEX,(WPARAM)&request,(LPARAM)selected);
-        if (!wcspbrk(selected,L"\r\n")) {
-            lstrcpyW(search_query,selected);
-            seeded = 1;
+    if (!engine_mode) {
+        SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&r);
+        if (r.cpMax > r.cpMin && r.cpMax-r.cpMin < (LONG)ARRAYSIZE(search_query)) {
+            WCHAR selected[ARRAYSIZE(search_query)];
+            GETTEXTEX request = {sizeof selected,GT_SELECTION,1200,NULL,NULL};
+            SendMessageW(editor,EM_GETTEXTEX,(WPARAM)&request,(LPARAM)selected);
+            if (!wcspbrk(selected,L"\r\n")) {
+                lstrcpyW(search_query,selected);
+                seeded = 1;
+            }
         }
     }
     find.origin = r.cpMin;
@@ -464,12 +483,16 @@ static void search_open(int replace) {
     layout();
     ShowWindow(search_window,SW_SHOWNA);
     InvalidateRect(search_window,NULL,TRUE);
-    find_update();
+    if (engine_mode) {
+        pending = 120;
+    } else {
+        find_update();
+    }
     // Replace starts in its own field once the selection has supplied the query.
     int field = replace && seeded ? edt2 : edt1;
     SetFocus(find_item(field));
     SendDlgItemMessageW(search_window,field,EM_SETSEL,0,-1);
-    SendMessageW(editor,EM_SCROLLCARET,0,0);
+    if (!engine_mode) SendMessageW(editor,EM_SCROLLCARET,0,0);
 }
 
 // Keys while the panel has the keyboard. Anything else stays an app shortcut.

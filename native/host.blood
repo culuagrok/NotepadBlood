@@ -54,4 +54,7 @@ pub extern service ViewportHost {
     fn datetime_text(mut buf: [u16]) -> u32 = "np_vp_datetime_ffi"
     fn set_chrome(handle: u64, show_line_numbers: i32, highlight_current_line: i32, total_lines: u64) = "np_vp_chrome_ffi"
     fn set_line_extras(handle: u64, line_index: u64, is_current_line: i32, carets: [u32], hl_triples: [u32]) -> i32 = "np_vp_line_extras_ffi"
+    fn search_text(which: i32, mut buf: [u16]) -> u32 = "np_search_text"
+    fn search_state(which: i32) -> u64 = "np_search_state"
+    fn search_status(text: [u16]) = "np_search_status"
 }

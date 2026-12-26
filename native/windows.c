@@ -35,6 +35,34 @@ uint64_t np_vp_active(void) { return (uint64_t)(uintptr_t)engine_vp; }
 #include "workspace.h"
 #include "search.h"
 
+uint32_t np_search_text(int which, WCHAR *buf, size_t cap) {
+    const WCHAR *src = which == 1 ? search_replacement : search_query;
+    size_t len = wcslen(src);
+    if (!buf || !cap) return (uint32_t)len;
+    size_t n = len < cap - 1 ? len : cap - 1;
+    if (n) wmemcpy(buf, src, n);
+    buf[n] = 0;
+    return (uint32_t)n;
+}
+
+uint64_t np_search_state(int which) {
+    if (which == 1) return engine_goto_line;
+    uint64_t bits = 0;
+    if (search_options & FR_MATCHCASE) bits |= 1;
+    if (search_options & FR_WHOLEWORD) bits |= 2;
+    if (search_wrap) bits |= 4;
+    return bits;
+}
+
+void np_search_status(const WCHAR *text, size_t len) {
+    if (!search_window) return;
+    WCHAR tmp[96];
+    size_t n = len < ARRAYSIZE(tmp) - 1 ? len : ARRAYSIZE(tmp) - 1;
+    if (n && text) wmemcpy(tmp, text, n);
+    tmp[n] = 0;
+    SetDlgItemTextW(search_window, FindStatus, tmp);
+}
+
 static HMENU submenu(HMENU parent, const WCHAR *label) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(parent, MF_POPUP, (UINT_PTR)menu, label);
@@ -598,6 +626,7 @@ static void dispatch_command(int cmd) {
     }
     if (cmd==130) { preferences_dialog(); return; }
     if (engine_mode) {
+        if (cmd == 100 || cmd == 101 || cmd == 104) { search_command(cmd); return; }
         pending = cmd == 10 ? 0 : cmd;
         return;
     }

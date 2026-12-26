@@ -1,0 +1,113 @@
+namespace engine
+
+test "search finds matches spanning multiple piece boundaries" {
+    // Fragment "Hội An 📝 world" across 4 distinct pieces.
+    let ed = Editor.from_str("prefix  world")
+    ed.set_caret(7u64)?
+    ed.insert_text("Hội")?
+    ed.break_undo_group()
+    ed.set_caret(7u64 + "Hội".len())?
+    ed.insert_text(" An ")?
+    ed.break_undo_group()
+    ed.set_caret(7u64 + "Hội An ".len())?
+    ed.insert_text("📝")?
+    assert ed.piece_count() >= 3u64
+    ed.validate()?
+
+    // Exact match across piece seams.
+    let opts = SearchOptions { case_sensitive: true, whole_word: false, wrap_around: true }
+    let found = find_all(ed.buffer(), "Hội An 📝", opts)?
+    assert found.len() == 1u64
+    assert ed.buffer().slice(found[0u64].start, found[0u64].end)? == "Hội An 📝"
+
+    // Case-insensitive Unicode match across piece seams ("hội an 📝" and "HỘI AN 📝").
+    let ci_opts = SearchOptions { case_sensitive: false, whole_word: false, wrap_around: true }
+    let found_ci = find_all(ed.buffer(), "HỘI AN 📝", ci_opts)?
+    assert found_ci.len() == 1u64
+    assert found_ci[0u64] == found[0u64]
+}
+
+test "search enforces Unicode whole-word boundaries, wrap-around, and reverse navigation" {
+    let ed = Editor.from_str("foo foobar _foo (foo) Hội HộiAn\nfoo")
+    let ww = SearchOptions { case_sensitive: true, whole_word: true, wrap_around: true }
+
+    let m_foo = find_all(ed.buffer(), "foo", ww)?
+    assert m_foo.len() == 3u64 // byte 0, inside "(foo)", and line 1
+    assert m_foo[0u64].start == 0u64
+    assert ed.buffer().slice(m_foo[1u64].start, m_foo[1u64].end)? == "foo"
+    assert m_foo[2u64].start == ed.buffer().line_start_byte(1u64)?.value
+
+    let m_vn = find_all(ed.buffer(), "Hội", ww)?
+    assert m_vn.len() == 1u64 // matches "Hội" but NOT "HộiAn"
+
+    // Find Next wraps around EOF cleanly; Find Previous wraps around BOF cleanly.
+    ed.set_caret(0u64)?
+    let f1 = ed.find_next("foo", ww)?
+    assert f1 == .Some(m_foo[0u64])
+    let f2 = ed.find_next("foo", ww)?
+    assert f2 == .Some(m_foo[1u64])
+    let f3 = ed.find_next("foo", ww)?
+    assert f3 == .Some(m_foo[2u64])
+    let f4 = ed.find_next("foo", ww)? // wraps to match 0!
+    assert f4 == .Some(m_foo[0u64])
+
+    let p1 = ed.find_prev("foo", ww)? // wraps back to match 2!
+    assert p1 == .Some(m_foo[2u64])
+    let p2 = ed.find_prev("foo", ww)?
+    assert p2 == .Some(m_foo[1u64])
+    ed.validate()?
+}
+
+test "Replace All across pieces and Unicode text reverses in a single undo step" {
+    let ed = Editor.from_str("alpha Hội\nbeta HỘI\ngamma HộiAn\ndelta Hội!")
+    // Insert a piece boundary inside the first "Hội".
+    let pos = 6u64 + "Hộ".len()
+    ed.set_caret(pos)?
+    ed.insert_text("")?
+    ed.set_selections(SelectionSet.single(Selection.new(0u64, 5u64)))?
+    let before_text = ed.text()
+    let before_sels = ed.selections().to_owned()
+
+    let opts = SearchOptions { case_sensitive: false, whole_word: true, wrap_around: true }
+    let replaced = ed.replace_all("hội", "Việt 📝", opts)?
+    assert replaced == 3u64 // matches "Hội", "HỘI", "Hội!" — skips "HộiAn"!
+    assert ed.text() == "alpha Việt 📝\nbeta Việt 📝\ngamma HộiAn\ndelta Việt 📝!"
+    assert ed.undo_count() == 1u64
+
+    // Single Undo restores ALL 3 replacements AND original selection [0..5)!
+    assert ed.undo()?
+    assert ed.text() == before_text
+    assert ed.selections() == before_sels
+
+    // Single Redo reapplies ALL 3 replacements cleanly!
+    assert ed.redo()?
+    assert ed.text() == "alpha Việt 📝\nbeta Việt 📝\ngamma HộiAn\ndelta Việt 📝!"
+    ed.validate()?
+}
+
+test "replace_next and go_to_line handle edge cases and u64.MAX clamping" {
+    let ed = Editor.from_str("one\ntwo\nthree\nfour")
+    let opts = SearchOptions.default()
+    assert !ed.replace_next("two", "TWO", opts)? // first call selects "two"
+    assert ed.selected_text()? == "two"
+    assert ed.replace_next("two", "TWO", opts)?  // second call replaces it
+    assert ed.buffer().line_text(1u64)? == "TWO"
+
+    assert ed.go_to_line(0u64)? == 0u64
+    assert ed.primary_selection() == Selection.caret(0u64)
+    assert ed.go_to_line(3u64)? == 2u64
+    assert ed.primary_selection() == Selection.caret(ed.buffer().line_start_byte(2u64)?.value)
+    assert ed.go_to_line(std.u64.MAX)? == 3u64
+    assert ed.primary_selection() == Selection.caret(ed.buffer().line_start_byte(3u64)?.value)
+    ed.validate()?
+}
+
+test "streaming search finds matches across 64 KiB window boundaries" {
+    let pad = std.text.repeat("a", 65530u64)
+    let text = "${pad}NEEDLE_Hội_📝${pad}"
+    let b = Buffer.from_str(move text)
+    let found = find_all(b, "NEEDLE_Hội_📝", SearchOptions { case_sensitive: true, whole_word: false, wrap_around: true })?
+    assert found.len() == 1u64
+    assert found[0u64].start == 65530u64
+    assert b.slice(found[0u64].start, found[0u64].end)? == "NEEDLE_Hội_📝"
+}
