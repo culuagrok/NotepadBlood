@@ -27,4 +27,4 @@ The source is the sibling `mygo-notepad` checkout. Keep its files and its sessio
 ## Performance
 
 - [x] Compare startup time, working set, CPU time, shutdown and executable size against a freshly built NotepadGo release. See the [benchmark](benchmark.md).
-- [ ] Profile the large-file startup regression, isolating decoding, normalization, UTF-16 conversion, insertion and wrap layout.
+- [x] Isolate the large-file startup bottleneck, stream Unicode into RichEdit and rerun the release benchmarks.

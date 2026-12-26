@@ -13,7 +13,7 @@ The build script copies the Go source, resources, module files and assets from `
 Each invocation prints a timestamp. Use the timestamp from the **repeated run** to calculate medians. The large probe has a separate timestamp and a single trial per app.
 
 ~~~powershell
-$stamp = '20261226-101442' # replace with the repeated run's timestamp
+$stamp = '20261226-102715' # replace with the repeated run's timestamp
 .\scripts\summarize-benchmark.ps1 -Csv ".\logs\benchmark-$stamp.csv" | Format-Table
 ~~~
 

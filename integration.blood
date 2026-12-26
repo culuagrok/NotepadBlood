@@ -48,3 +48,30 @@ test "Windows file and session survive atomic replacement and restart" {
         assert read_file(file)?.text == "second\n"
     }
 }
+
+test "streaming large tabs keeps text across chunk boundaries and style changes" {
+    provide { Desktop } {
+        assert Desktop.start(1) == 1
+        defer Desktop.finish()
+        let s = Session {}
+        appearance(s)
+        // Place surrogate pairs across common 4/8/16 KiB buffer boundaries.
+        let line = std.text.repeat("a", 2047)
+        line.push("📝")
+        line.push(std.text.repeat("b", 2046))
+        line.push("🌷")
+        line.push(std.text.repeat("c", 4094))
+        line.push("🐈\n")
+        line.push(std.text.repeat("Hội An 📝 · 中文 · 안녕하세요 · مرحبا\n", 8192))
+        line.push("no trailing newline")
+        assert append_tab(mut s, Document { text: line.clone() })
+        assert fetch(0)? == line
+        s.wrap = false
+        s.theme = 1
+        appearance(s)
+        assert fetch(0)? == line
+        Desktop.insert(wide("prefix\n"))
+        assert Desktop.next() == 90
+        assert fetch(0)? == "prefix\n$line"
+    }
+}

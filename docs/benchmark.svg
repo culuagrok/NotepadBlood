@@ -8,30 +8,29 @@
 <text x="168" y="112" font-size="18" font-weight="600">Time to responsive window (ms)</text>
 <text x="596" y="112" font-size="18" font-weight="600">Working set after 1 second (MiB)</text>
 <text x="28" y="164" font-size="18" font-weight="600">Blank</text>
-<rect x="168" y="130" width="29" height="21" rx="3" fill="#006c64"/>
-<text x="206" y="146" font-size="16" font-weight="600">116.5</text>
-<rect x="168" y="159" width="37" height="21" rx="3" fill="#4766ba"/>
-<text x="214" y="175" font-size="16" font-weight="600">146.8</text>
+<rect x="168" y="130" width="75" height="21" rx="3" fill="#006c64"/>
+<text x="252" y="146" font-size="16" font-weight="600">112.4</text>
+<rect x="168" y="159" width="99" height="21" rx="3" fill="#4766ba"/>
+<text x="276" y="175" font-size="16" font-weight="600">149.1</text>
 <rect x="596" y="130" width="76" height="21" rx="3" fill="#006c64"/>
 <text x="681" y="146" font-size="16" font-weight="600">20.4</text>
 <rect x="596" y="159" width="217" height="21" rx="3" fill="#4766ba"/>
-<text x="822" y="175" font-size="16" font-weight="600">57.9</text>
+<text x="822" y="175" font-size="16" font-weight="600">57.8</text>
 <text x="28" y="245" font-size="18" font-weight="600">64 KiB</text>
-<rect x="168" y="211" width="36" height="21" rx="3" fill="#006c64"/>
-<text x="213" y="227" font-size="16" font-weight="600">143.2</text>
-<rect x="168" y="240" width="44" height="21" rx="3" fill="#4766ba"/>
-<text x="221" y="256" font-size="16" font-weight="600">175.0</text>
-<rect x="596" y="211" width="80" height="21" rx="3" fill="#006c64"/>
-<text x="685" y="227" font-size="16" font-weight="600">21.4</text>
-<rect x="596" y="240" width="247" height="21" rx="3" fill="#4766ba"/>
-<text x="852" y="256" font-size="16" font-weight="600">65.8</text>
+<rect x="168" y="211" width="85" height="21" rx="3" fill="#006c64"/>
+<text x="262" y="227" font-size="16" font-weight="600">127.3</text>
+<rect x="168" y="240" width="113" height="21" rx="3" fill="#4766ba"/>
+<text x="290" y="256" font-size="16" font-weight="600">170.2</text>
+<rect x="596" y="211" width="81" height="21" rx="3" fill="#006c64"/>
+<text x="686" y="227" font-size="16" font-weight="600">21.5</text>
+<rect x="596" y="240" width="245" height="21" rx="3" fill="#4766ba"/>
+<text x="850" y="256" font-size="16" font-weight="600">65.4</text>
 <text x="28" y="326" font-size="18" font-weight="600">1 MiB</text>
-<rect x="168" y="292" width="236" height="21" rx="3" fill="#006c64"/>
-<text x="413" y="308" font-size="16" font-weight="600">945.1</text>
-<rect x="168" y="321" width="44" height="21" rx="3" fill="#4766ba"/>
-<text x="221" y="337" font-size="16" font-weight="600">176.3</text>
-<rect x="596" y="292" width="95" height="21" rx="3" fill="#006c64"/>
-<text x="700" y="308" font-size="16" font-weight="600">25.4</text>
-<rect x="596" y="321" width="255" height="21" rx="3" fill="#4766ba"/>
-<text x="860" y="337" font-size="16" font-weight="600">68.0</text></g></svg>
-
+<rect x="168" y="292" width="260" height="21" rx="3" fill="#006c64"/>
+<text x="437" y="308" font-size="16" font-weight="600">389.4</text>
+<rect x="168" y="321" width="117" height="21" rx="3" fill="#4766ba"/>
+<text x="294" y="337" font-size="16" font-weight="600">175.3</text>
+<rect x="596" y="292" width="100" height="21" rx="3" fill="#006c64"/>
+<text x="705" y="308" font-size="16" font-weight="600">26.7</text>
+<rect x="596" y="321" width="254" height="21" rx="3" fill="#4766ba"/>
+<text x="859" y="337" font-size="16" font-weight="600">67.8</text></g></svg>

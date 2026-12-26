@@ -274,10 +274,12 @@ static void change_window_mode(int sticky) {
     }
     if (editor && !hidden) SetFocus(editor);
 }
-static void apply_style(HWND edit) {
+static void apply_style(HWND edit, int change_font) {
     Colors c = colors();
     CHARFORMAT2W f = { .cbSize=sizeof f, .dwMask=CFM_COLOR|CFM_FACE|CFM_SIZE,
                        .crTextColor=c.ink, .yHeight=(flags&4 ? 340 : 240) };
+    // Keep per-script fallback fonts when switching colors or wrap.
+    if (!change_font) f.dwMask = CFM_COLOR;
     wcscpy_s(f.szFaceName,LF_FACESIZE,flags&4 ? L"Segoe Print" : L"Consolas");
     suppress_change++;
     if (editor == edit) SendMessageW(edit,WM_SETREDRAW,FALSE,0);
@@ -292,13 +294,14 @@ static void apply_style(HWND edit) {
 }
 void np_style(uint64_t t, uint64_t z, uint64_t options) {
     int restyle = theme != t || ((flags ^ options) & 5);
+    int change_font = (flags ^ options)&4;
     int toggle_note = (flags ^ options)&8;
     theme = t < 7 ? (int)t : 0;
     zoom = z >= 50 && z <= 300 ? (int)z : 100;
     flags = (int)options;
     if (toggle_note) change_window_mode(flags&8);
     for (int i=0; i<count; i++) {
-        if (restyle) apply_style(edits[i]);
+        if (restyle) apply_style(edits[i],change_font);
         else SendMessageW(edits[i],EM_SETZOOM,zoom,100);
     }
     SetWindowPos(frame,flags&2 ? HWND_TOPMOST : HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
@@ -380,6 +383,37 @@ static LRESULT text_length(HWND hwnd) {
     GETTEXTLENGTHEX spec = { GTL_PRECISE|GTL_NUMCHARS,1200 };
     return SendMessageW(hwnd,EM_GETTEXTLENGTHEX,(WPARAM)&spec,0);
 }
+
+// WM_SETTEXT can spend quadratic time assigning fonts in a large document
+// with alternating scripts. Let RichEdit consume bounded UTF-16 chunks
+// instead. EM_STREAMIN calls us synchronously while Blood owns the buffer.
+typedef struct {
+    const WCHAR *next;
+    size_t left;
+} TextSource;
+
+static DWORD CALLBACK read_text(DWORD_PTR cookie, BYTE *out, LONG capacity, LONG *written) {
+    TextSource *src = (TextSource *)cookie;
+    *written = 0;
+    if (!src->left) return 0;
+    if (capacity < (LONG)sizeof(WCHAR)) return ERROR_INSUFFICIENT_BUFFER;
+    size_t n = min(src->left, (size_t)capacity / sizeof(WCHAR));
+    if (n < src->left && IS_HIGH_SURROGATE(src->next[n-1])) n--;
+    if (!n) return ERROR_INSUFFICIENT_BUFFER;
+    *written = (LONG)(n * sizeof(WCHAR));
+    memcpy(out, src->next, *written);
+    src->next += n;
+    src->left -= n;
+    return 0;
+}
+
+static int load_text(HWND edit, const WCHAR *text, size_t units) {
+    if (!units) return 1;
+    TextSource source = {text, units};
+    EDITSTREAM stream = {.dwCookie=(DWORD_PTR)&source, .pfnCallback=read_text};
+    SendMessageW(edit, EM_STREAMIN, SF_TEXT|SF_UNICODE, (LPARAM)&stream);
+    return !stream.dwError && !source.left && text_length(edit) == (LRESULT)units;
+}
 int np_add(const WCHAR *text, size_t len) {
     if (count >= 64000 || !len || len > INT_MAX) return 0;
     HWND *grown = realloc(edits,(count+1)*sizeof *edits);
@@ -391,8 +425,8 @@ int np_add(const WCHAR *text, size_t len) {
     if (!h) return 0;
     SendMessageW(h,EM_SETTEXTMODE,TM_PLAINTEXT|TM_MULTILEVELUNDO|TM_MULTICODEPAGE,0);
     SendMessageW(h,EM_EXLIMITTEXT,0,INT_MAX-1);
-    apply_style(h);
-    if (!SetWindowTextW(h,text) || text_length(h) != (LRESULT)(len-1)) {
+    apply_style(h,1);
+    if (!load_text(h,text,len-1)) {
         DestroyWindow(h);
         return 0;
     }
@@ -716,4 +750,3 @@ fail:
 }
 
 #include "preview.h"
-

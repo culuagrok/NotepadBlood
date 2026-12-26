@@ -2,6 +2,8 @@ namespace notepad
 
 fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, Legacy } {
     let history = Vec.new<Document>()
+    // Set the initial font and wrap mode before putting text into RichEdit.
+    appearance(s)
     let selected = s.active
     for i in 0..s.tabs.len() {
         if Desktop.add(wide(s.tabs[i].text)) == 0 {
@@ -15,7 +17,6 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
         open_path(mut s, file)
     }
     if s.tabs.is_empty() && !append_tab(mut s, Document {}) { return }
-    appearance(s)
     if s.preview { show_preview(s.tabs[s.active].text, !s.sticky) }
     let pending = true
     let modified = false
