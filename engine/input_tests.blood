@@ -1,0 +1,98 @@
+namespace engine
+
+test "Vietnamese IME composition commits as one undoable step and cancellation restores exact state" {
+    let ed = Editor.from_str("Hello world")
+    assert !ed.is_dirty()
+
+    // Select "world" (bytes 6..11) and compose Vietnamese "Việt" via Telex steps.
+    ed.set_selections(SelectionSet.single(Selection.new(6u64, 11u64)))?
+    let _ = ed.dispatch(.ImeStart)?
+    assert ed.is_composing()
+    assert ed.undo_count() == 0u64
+
+    let _ = ed.dispatch(.ImeUpdate { text: "V", cursor_rel_bytes: 1u64 })?
+    assert ed.text() == "Hello V"
+    let _ = ed.dispatch(.ImeUpdate { text: "Vi", cursor_rel_bytes: 2u64 })?
+    let _ = ed.dispatch(.ImeUpdate { text: "Viê", cursor_rel_bytes: "Viê".len() })?
+    let _ = ed.dispatch(.ImeUpdate { text: "Việt", cursor_rel_bytes: "Việt".len() })?
+    assert ed.text() == "Hello Việt"
+    assert ed.composition_range() == .Some(CompositionRange { start: 6u64, end: 6u64 + "Việt".len(), caret: 6u64 + "Việt".len() })
+    assert ed.undo_count() == 0u64 // preedit never pollutes undo history!
+
+    // Cancel composition: must restore original "world" AND original selection [6..11), still clean!
+    let _ = ed.dispatch(.ImeCancel)?
+    assert !ed.is_composing()
+    assert ed.composition_range().is_none()
+    assert ed.text() == "Hello world"
+    assert ed.primary_selection() == Selection.new(6u64, 11u64)
+    assert !ed.is_dirty()
+    assert ed.undo_count() == 0u64
+    ed.validate()?
+
+    // Now compose "Hội An" and commit -> becomes ONE undoable transaction.
+    let _ = ed.dispatch(.ImeStart)?
+    let _ = ed.dispatch(.ImeUpdate { text: "Hoi", cursor_rel_bytes: 3u64 })?
+    let _ = ed.dispatch(.ImeUpdate { text: "Hội", cursor_rel_bytes: "Hội".len() })?
+    let commit_out = ed.dispatch(.ImeCommit { text: "Hội An" })?
+    assert commit_out.text_changed
+    assert !ed.is_composing()
+    assert ed.text() == "Hello Hội An"
+    assert ed.undo_count() == 1u64
+    assert ed.is_dirty()
+
+    // Single Undo restores "Hello world" with "world" selected!
+    assert ed.undo()?
+    assert ed.text() == "Hello world"
+    assert ed.primary_selection() == Selection.new(6u64, 11u64)
+    assert !ed.is_dirty()
+    assert ed.redo()?
+    assert ed.text() == "Hello Hội An"
+    ed.validate()?
+}
+
+test "keyboard navigation, emoji deletion, mouse selection, and clipboard dispatch" {
+    let ed = Editor.from_str("abc 👨‍👩‍👧‍👦 👋🏽 e\u{0301} end\nsecond line")
+    // Move to end of line 0, delete " end", then delete each grapheme cluster cleanly.
+    let _ = ed.dispatch(.Move { motion: .LineEnd, extend: false })?
+    let _ = ed.dispatch(.DeleteWordBackward)? // deletes "end"
+    let _ = ed.dispatch(.Backspace)?          // deletes space
+    let _ = ed.dispatch(.Backspace)?          // deletes 'e' + U+0301
+    let _ = ed.dispatch(.Backspace)?          // deletes space
+    let _ = ed.dispatch(.Backspace)?          // deletes '👋🏽'
+    let _ = ed.dispatch(.Backspace)?          // deletes space
+    let _ = ed.dispatch(.Backspace)?          // deletes '👨‍👩‍👧‍👦'
+    assert ed.buffer().line_text(0u64)? == "abc "
+
+    // Double-click word selection + Copy + Cut + Paste.
+    let _ = ed.dispatch(.SelectWordAt { offset: 1u64 })?
+    let copied = ed.dispatch(.Copy)?
+    assert copied.clipboard_write == .Some("abc")
+    let cut = ed.dispatch(.Cut)?
+    assert cut.text_changed && cut.clipboard_write == .Some("abc")
+    assert ed.buffer().line_text(0u64)? == " "
+
+    // Paste back and verify multi-cursor distributed paste.
+    let _ = ed.dispatch(.Paste { text: "alpha" })?
+    assert ed.buffer().line_text(0u64)? == "alpha "
+    let _ = ed.dispatch(.SetCaret { offset: 0u64 })?
+    let line1_start = ed.buffer().line_start_byte(1u64)?.value
+    let _ = ed.dispatch(.AddCaret { offset: line1_start })?
+    let _ = ed.dispatch(.Paste { text: "L0:\r\nL1:" })?
+    assert ed.buffer().line_text(0u64)? == "L0:alpha "
+    assert ed.buffer().line_text(1u64)? == "L1:second line"
+    ed.validate()?
+}
+
+test "accessible snapshot reports exact UTF-16 text and selection across emoji" {
+    let ed = Editor.from_str("Hội An 📝\nLine 2")
+    let start = "Hội An ".len()
+    let end = start + "📝".len()
+    ed.set_selections(SelectionSet.single(Selection.new(start, end)))?
+    let snap = ed.accessible_snapshot()?
+    assert snap.line_count == 2u64
+    assert snap.sel_start_u16 == 7u32 // "Hội An " = 7 UTF-16 units
+    assert snap.sel_end_u16 == 9u32   // "📝" = 2 UTF-16 units (surrogate pair)
+    assert snap.caret_line == 0u64
+    assert snap.caret_col_u16 == 9u32
+    assert utf16_to_str(snap.text_utf16)? == "Hội An 📝\nLine 2"
+}

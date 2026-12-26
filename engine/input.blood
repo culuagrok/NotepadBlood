@@ -1,0 +1,246 @@
+namespace engine
+
+/// High-level editing commands translated from keyboard, mouse, clipboard, and IME events.
+pub enum InputCommand {
+    Move { motion: CursorMotion, extend: bool }
+    InsertText { text: str }
+    InsertNewline
+    Backspace
+    DeleteForward
+    DeleteWordBackward
+    DeleteWordForward
+    SelectAll
+    CollapseSelections
+    SetCaret { offset: u64 }
+    ExtendTo { offset: u64 }
+    AddCaret { offset: u64 }
+    SelectWordAt { offset: u64 }
+    SelectLineAt { line: u64 }
+    Copy
+    Cut
+    Paste { text: str }
+    Undo
+    Redo
+    ImeStart
+    ImeUpdate { text: str, cursor_rel_bytes: u64 }
+    ImeCommit { text: str }
+    ImeCancel
+}
+
+/// Result of dispatching an `InputCommand` on an `Editor`.
+@derive(Eq, Show)
+pub struct InputOutcome {
+    pub text_changed: bool
+    pub selection_changed: bool
+    pub clipboard_write: Option<str>
+}
+
+/// Read all selected text (joined by `\n` for multiple selections). Returns empty string
+/// when all selections are carets.
+pub fn Editor.selected_text(e: Editor) -> str fails { EditError } {
+    let raw = e.selections().selections()
+    let has_any = for i in 0u64..raw.len() {
+        if !raw[i].is_empty() { break true }
+    } else {
+        false
+    }
+    if !has_any { return "" }
+    let out = ""
+    let first = true
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        if !first { out.push("\n") }
+        first = false
+        let piece = try { e.buffer().slice(sel.start(), sel.end())? } catch { err => fail EditError.Buffer { err: err } }
+        out.push(piece)
+    }
+    out
+}
+
+/// Copy selected text (returns `.None` if no non-empty selection exists).
+pub fn Editor.copy_text(e: Editor) -> Option<str> fails { EditError } {
+    let text = e.selected_text()?
+    if text.is_empty() { .None } else { .Some(move text) }
+}
+
+/// Cut selected text (deletes non-empty selections in one undoable step and returns the cut text).
+pub fn Editor.cut_text(mut e: Editor) -> Option<str> fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let text = e.selected_text()?
+    if text.is_empty() { return .None }
+    let raw = e.selections().selections()
+    let edits = Vec.with_capacity<EditSpec>(raw.len())
+    for i in 0u64..raw.len() {
+        let sel = raw[i]
+        if !sel.is_empty() {
+            edits.push(EditSpec.delete(sel.start(), sel.end()))
+        }
+    }
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+    .Some(move text)
+}
+
+/// Paste clipboard text: if multiple cursors are active and the clipboard has the exact same
+/// number of lines as cursors, distribute one line per cursor; otherwise insert full text at all cursors.
+pub fn Editor.paste_text(mut e: Editor, text: str) fails { EditError } {
+    if e.is_composing() { e.ime_cancel()? }
+    let norm = normalize_lf(text.clone())
+    let n_sels = e.selections().len()
+    e.break_undo_group()
+    if n_sels > 1u64 {
+        let parts = std.text.split(norm, "\n")
+        if parts.len() == n_sels {
+            e.insert_texts(parts.view_of())?
+            e.break_undo_group()
+            return
+        }
+    }
+    e.insert_text(norm)?
+    e.break_undo_group()
+}
+
+/// Dispatch any keyboard, mouse, clipboard, or IME command onto `Editor`.
+pub fn Editor.dispatch(mut e: Editor, move cmd: InputCommand) -> InputOutcome fails { EditError } {
+    let rev_before = e.revision()
+    let sel_before = e.selections().to_owned()
+
+    match move cmd {
+        .ImeStart => {
+            e.ime_start()?
+        }
+        .ImeUpdate { text, cursor_rel_bytes } => {
+            e.ime_update(text, cursor_rel_bytes)?
+        }
+        .ImeCommit { text } => {
+            e.ime_commit(text)?
+        }
+        .ImeCancel => {
+            e.ime_cancel()?
+        }
+        .Move { motion, extend } => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.move_cursors(motion, extend)?
+        }
+        .InsertText { text } => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.insert_text(text)?
+        }
+        .InsertNewline => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.insert_newline()?
+        }
+        .Backspace => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.backspace()?
+        }
+        .DeleteForward => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.delete_forward()?
+        }
+        .DeleteWordBackward => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.delete_word_backward()?
+        }
+        .DeleteWordForward => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.delete_word_forward()?
+        }
+        .SelectAll => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.select_all()
+        }
+        .CollapseSelections => {
+            if e.is_composing() { e.ime_cancel()? }
+            e.collapse_selections()
+        }
+        .SetCaret { offset } => {
+            if e.is_composing() { e.ime_cancel()? }
+            let snapped = snap_to_grapheme_boundary(e.buffer(), offset)
+            e.set_caret(snapped)?
+        }
+        .ExtendTo { offset } => {
+            if e.is_composing() { e.ime_cancel()? }
+            let snapped = snap_to_grapheme_boundary(e.buffer(), offset)
+            let prim = e.primary_selection()
+            e.set_selections(SelectionSet.single(Selection.new(prim.anchor, snapped)))?
+        }
+        .AddCaret { offset } => {
+            if e.is_composing() { e.ime_cancel()? }
+            let snapped = snap_to_grapheme_boundary(e.buffer(), offset)
+            e.add_caret(snapped)?
+        }
+        .SelectWordAt { offset } => {
+            if e.is_composing() { e.ime_cancel()? }
+            let snapped = snap_to_grapheme_boundary(e.buffer(), offset)
+            let r = try { word_range_at(e.buffer(), snapped)? } catch { err => fail EditError.Buffer { err: err } }
+            e.set_selections(SelectionSet.single(Selection.new(r.start.value, r.end.value)))?
+        }
+        .SelectLineAt { line } => {
+            if e.is_composing() { e.ime_cancel()? }
+            let r = try { e.buffer().line_full_byte_range(line)? } catch { err => fail EditError.Buffer { err: err } }
+            e.set_selections(SelectionSet.single(Selection.new(r.start.value, r.end.value)))?
+        }
+        .Copy => {
+            let clip = e.copy_text()?
+            return InputOutcome { text_changed: false, selection_changed: false, clipboard_write: move clip }
+        }
+        .Cut => {
+            let clip = e.cut_text()?
+            return InputOutcome {
+                text_changed: e.revision() != rev_before,
+                selection_changed: e.selections() != sel_before,
+                clipboard_write: move clip,
+            }
+        }
+        .Paste { text } => {
+            e.paste_text(text)?
+        }
+        .Undo => {
+            let _ = e.undo()?
+        }
+        .Redo => {
+            let _ = e.redo()?
+        }
+    }
+
+    InputOutcome {
+        text_changed: e.revision() != rev_before,
+        selection_changed: e.selections() != sel_before,
+        clipboard_write: .None,
+    }
+}
+
+/// Accessible snapshot for screen readers (Windows UI Automation).
+pub struct AccessibleSnapshot {
+    pub text_utf16: Vec<u16>
+    pub sel_start_u16: u32
+    pub sel_end_u16: u32
+    pub caret_line: u64
+    pub caret_col_u16: u32
+    pub line_count: u64
+}
+
+/// Build a consistent UTF-16 accessible text + selection snapshot from `Editor`.
+pub fn Editor.accessible_snapshot(e: Editor) -> AccessibleSnapshot fails { EditError } {
+    let text = e.text()
+    let u16_text = slice_to_utf16(text)
+    let prim = e.primary_selection()
+    let s_u16 = try { utf8_byte_to_utf16(text, prim.start())? } catch { err => fail EditError.Buffer { err: err } }
+    let e_u16 = try { utf8_byte_to_utf16(text, prim.end())? } catch { err => fail EditError.Buffer { err: err } }
+    let caret_pos = try { e.buffer().byte_to_utf16_pos(ByteOffset.new(prim.head))? } catch { err => fail EditError.Buffer { err: err } }
+    AccessibleSnapshot {
+        text_utf16: u16_text,
+        sel_start_u16: s_u16.value.to_u32(),
+        sel_end_u16: e_u16.value.to_u32(),
+        caret_line: caret_pos.line,
+        caret_col_u16: caret_pos.col_utf16.to_u32(),
+        line_count: e.line_count(),
+    }
+}

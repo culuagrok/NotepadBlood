@@ -112,6 +112,94 @@ uint32_t np_vp_line_visual_rows(NpViewport *vp, uint64_t line_index);
 float np_vp_line_height_dip(NpViewport *vp, uint64_t line_index);
 void np_vp_metrics(const NpViewport *vp, NpViewportMetrics *out);
 
+// ---------------------------------------------------------------------------
+// Phase 4: Keyboard, Mouse, Clipboard, IME Composition, and UI Automation
+// ---------------------------------------------------------------------------
+
+enum NpInputKind {
+    NP_IN_NONE           = 0,
+    NP_IN_KEY_MOTION     = 1,
+    NP_IN_TEXT           = 2,
+    NP_IN_BACKSPACE      = 3,
+    NP_IN_DELETE         = 4,
+    NP_IN_WORD_BACKSPACE = 5,
+    NP_IN_WORD_DELETE    = 6,
+    NP_IN_ENTER          = 7,
+    NP_IN_TAB            = 8,
+    NP_IN_ESCAPE         = 9,
+    NP_IN_UNDO           = 10,
+    NP_IN_REDO           = 11,
+    NP_IN_CUT            = 12,
+    NP_IN_COPY           = 13,
+    NP_IN_PASTE          = 14,
+    NP_IN_SELECT_ALL     = 15,
+    NP_IN_MOUSE_DOWN     = 16,
+    NP_IN_MOUSE_DRAG     = 17,
+    NP_IN_IME_START      = 18,
+    NP_IN_IME_UPDATE     = 19,
+    NP_IN_IME_COMMIT     = 20,
+    NP_IN_IME_CANCEL     = 21
+};
+
+enum NpMotionKind {
+    NP_MOTION_LEFT       = 0,
+    NP_MOTION_RIGHT      = 1,
+    NP_MOTION_WORD_LEFT  = 2,
+    NP_MOTION_WORD_RIGHT = 3,
+    NP_MOTION_UP         = 4,
+    NP_MOTION_DOWN       = 5,
+    NP_MOTION_LINE_START = 6,
+    NP_MOTION_LINE_END   = 7,
+    NP_MOTION_DOC_START  = 8,
+    NP_MOTION_DOC_END    = 9,
+    NP_MOTION_PAGE_UP    = 10,
+    NP_MOTION_PAGE_DOWN  = 11
+};
+
+enum NpInputModifiers {
+    NP_MOD_SHIFT = 1,
+    NP_MOD_CTRL  = 2,
+    NP_MOD_ALT   = 4
+};
+
+typedef struct NpInputEvent {
+    uint32_t kind;
+    uint32_t motion;
+    uint32_t modifiers;
+    uint32_t click_count;
+    uint64_t line_index;
+    uint32_t col_u16;
+    uint32_t cursor_u16;
+    uint32_t text_len;
+    wchar_t text[256];
+} NpInputEvent;
+
+typedef void (*NpInputCallback)(void *user, const NpInputEvent *ev);
+
+void np_vp_set_input_callback(NpViewport *vp, NpInputCallback cb, void *user);
+int np_vp_poll_input(NpViewport *vp, NpInputEvent *out);
+void np_vp_clear_input(NpViewport *vp);
+
+// Active IME composition underline span (pass len_u16 == 0 to clear).
+void np_vp_set_composition(NpViewport *vp, uint64_t line_index, uint32_t start_u16, uint32_t len_u16);
+
+// Active caret location (used to position IME candidate windows).
+void np_vp_set_active_caret(NpViewport *vp, uint64_t line_index, uint32_t col_u16);
+
+// Accessible text & selection state exposed to Windows UI Automation screen readers.
+void np_vp_set_accessible_state(NpViewport *vp, const wchar_t *name,
+                                const wchar_t *text, uint32_t text_len,
+                                uint32_t sel_start_u16, uint32_t sel_end_u16,
+                                int read_only);
+
+// Retrieve the viewport's UI Automation provider (AddRef'd IRawElementProviderSimple*).
+void *np_vp_get_uia_provider(NpViewport *vp);
+
+// Win32 Unicode clipboard helpers.
+int np_clipboard_set_utf16(HWND owner, const wchar_t *text, uint32_t len);
+// Returns number of UTF-16 code units needed (excluding NUL); writes into `buf` when `buf && cap > 0`.
+uint32_t np_clipboard_get_utf16(HWND owner, wchar_t *buf, uint32_t cap);
+
 #ifdef __cplusplus
 }
 #endif

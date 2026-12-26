@@ -2,6 +2,11 @@
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <windowsx.h>
+#include <objbase.h>
+#include <oleauto.h>
+#include <imm.h>
+#include <uiautomation.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include <math.h>
@@ -18,7 +23,10 @@
 
 static const wchar_t VP_CLASS_NAME[] = L"NotepadBlood.Viewport";
 static const uint32_t VP_CACHE_CAP = 256;
+static const uint32_t VP_INPUT_QUEUE_CAP = 128;
 static const float VP_NOWRAP_WIDTH = 1000000.0f;
+
+class VpUiaProvider;
 
 typedef struct VpPalette {
     D2D1_COLOR_F page;
@@ -172,7 +180,92 @@ struct NpViewport {
     uint64_t cache_clock;
     uint64_t cache_hits;
     uint64_t cache_misses;
+
+    // Phase 4: input queue, mouse tracking, IME composition, and UI Automation state.
+    NpInputCallback input_cb;
+    void *input_user;
+    NpInputEvent input_q[VP_INPUT_QUEUE_CAP];
+    uint32_t input_head;
+    uint32_t input_count;
+
+    wchar_t pending_high_surrogate;
+    int mouse_dragging;
+    DWORD last_click_tick;
+    POINT last_click_pt;
+    uint32_t click_streak;
+
+    int ime_composing;
+    uint64_t comp_line_index;
+    uint32_t comp_start_u16;
+    uint32_t comp_len_u16;
+    uint64_t active_caret_line;
+    uint32_t active_caret_col_u16;
+
+    wchar_t acc_name[256];
+    wchar_t *acc_text;
+    uint32_t acc_text_len;
+    uint32_t acc_sel_start;
+    uint32_t acc_sel_end;
+    int acc_read_only;
+    VpUiaProvider *uia;
 };
+
+static void vp_emit_input(NpViewport *vp, const NpInputEvent *ev) {
+    if (!vp || !ev) return;
+    if (vp->input_cb) {
+        vp->input_cb(vp->input_user, ev);
+        return;
+    }
+    if (vp->input_count == VP_INPUT_QUEUE_CAP) {
+        vp->input_head = (vp->input_head + 1) % VP_INPUT_QUEUE_CAP;
+        vp->input_count--;
+    }
+    uint32_t slot = (vp->input_head + vp->input_count) % VP_INPUT_QUEUE_CAP;
+    vp->input_q[slot] = *ev;
+    vp->input_count++;
+}
+
+static uint32_t vp_current_modifiers(void) {
+    uint32_t mods = 0;
+    if (GetKeyState(VK_SHIFT) & 0x8000) mods |= NP_MOD_SHIFT;
+    if (GetKeyState(VK_CONTROL) & 0x8000) mods |= NP_MOD_CTRL;
+    if (GetKeyState(VK_MENU) & 0x8000) mods |= NP_MOD_ALT;
+    return mods;
+}
+
+static void vp_update_ime_window(NpViewport *vp) {
+    if (!vp || !vp->hwnd) return;
+    HIMC himc = ImmGetContext(vp->hwnd);
+    if (!himc) return;
+
+    NpCaretRect cr;
+    if (np_vp_caret_rect(vp, vp->active_caret_line, vp->active_caret_col_u16, &cr) && cr.valid) {
+        float scale = (vp->dpi >= 48 ? (float)vp->dpi : 96.0f) / 96.0f;
+        LONG px = (LONG)(cr.x_dip * scale + 0.5f);
+        LONG py = (LONG)(cr.y_dip * scale + 0.5f);
+        LONG ph = (LONG)(cr.height_dip * scale + 0.5f);
+
+        COMPOSITIONFORM cf;
+        memset(&cf, 0, sizeof(cf));
+        cf.dwStyle = CFS_POINT;
+        cf.ptCurrentPos.x = px;
+        cf.ptCurrentPos.y = py;
+        ImmSetCompositionWindow(himc, &cf);
+
+        CANDIDATEFORM cand;
+        memset(&cand, 0, sizeof(cand));
+        cand.dwIndex = 0;
+        cand.dwStyle = CFS_EXCLUDE;
+        cand.ptCurrentPos.x = px;
+        cand.ptCurrentPos.y = py + ph;
+        cand.rcArea.left = px;
+        cand.rcArea.top = py;
+        cand.rcArea.right = px + 2;
+        cand.rcArea.bottom = py + ph;
+        ImmSetCandidateWindow(himc, &cand);
+    }
+    ImmReleaseContext(vp->hwnd, himc);
+}
 
 static void release_brushes(BrushSet *bs) {
     for (int i = 0; i < NP_STYLE_COUNT; ++i) {
@@ -520,6 +613,27 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
         rt->DrawTextLayout(pt, layout, bs->styles[NP_STYLE_PLAIN], D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
         clear_line_brushes(layout, al->text_len);
 
+        // 2b. Active IME composition underline beneath preedit text.
+        if (vp->comp_len_u16 > 0 && al->line_index == vp->comp_line_index && vp->comp_start_u16 < al->text_len) {
+            uint32_t c_len = vp->comp_len_u16;
+            if (c_len > al->text_len - vp->comp_start_u16) c_len = al->text_len - vp->comp_start_u16;
+            UINT32 needed = 0;
+            layout->HitTestTextRange(vp->comp_start_u16, c_len, origin_x, draw_y, NULL, 0, &needed);
+            if (needed > 0) {
+                DWRITE_HIT_TEST_METRICS stack_m[8];
+                DWRITE_HIT_TEST_METRICS *hm = stack_m;
+                if (needed > 8) hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
+                if (hm && SUCCEEDED(layout->HitTestTextRange(vp->comp_start_u16, c_len, origin_x, draw_y, hm, needed, &needed))) {
+                    for (UINT32 k = 0; k < needed; ++k) {
+                        float y_u = hm[k].top + hm[k].height - 1.5f;
+                        D2D1_RECT_F ur = D2D1::RectF(hm[k].left, y_u, hm[k].left + hm[k].width, y_u + 1.5f);
+                        rt->FillRectangle(ur, bs->styles[NP_STYLE_KEYWORD]);
+                    }
+                }
+                if (hm != stack_m) free(hm);
+            }
+        }
+
         // 3. Caret beam using identical HitTestTextPosition measurements.
         if (al->caret_u16 >= 0) {
             uint32_t pos = (uint32_t)al->caret_u16;
@@ -593,6 +707,52 @@ static int ensure_dc_target(NpViewport *vp) {
     return ensure_brushes(vp->dc_rt, &vp->dc_brushes, vp->dark_theme);
 }
 
+// Forward declarations for UI Automation provider teardown/lookup.
+static IRawElementProviderSimple *vp_ensure_uia(NpViewport *vp);
+static void vp_disconnect_uia(NpViewport *vp);
+
+static void vp_handle_mouse_click(NpViewport *vp, HWND hwnd, LPARAM lp, int is_dblclk) {
+    SetFocus(hwnd);
+    int x_px = GET_X_LPARAM(lp);
+    int y_px = GET_Y_LPARAM(lp);
+    float scale = 96.0f / (vp->dpi >= 48 ? (float)vp->dpi : 96.0f);
+    float x_dip = (float)x_px * scale;
+    float y_dip = (float)y_px * scale;
+
+    DWORD now = GetTickCount();
+    int dx = abs(x_px - vp->last_click_pt.x);
+    int dy = abs(y_px - vp->last_click_pt.y);
+    int near_prev = (now - vp->last_click_tick) <= GetDoubleClickTime() &&
+                    dx <= GetSystemMetrics(SM_CXDOUBLECLK) &&
+                    dy <= GetSystemMetrics(SM_CYDOUBLECLK);
+    if (is_dblclk) {
+        vp->click_streak = 2;
+    } else if (near_prev && vp->click_streak == 2) {
+        vp->click_streak = 3;
+    } else {
+        vp->click_streak = 1;
+    }
+    vp->last_click_tick = now;
+    vp->last_click_pt.x = x_px;
+    vp->last_click_pt.y = y_px;
+
+    NpHitTest ht;
+    if (np_vp_hit_test(vp, x_dip, y_dip, &ht)) {
+        NpInputEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = NP_IN_MOUSE_DOWN;
+        ev.modifiers = vp_current_modifiers();
+        ev.click_count = vp->click_streak;
+        ev.line_index = ht.line_index;
+        ev.col_u16 = ht.col_u16;
+        vp_emit_input(vp, &ev);
+    }
+    if (vp->click_streak == 1) {
+        vp->mouse_dragging = 1;
+        SetCapture(hwnd);
+    }
+}
+
 static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     NpViewport *vp = (NpViewport *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     switch (msg) {
@@ -603,6 +763,209 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND:
         return 1;
+    case WM_GETDLGCODE:
+        return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTTAB;
+    case WM_GETOBJECT:
+        if (vp && (LONG)lp == UiaRootObjectId) {
+            IRawElementProviderSimple *prov = vp_ensure_uia(vp);
+            if (prov) {
+                return UiaReturnRawElementProvider(hwnd, wp, lp, prov);
+            }
+        }
+        break;
+    case WM_KEYDOWN:
+        if (vp) {
+            uint32_t mods = vp_current_modifiers();
+            int ctrl = (mods & NP_MOD_CTRL) != 0;
+            int alt = (mods & NP_MOD_ALT) != 0;
+            NpInputEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.modifiers = mods;
+
+            if (ctrl && !alt) {
+                switch (wp) {
+                case 'Z': ev.kind = (mods & NP_MOD_SHIFT) ? NP_IN_REDO : NP_IN_UNDO; vp_emit_input(vp, &ev); return 0;
+                case 'Y': ev.kind = NP_IN_REDO; vp_emit_input(vp, &ev); return 0;
+                case 'X': ev.kind = NP_IN_CUT; vp_emit_input(vp, &ev); return 0;
+                case 'C': ev.kind = NP_IN_COPY; vp_emit_input(vp, &ev); return 0;
+                case 'V': ev.kind = NP_IN_PASTE; vp_emit_input(vp, &ev); return 0;
+                case 'A': ev.kind = NP_IN_SELECT_ALL; vp_emit_input(vp, &ev); return 0;
+                default: break;
+                }
+            }
+            switch (wp) {
+            case VK_LEFT:   ev.kind = NP_IN_KEY_MOTION; ev.motion = ctrl ? NP_MOTION_WORD_LEFT : NP_MOTION_LEFT; vp_emit_input(vp, &ev); return 0;
+            case VK_RIGHT:  ev.kind = NP_IN_KEY_MOTION; ev.motion = ctrl ? NP_MOTION_WORD_RIGHT : NP_MOTION_RIGHT; vp_emit_input(vp, &ev); return 0;
+            case VK_UP:     ev.kind = NP_IN_KEY_MOTION; ev.motion = NP_MOTION_UP; vp_emit_input(vp, &ev); return 0;
+            case VK_DOWN:   ev.kind = NP_IN_KEY_MOTION; ev.motion = NP_MOTION_DOWN; vp_emit_input(vp, &ev); return 0;
+            case VK_HOME:   ev.kind = NP_IN_KEY_MOTION; ev.motion = ctrl ? NP_MOTION_DOC_START : NP_MOTION_LINE_START; vp_emit_input(vp, &ev); return 0;
+            case VK_END:    ev.kind = NP_IN_KEY_MOTION; ev.motion = ctrl ? NP_MOTION_DOC_END : NP_MOTION_LINE_END; vp_emit_input(vp, &ev); return 0;
+            case VK_PRIOR:  ev.kind = NP_IN_KEY_MOTION; ev.motion = NP_MOTION_PAGE_UP; vp_emit_input(vp, &ev); return 0;
+            case VK_NEXT:   ev.kind = NP_IN_KEY_MOTION; ev.motion = NP_MOTION_PAGE_DOWN; vp_emit_input(vp, &ev); return 0;
+            case VK_BACK:   ev.kind = ctrl ? NP_IN_WORD_BACKSPACE : NP_IN_BACKSPACE; vp_emit_input(vp, &ev); return 0;
+            case VK_DELETE: ev.kind = ctrl ? NP_IN_WORD_DELETE : NP_IN_DELETE; vp_emit_input(vp, &ev); return 0;
+            case VK_RETURN: ev.kind = NP_IN_ENTER; vp_emit_input(vp, &ev); return 0;
+            case VK_TAB:    ev.kind = NP_IN_TAB; vp_emit_input(vp, &ev); return 0;
+            case VK_ESCAPE: ev.kind = NP_IN_ESCAPE; vp_emit_input(vp, &ev); return 0;
+            default: break;
+            }
+        }
+        break;
+    case WM_CHAR:
+        if (vp) {
+            wchar_t ch = (wchar_t)wp;
+            if (ch < 0x20 || ch == 0x7F) {
+                vp->pending_high_surrogate = 0;
+                return 0;
+            }
+            if (ch >= 0xD800 && ch <= 0xDBFF) {
+                vp->pending_high_surrogate = ch;
+                return 0;
+            }
+            NpInputEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = NP_IN_TEXT;
+            ev.modifiers = vp_current_modifiers();
+            if (ch >= 0xDC00 && ch <= 0xDFFF) {
+                if (vp->pending_high_surrogate) {
+                    ev.text[0] = vp->pending_high_surrogate;
+                    ev.text[1] = ch;
+                    ev.text_len = 2;
+                    vp->pending_high_surrogate = 0;
+                    vp_emit_input(vp, &ev);
+                }
+                return 0;
+            }
+            vp->pending_high_surrogate = 0;
+            ev.text[0] = ch;
+            ev.text_len = 1;
+            vp_emit_input(vp, &ev);
+            return 0;
+        }
+        return 0;
+    case WM_UNICHAR:
+        if (wp == UNICODE_NOCHAR) return TRUE;
+        if (vp && wp >= 0x20 && wp != 0x7F && wp <= 0x10FFFF) {
+            NpInputEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = NP_IN_TEXT;
+            if (wp <= 0xFFFF) {
+                ev.text[0] = (wchar_t)wp;
+                ev.text_len = 1;
+            } else {
+                uint32_t u = (uint32_t)(wp - 0x10000);
+                ev.text[0] = (wchar_t)(0xD800 + (u >> 10));
+                ev.text[1] = (wchar_t)(0xDC00 + (u & 0x3FF));
+                ev.text_len = 2;
+            }
+            vp_emit_input(vp, &ev);
+        }
+        return 0;
+    case WM_LBUTTONDOWN:
+        if (vp) vp_handle_mouse_click(vp, hwnd, lp, 0);
+        return 0;
+    case WM_LBUTTONDBLCLK:
+        if (vp) vp_handle_mouse_click(vp, hwnd, lp, 1);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (vp && vp->mouse_dragging) {
+            int x_px = GET_X_LPARAM(lp);
+            int y_px = GET_Y_LPARAM(lp);
+            float scale = 96.0f / (vp->dpi >= 48 ? (float)vp->dpi : 96.0f);
+            NpHitTest ht;
+            if (np_vp_hit_test(vp, (float)x_px * scale, (float)y_px * scale, &ht)) {
+                NpInputEvent ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.kind = NP_IN_MOUSE_DRAG;
+                ev.modifiers = vp_current_modifiers();
+                ev.line_index = ht.line_index;
+                ev.col_u16 = ht.col_u16;
+                vp_emit_input(vp, &ev);
+            }
+        }
+        return 0;
+    case WM_LBUTTONUP:
+        if (vp && vp->mouse_dragging) {
+            vp->mouse_dragging = 0;
+            ReleaseCapture();
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (vp) vp->mouse_dragging = 0;
+        return 0;
+    case WM_IME_STARTCOMPOSITION:
+        if (vp) {
+            vp->ime_composing = 1;
+            vp_update_ime_window(vp);
+            NpInputEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = NP_IN_IME_START;
+            vp_emit_input(vp, &ev);
+            return 0;
+        }
+        break;
+    case WM_IME_COMPOSITION:
+        if (vp) {
+            HIMC himc = ImmGetContext(hwnd);
+            if (himc) {
+                if (lp == 0) {
+                    vp->ime_composing = 0;
+                    NpInputEvent ev;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.kind = NP_IN_IME_CANCEL;
+                    vp_emit_input(vp, &ev);
+                }
+                if (lp & GCS_RESULTSTR) {
+                    LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0);
+                    NpInputEvent ev;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.kind = NP_IN_IME_COMMIT;
+                    if (bytes > 0) {
+                        uint32_t units = (uint32_t)(bytes / (LONG)sizeof(wchar_t));
+                        if (units >= 255) units = 255;
+                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, ev.text, units * (LONG)sizeof(wchar_t));
+                        ev.text[units] = 0;
+                        ev.text_len = units;
+                    }
+                    vp->ime_composing = 0;
+                    vp_emit_input(vp, &ev);
+                }
+                if (lp & GCS_COMPSTR) {
+                    LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0);
+                    NpInputEvent ev;
+                    memset(&ev, 0, sizeof(ev));
+                    ev.kind = NP_IN_IME_UPDATE;
+                    if (bytes > 0) {
+                        uint32_t units = (uint32_t)(bytes / (LONG)sizeof(wchar_t));
+                        if (units >= 255) units = 255;
+                        ImmGetCompositionStringW(himc, GCS_COMPSTR, ev.text, units * (LONG)sizeof(wchar_t));
+                        ev.text[units] = 0;
+                        ev.text_len = units;
+                    }
+                    LONG cur = ImmGetCompositionStringW(himc, GCS_CURSORPOS, NULL, 0);
+                    ev.cursor_u16 = cur >= 0 ? (uint32_t)cur : ev.text_len;
+                    if (ev.cursor_u16 > ev.text_len) ev.cursor_u16 = ev.text_len;
+                    vp->ime_composing = 1;
+                    vp_emit_input(vp, &ev);
+                    vp_update_ime_window(vp);
+                }
+                ImmReleaseContext(hwnd, himc);
+            }
+            return 0;
+        }
+        break;
+    case WM_IME_ENDCOMPOSITION:
+        if (vp) {
+            if (vp->ime_composing) {
+                vp->ime_composing = 0;
+                NpInputEvent ev;
+                memset(&ev, 0, sizeof(ev));
+                ev.kind = NP_IN_IME_CANCEL;
+                vp_emit_input(vp, &ev);
+            }
+            return 0;
+        }
+        break;
     case WM_SIZE:
         if (vp) {
             uint32_t w = LOWORD(lp), h = HIWORD(lp);
@@ -703,6 +1066,7 @@ NpViewport *np_vp_create(int software_only) {
     vp->padding_y_dip = 6.0f;
     vp->width_px = 800;
     vp->height_px = 600;
+    wcsncpy_s(vp->acc_name, 256, L"Text Editor", _TRUNCATE);
 
     if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &vp->d2d)) || !vp->d2d) {
         free(vp);
@@ -723,10 +1087,13 @@ NpViewport *np_vp_create(int software_only) {
 
 void np_vp_destroy(NpViewport *vp) {
     if (!vp) return;
+    vp_disconnect_uia(vp);
     if (vp->hwnd) {
         DestroyWindow(vp->hwnd);
         vp->hwnd = NULL;
     }
+    free(vp->acc_text);
+    vp->acc_text = NULL;
     free_active_lines(vp);
     clear_layout_cache(vp);
     discard_hwnd_target(vp);
@@ -743,6 +1110,7 @@ HWND np_vp_create_window(NpViewport *vp, HWND parent, int x, int y, int w, int h
     HINSTANCE inst = GetModuleHandleW(NULL);
     WNDCLASSW wc;
     memset(&wc, 0, sizeof(wc));
+    wc.style = CS_DBLCLKS;
     wc.lpfnWndProc = vp_wnd_proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursorW(NULL, IDC_IBEAM);
@@ -1286,6 +1654,565 @@ void np_vp_query_stats(uint64_t handle, uint64_t *out_u64, size_t len) {
     out_u64[1] = m.cache_hits;
     out_u64[2] = m.cache_misses;
     out_u64[3] = (uint64_t)m.using_software;
+}
+
+} // extern "C"
+
+// ---------------------------------------------------------------------------
+// Phase 4: Windows UI Automation Provider (IRawElementProviderSimple + IValueProvider + ITextProvider)
+// ---------------------------------------------------------------------------
+
+class VpUiaTextRange : public ITextRangeProvider {
+    LONG refs_;
+    NpViewport *vp_;
+    VpUiaProvider *owner_;
+    uint32_t start_;
+    uint32_t end_;
+
+public:
+    static void *operator new(size_t n) { return malloc(n); }
+    static void operator delete(void *p) { free(p); }
+
+    VpUiaTextRange(NpViewport *vp, VpUiaProvider *owner, uint32_t s, uint32_t e);
+    ~VpUiaTextRange();
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_ITextRangeProvider)) {
+            *ppv = static_cast<ITextRangeProvider *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = NULL;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&refs_);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    HRESULT STDMETHODCALLTYPE Clone(ITextRangeProvider **out) override {
+        if (!out) return E_POINTER;
+        *out = new VpUiaTextRange(vp_, owner_, start_, end_);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT STDMETHODCALLTYPE Compare(ITextRangeProvider *other, BOOL *ret) override {
+        if (!ret) return E_POINTER;
+        VpUiaTextRange *o = static_cast<VpUiaTextRange *>(other);
+        *ret = (o && o->vp_ == vp_ && o->start_ == start_ && o->end_ == end_) ? TRUE : FALSE;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE CompareEndpoints(TextPatternRangeEndpoint ep, ITextRangeProvider *target,
+                                               TextPatternRangeEndpoint target_ep, int *ret) override {
+        if (!ret || !target) return E_POINTER;
+        VpUiaTextRange *o = static_cast<VpUiaTextRange *>(target);
+        uint32_t a = (ep == TextPatternRangeEndpoint_Start) ? start_ : end_;
+        uint32_t b = (target_ep == TextPatternRangeEndpoint_Start) ? o->start_ : o->end_;
+        *ret = (a < b) ? -1 : (a > b ? 1 : 0);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE ExpandToEnclosingUnit(TextUnit unit) override {
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        uint32_t len = vp_->acc_text_len;
+        if (start_ > len) start_ = len;
+        if (end_ > len) end_ = len;
+        if (unit == TextUnit_Document) {
+            start_ = 0;
+            end_ = len;
+            return S_OK;
+        }
+        if (unit == TextUnit_Line || unit == TextUnit_Paragraph) {
+            const wchar_t *t = vp_->acc_text ? vp_->acc_text : L"";
+            uint32_t s = start_;
+            while (s > 0 && t[s - 1] != L'\n') s--;
+            uint32_t e = start_;
+            while (e < len && t[e] != L'\n') e++;
+            if (e < len && t[e] == L'\n') e++;
+            start_ = s;
+            end_ = e;
+            return S_OK;
+        }
+        if (unit == TextUnit_Character) {
+            if (start_ < len) {
+                const wchar_t *t = vp_->acc_text;
+                uint32_t step = 1;
+                if (t && start_ + 1 < len && t[start_] >= 0xD800 && t[start_] <= 0xDBFF &&
+                    t[start_ + 1] >= 0xDC00 && t[start_ + 1] <= 0xDFFF) {
+                    step = 2;
+                }
+                end_ = start_ + step;
+            } else {
+                end_ = start_;
+            }
+            return S_OK;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE FindAttribute(TEXTATTRIBUTEID, VARIANT, BOOL, ITextRangeProvider **out) override {
+        if (out) *out = NULL;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE FindText(BSTR, BOOL, BOOL, ITextRangeProvider **out) override {
+        if (out) *out = NULL;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetAttributeValue(TEXTATTRIBUTEID, VARIANT *out) override {
+        if (!out) return E_POINTER;
+        VariantInit(out);
+        out->vt = VT_UNKNOWN;
+        out->punkVal = NULL;
+        return UiaGetReservedNotSupportedValue(&out->punkVal);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetBoundingRectangles(SAFEARRAY **out) override {
+        if (!out) return E_POINTER;
+        *out = NULL;
+        if (!vp_ || !vp_->hwnd) return UIA_E_ELEMENTNOTAVAILABLE;
+        RECT wr;
+        GetClientRect(vp_->hwnd, &wr);
+        POINT tl = { wr.left, wr.top };
+        ClientToScreen(vp_->hwnd, &tl);
+        double vals[4] = { (double)tl.x, (double)tl.y,
+                           (double)(wr.right - wr.left), (double)(wr.bottom - wr.top) };
+        SAFEARRAY *sa = SafeArrayCreateVector(VT_R8, 0, 4);
+        if (!sa) return E_OUTOFMEMORY;
+        double *dst = NULL;
+        if (SUCCEEDED(SafeArrayAccessData(sa, (void **)&dst))) {
+            memcpy(dst, vals, sizeof(vals));
+            SafeArrayUnaccessData(sa);
+        }
+        *out = sa;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetEnclosingElement(IRawElementProviderSimple **out) override;
+
+    HRESULT STDMETHODCALLTYPE GetText(int max_len, BSTR *out) override {
+        if (!out) return E_POINTER;
+        *out = NULL;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        uint32_t len = vp_->acc_text_len;
+        uint32_t s = start_ <= len ? start_ : len;
+        uint32_t e = end_ <= len ? end_ : len;
+        if (e < s) e = s;
+        uint32_t n = e - s;
+        if (max_len >= 0 && (uint32_t)max_len < n) n = (uint32_t)max_len;
+        *out = SysAllocStringLen(n > 0 && vp_->acc_text ? vp_->acc_text + s : L"", n);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+
+    HRESULT STDMETHODCALLTYPE Move(TextUnit unit, int count, int *moved) override {
+        if (moved) *moved = 0;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (unit == TextUnit_Character && count != 0) {
+            int64_t next = (int64_t)start_ + count;
+            if (next < 0) next = 0;
+            if (next > (int64_t)vp_->acc_text_len) next = (int64_t)vp_->acc_text_len;
+            int actual = (int)(next - (int64_t)start_);
+            start_ = (uint32_t)next;
+            end_ = start_;
+            if (moved) *moved = actual;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE MoveEndpointByUnit(TextPatternRangeEndpoint ep, TextUnit, int count, int *moved) override {
+        if (moved) *moved = 0;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        uint32_t &target = (ep == TextPatternRangeEndpoint_Start) ? start_ : end_;
+        int64_t next = (int64_t)target + count;
+        if (next < 0) next = 0;
+        if (next > (int64_t)vp_->acc_text_len) next = (int64_t)vp_->acc_text_len;
+        int actual = (int)(next - (int64_t)target);
+        target = (uint32_t)next;
+        if (start_ > end_) {
+            if (ep == TextPatternRangeEndpoint_Start) end_ = start_;
+            else start_ = end_;
+        }
+        if (moved) *moved = actual;
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE MoveEndpointByRange(TextPatternRangeEndpoint ep, ITextRangeProvider *target,
+                                                  TextPatternRangeEndpoint target_ep) override {
+        if (!target) return E_POINTER;
+        VpUiaTextRange *o = static_cast<VpUiaTextRange *>(target);
+        uint32_t val = (target_ep == TextPatternRangeEndpoint_Start) ? o->start_ : o->end_;
+        if (ep == TextPatternRangeEndpoint_Start) {
+            start_ = val;
+            if (end_ < start_) end_ = start_;
+        } else {
+            end_ = val;
+            if (start_ > end_) start_ = end_;
+        }
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Select() override {
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        vp_->acc_sel_start = start_;
+        vp_->acc_sel_end = end_;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE AddToSelection() override { return Select(); }
+    HRESULT STDMETHODCALLTYPE RemoveFromSelection() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ScrollIntoView(BOOL) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE GetChildren(SAFEARRAY **out) override {
+        if (!out) return E_POINTER;
+        *out = SafeArrayCreateVector(VT_UNKNOWN, 0, 0);
+        return *out ? S_OK : E_OUTOFMEMORY;
+    }
+};
+
+class VpUiaProvider : public IRawElementProviderSimple, public IValueProvider, public ITextProvider {
+    LONG refs_;
+    NpViewport *vp_;
+
+public:
+    static void *operator new(size_t n) { return malloc(n); }
+    static void operator delete(void *p) { free(p); }
+
+    explicit VpUiaProvider(NpViewport *vp) : refs_(1), vp_(vp) {}
+    void Detach() { vp_ = NULL; }
+    NpViewport *Viewport() const { return vp_; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+        if (!ppv) return E_POINTER;
+        if (IsEqualIID(riid, IID_IUnknown) || IsEqualIID(riid, IID_IRawElementProviderSimple)) {
+            *ppv = static_cast<IRawElementProviderSimple *>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, IID_IValueProvider)) {
+            *ppv = static_cast<IValueProvider *>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(riid, IID_ITextProvider)) {
+            *ppv = static_cast<ITextProvider *>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppv = NULL;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return (ULONG)InterlockedIncrement(&refs_); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG r = (ULONG)InterlockedDecrement(&refs_);
+        if (r == 0) delete this;
+        return r;
+    }
+
+    // IRawElementProviderSimple
+    HRESULT STDMETHODCALLTYPE get_ProviderOptions(ProviderOptions *ret) override {
+        if (!ret) return E_POINTER;
+        *ret = (ProviderOptions)(ProviderOptions_ServerSideProvider | ProviderOptions_UseComThreading);
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPatternProvider(PATTERNID pid, IUnknown **ret) override {
+        if (!ret) return E_POINTER;
+        *ret = NULL;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (pid == UIA_TextPatternId) {
+            *ret = static_cast<ITextProvider *>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (pid == UIA_ValuePatternId) {
+            *ret = static_cast<IValueProvider *>(this);
+            AddRef();
+            return S_OK;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetPropertyValue(PROPERTYID pid, VARIANT *ret) override {
+        if (!ret) return E_POINTER;
+        VariantInit(ret);
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        switch (pid) {
+        case UIA_ControlTypePropertyId:
+            ret->vt = VT_I4;
+            ret->lVal = UIA_DocumentControlTypeId;
+            return S_OK;
+        case UIA_NamePropertyId:
+            ret->vt = VT_BSTR;
+            ret->bstrVal = SysAllocString(vp_->acc_name[0] ? vp_->acc_name : L"Text Editor");
+            return ret->bstrVal ? S_OK : E_OUTOFMEMORY;
+        case UIA_IsKeyboardFocusablePropertyId:
+        case UIA_IsTextPatternAvailablePropertyId:
+        case UIA_IsValuePatternAvailablePropertyId:
+            ret->vt = VT_BOOL;
+            ret->boolVal = VARIANT_TRUE;
+            return S_OK;
+        default:
+            return S_OK;
+        }
+    }
+    HRESULT STDMETHODCALLTYPE get_HostRawElementProvider(IRawElementProviderSimple **ret) override {
+        if (!ret) return E_POINTER;
+        if (!vp_ || !vp_->hwnd) { *ret = NULL; return S_OK; }
+        return UiaHostProviderFromHwnd(vp_->hwnd, ret);
+    }
+
+    // IValueProvider
+    HRESULT STDMETHODCALLTYPE SetValue(LPCWSTR val) override {
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (vp_->acc_read_only) return E_ACCESSDENIED;
+        NpInputEvent ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.kind = NP_IN_SELECT_ALL;
+        vp_emit_input(vp_, &ev);
+        if (val && *val) {
+            memset(&ev, 0, sizeof(ev));
+            ev.kind = NP_IN_TEXT;
+            size_t len = wcslen(val);
+            if (len >= 255) len = 255;
+            memcpy(ev.text, val, len * sizeof(wchar_t));
+            ev.text[len] = 0;
+            ev.text_len = (uint32_t)len;
+            vp_emit_input(vp_, &ev);
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE get_Value(BSTR *ret) override {
+        if (!ret) return E_POINTER;
+        *ret = NULL;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        *ret = SysAllocStringLen(vp_->acc_text ? vp_->acc_text : L"", vp_->acc_text_len);
+        return *ret ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE get_IsReadOnly(BOOL *ret) override {
+        if (!ret) return E_POINTER;
+        *ret = (vp_ && vp_->acc_read_only) ? TRUE : FALSE;
+        return S_OK;
+    }
+
+    // ITextProvider
+    HRESULT STDMETHODCALLTYPE GetSelection(SAFEARRAY **ret) override {
+        if (!ret) return E_POINTER;
+        *ret = NULL;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        SAFEARRAY *sa = SafeArrayCreateVector(VT_UNKNOWN, 0, 1);
+        if (!sa) return E_OUTOFMEMORY;
+        VpUiaTextRange *r = new VpUiaTextRange(vp_, this, vp_->acc_sel_start, vp_->acc_sel_end);
+        if (!r) { SafeArrayDestroy(sa); return E_OUTOFMEMORY; }
+        LONG idx = 0;
+        SafeArrayPutElement(sa, &idx, static_cast<ITextRangeProvider *>(r));
+        r->Release();
+        *ret = sa;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE GetVisibleRanges(SAFEARRAY **ret) override {
+        if (!ret) return E_POINTER;
+        *ret = NULL;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        SAFEARRAY *sa = SafeArrayCreateVector(VT_UNKNOWN, 0, 1);
+        if (!sa) return E_OUTOFMEMORY;
+        VpUiaTextRange *r = new VpUiaTextRange(vp_, this, 0, vp_->acc_text_len);
+        if (!r) { SafeArrayDestroy(sa); return E_OUTOFMEMORY; }
+        LONG idx = 0;
+        SafeArrayPutElement(sa, &idx, static_cast<ITextRangeProvider *>(r));
+        r->Release();
+        *ret = sa;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE RangeFromChild(IRawElementProviderSimple *, ITextRangeProvider **ret) override {
+        if (ret) *ret = NULL;
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE RangeFromPoint(UiaPoint pt, ITextRangeProvider **ret) override {
+        if (!ret) return E_POINTER;
+        *ret = NULL;
+        if (!vp_ || !vp_->hwnd) return UIA_E_ELEMENTNOTAVAILABLE;
+        POINT c = { (LONG)pt.x, (LONG)pt.y };
+        ScreenToClient(vp_->hwnd, &c);
+        float scale = 96.0f / (vp_->dpi >= 48 ? (float)vp_->dpi : 96.0f);
+        NpHitTest ht;
+        uint32_t offset = 0;
+        if (np_vp_hit_test(vp_, (float)c.x * scale, (float)c.y * scale, &ht)) {
+            offset = ht.col_u16;
+            if (offset > vp_->acc_text_len) offset = vp_->acc_text_len;
+        }
+        *ret = new VpUiaTextRange(vp_, this, offset, offset);
+        return *ret ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE get_DocumentRange(ITextRangeProvider **ret) override {
+        if (!ret) return E_POINTER;
+        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        *ret = new VpUiaTextRange(vp_, this, 0, vp_->acc_text_len);
+        return *ret ? S_OK : E_OUTOFMEMORY;
+    }
+    HRESULT STDMETHODCALLTYPE get_SupportedTextSelection(SupportedTextSelection *ret) override {
+        if (!ret) return E_POINTER;
+        *ret = SupportedTextSelection_Single;
+        return S_OK;
+    }
+};
+
+VpUiaTextRange::VpUiaTextRange(NpViewport *vp, VpUiaProvider *owner, uint32_t s, uint32_t e)
+    : refs_(1), vp_(vp), owner_(owner), start_(s), end_(e) {
+    if (owner_) owner_->AddRef();
+}
+
+VpUiaTextRange::~VpUiaTextRange() {
+    if (owner_) owner_->Release();
+}
+
+HRESULT STDMETHODCALLTYPE VpUiaTextRange::GetEnclosingElement(IRawElementProviderSimple **out) {
+    if (!out) return E_POINTER;
+    if (!owner_) { *out = NULL; return UIA_E_ELEMENTNOTAVAILABLE; }
+    *out = static_cast<IRawElementProviderSimple *>(owner_);
+    owner_->AddRef();
+    return S_OK;
+}
+
+static IRawElementProviderSimple *vp_ensure_uia(NpViewport *vp) {
+    if (!vp) return NULL;
+    if (!vp->uia) {
+        vp->uia = new VpUiaProvider(vp);
+    }
+    return static_cast<IRawElementProviderSimple *>(vp->uia);
+}
+
+static void vp_disconnect_uia(NpViewport *vp) {
+    if (!vp || !vp->uia) return;
+    vp->uia->Detach();
+    UiaDisconnectProvider(static_cast<IRawElementProviderSimple *>(vp->uia));
+    vp->uia->Release();
+    vp->uia = NULL;
+}
+
+extern "C" {
+
+void np_vp_set_input_callback(NpViewport *vp, NpInputCallback cb, void *user) {
+    if (!vp) return;
+    vp->input_cb = cb;
+    vp->input_user = user;
+}
+
+int np_vp_poll_input(NpViewport *vp, NpInputEvent *out) {
+    if (!vp || !out || vp->input_count == 0) return 0;
+    *out = vp->input_q[vp->input_head];
+    vp->input_head = (vp->input_head + 1) % VP_INPUT_QUEUE_CAP;
+    vp->input_count--;
+    return 1;
+}
+
+void np_vp_clear_input(NpViewport *vp) {
+    if (!vp) return;
+    vp->input_head = 0;
+    vp->input_count = 0;
+}
+
+void np_vp_set_composition(NpViewport *vp, uint64_t line_index, uint32_t start_u16, uint32_t len_u16) {
+    if (!vp) return;
+    vp->comp_line_index = line_index;
+    vp->comp_start_u16 = start_u16;
+    vp->comp_len_u16 = len_u16;
+    if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
+}
+
+void np_vp_set_active_caret(NpViewport *vp, uint64_t line_index, uint32_t col_u16) {
+    if (!vp) return;
+    vp->active_caret_line = line_index;
+    vp->active_caret_col_u16 = col_u16;
+    if (vp->ime_composing) {
+        vp_update_ime_window(vp);
+    }
+}
+
+void np_vp_set_accessible_state(NpViewport *vp, const wchar_t *name,
+                                const wchar_t *text, uint32_t text_len,
+                                uint32_t sel_start_u16, uint32_t sel_end_u16,
+                                int read_only) {
+    if (!vp) return;
+    if (name && *name) {
+        wcsncpy_s(vp->acc_name, 256, name, _TRUNCATE);
+    }
+    int text_changed = (vp->acc_text_len != text_len) ||
+                       (text_len > 0 && text && vp->acc_text && memcmp(vp->acc_text, text, text_len * sizeof(wchar_t)) != 0);
+    int sel_changed = (vp->acc_sel_start != sel_start_u16) || (vp->acc_sel_end != sel_end_u16);
+
+    free(vp->acc_text);
+    vp->acc_text = NULL;
+    vp->acc_text_len = 0;
+    if (text && text_len > 0) {
+        vp->acc_text = (wchar_t *)malloc(sizeof(wchar_t) * ((size_t)text_len + 1));
+        if (vp->acc_text) {
+            memcpy(vp->acc_text, text, sizeof(wchar_t) * text_len);
+            vp->acc_text[text_len] = 0;
+            vp->acc_text_len = text_len;
+        }
+    }
+    if (sel_start_u16 > vp->acc_text_len) sel_start_u16 = vp->acc_text_len;
+    if (sel_end_u16 > vp->acc_text_len) sel_end_u16 = vp->acc_text_len;
+    vp->acc_sel_start = sel_start_u16;
+    vp->acc_sel_end = sel_end_u16;
+    vp->acc_read_only = read_only ? 1 : 0;
+
+    if (vp->uia && UiaClientsAreListening()) {
+        IRawElementProviderSimple *prov = static_cast<IRawElementProviderSimple *>(vp->uia);
+        if (text_changed) UiaRaiseAutomationEvent(prov, UIA_Text_TextChangedEventId);
+        if (sel_changed) UiaRaiseAutomationEvent(prov, UIA_Text_TextSelectionChangedEventId);
+    }
+}
+
+void *np_vp_get_uia_provider(NpViewport *vp) {
+    IRawElementProviderSimple *prov = vp_ensure_uia(vp);
+    if (prov) prov->AddRef();
+    return (void *)prov;
+}
+
+int np_clipboard_set_utf16(HWND owner, const wchar_t *text, uint32_t len) {
+    if (!OpenClipboard(owner)) return 0;
+    int ok = 0;
+    if (EmptyClipboard()) {
+        size_t bytes = ((size_t)len + 1) * sizeof(wchar_t);
+        HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if (mem) {
+            wchar_t *dst = (wchar_t *)GlobalLock(mem);
+            if (dst) {
+                if (len > 0 && text) memcpy(dst, text, (size_t)len * sizeof(wchar_t));
+                dst[len] = 0;
+                GlobalUnlock(mem);
+                if (SetClipboardData(CF_UNICODETEXT, mem)) {
+                    ok = 1;
+                    mem = NULL; // ownership transferred to clipboard
+                }
+            }
+            if (mem) GlobalFree(mem);
+        }
+    }
+    CloseClipboard();
+    return ok;
+}
+
+uint32_t np_clipboard_get_utf16(HWND owner, wchar_t *buf, uint32_t cap) {
+    if (!IsClipboardFormatAvailable(CF_UNICODETEXT)) return 0;
+    if (!OpenClipboard(owner)) return 0;
+    uint32_t len = 0;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t *src = (const wchar_t *)GlobalLock(h);
+        if (src) {
+            size_t slen = wcslen(src);
+            len = (uint32_t)slen;
+            if (buf && cap > 0) {
+                uint32_t copy_n = len < (cap - 1) ? len : (cap - 1);
+                if (copy_n > 0) memcpy(buf, src, copy_n * sizeof(wchar_t));
+                buf[copy_n] = 0;
+            }
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return len;
 }
 
 } // extern "C"

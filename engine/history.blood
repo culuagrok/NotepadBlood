@@ -481,12 +481,31 @@ fn History.push(mut h: History, move entry: HistoryEntry) {
 // Headless Editor state: Buffer + SelectionSet + bounded History
 // ---------------------------------------------------------------------------
 
+/// Active IME preedit composition state (not recorded in undo history until committed).
+@derive(Eq, Show)
+pub struct CompositionState {
+    pub start: u64
+    pub len: u64
+    pub cursor_rel: u64
+    priv replaced_text: str
+    priv pre_sels: SelectionSet
+}
+
+/// Public read-only view of an active IME composition span.
+@derive(Copy, Eq, Show)
+pub struct CompositionRange {
+    pub start: u64
+    pub end: u64
+    pub caret: u64
+}
+
 /// Complete portable editing state combining a piece-tree `Buffer`,
-/// multi-cursor `SelectionSet`, and memory-bounded `History`.
+/// multi-cursor `SelectionSet`, memory-bounded `History`, and IME `CompositionState`.
 pub struct Editor {
     priv buf: Buffer
     priv sels: SelectionSet
     priv history: History
+    priv comp: Option<CompositionState>
     priv next_state_id: u64
     priv current_state_id: u64
     priv saved_state_id: u64
@@ -505,6 +524,7 @@ pub fn Editor.with_history_budget(move text: str, max_history_bytes: u64) -> Edi
         buf: Buffer.from_str(move text),
         sels: SelectionSet.caret(0u64),
         history: History.with_max_bytes(max_history_bytes),
+        comp: .None,
         next_state_id: 1u64,
         current_state_id: 0u64,
         saved_state_id: 0u64,
@@ -531,6 +551,109 @@ pub fn Editor.history_bytes(e: Editor) -> u64 { e.history.retained_bytes() }
 pub fn Editor.retained_chunk_bytes(e: Editor) -> u64 { e.buf.retained_chunk_bytes() }
 pub fn Editor.piece_count(e: Editor) -> u64 { e.buf.piece_count() }
 pub fn Editor.chunk_count(e: Editor) -> u64 { e.buf.chunk_count() }
+pub fn Editor.is_composing(e: Editor) -> bool { e.comp.is_some() }
+
+pub fn Editor.composition_range(e: Editor) -> Option<CompositionRange> {
+    match e.comp {
+        .Some(c) => .Some(CompositionRange { start: c.start, end: c.start + c.len, caret: c.start + c.cursor_rel })
+        .None => .None
+    }
+}
+
+/// Begin an IME composition session at the primary selection without mutating undo history.
+pub fn Editor.ime_start(mut e: Editor) fails { EditError } {
+    if e.comp.is_some() { return }
+    let pre_sels = e.sels.clone()
+    let prim = pre_sels.primary()
+    let start = prim.start()
+    let end = prim.end()
+    let replaced = try { e.buf.slice(start, end)? } catch { err => fail EditError.Buffer { err: err } }
+    if start < end {
+        try { e.buf.delete(start, end)? } catch { err => fail EditError.Buffer { err: err } }
+    }
+    e.sels = SelectionSet.caret(start)
+    e.comp = .Some(CompositionState {
+        start: start,
+        len: 0u64,
+        cursor_rel: 0u64,
+        replaced_text: replaced,
+        pre_sels: pre_sels,
+    })
+}
+
+/// Update the active IME preedit text and relative byte cursor without pushing an undo entry.
+pub fn Editor.ime_update(mut e: Editor, text: str, cursor_rel_bytes: u64) fails { EditError } {
+    if e.comp.is_none() { e.ime_start()? }
+    let .Some(c) = std.mem.take(mut e.comp) else { return }
+    let clean = normalize_lf(text.clone())
+    let clean_len = clean.len()
+    let clamped = if cursor_rel_bytes > clean_len { clean_len } else { cursor_rel_bytes }
+    let snapped = if clamped < clean_len { std.text.floor_char_boundary(clean, clamped) } else { clean_len }
+    try {
+        e.buf.replace(c.start, c.start + c.len, clean)?
+    } catch {
+        err => {
+            e.comp = .Some(move c)
+            fail EditError.Buffer { err: err }
+        }
+    }
+    let caret_pos = c.start + snapped
+    e.sels = SelectionSet.caret(caret_pos)
+    e.comp = .Some(CompositionState {
+        start: c.start,
+        len: clean_len,
+        cursor_rel: snapped,
+        replaced_text: move c.replaced_text,
+        pre_sels: move c.pre_sels,
+    })
+}
+
+/// Cancel an active IME composition, restoring the exact pre-composition text and selections.
+pub fn Editor.ime_cancel(mut e: Editor) fails { EditError } {
+    let .Some(c) = std.mem.take(mut e.comp) else { return }
+    try {
+        e.buf.replace(c.start, c.start + c.len, c.replaced_text)?
+    } catch {
+        err => {
+            e.comp = .Some(move c)
+            fail EditError.Buffer { err: err }
+        }
+    }
+    e.sels = move c.pre_sels
+}
+
+/// Commit the final IME result string as a single undoable transaction.
+pub fn Editor.ime_commit(mut e: Editor, text: str) fails { EditError } {
+    if e.comp.is_none() {
+        if !text.is_empty() {
+            e.break_undo_group()
+            e.insert_text(text)?
+            e.break_undo_group()
+        }
+        return
+    }
+    let .Some(c) = std.mem.take(mut e.comp) else { return }
+    try {
+        e.buf.replace(c.start, c.start + c.len, c.replaced_text)?
+    } catch {
+        err => {
+            e.comp = .Some(move c)
+            fail EditError.Buffer { err: err }
+        }
+    }
+    e.sels = move c.pre_sels
+    let prim = e.sels.primary()
+    let edits = Vec.with_capacity<EditSpec>(1u64)
+    edits.push(EditSpec.replace(prim.start(), prim.end(), text.clone()))
+    e.break_undo_group()
+    e.apply_transaction(Transaction {
+        base_revision: .Some(e.buf.revision()),
+        edits: move edits,
+        selection_after: .None,
+        group: .Isolated,
+    })?
+    e.break_undo_group()
+}
 
 pub fn Editor.break_undo_group(mut e: Editor) {
     e.history.break_group()
@@ -783,6 +906,7 @@ pub fn Editor.delete_word_forward(mut e: Editor) fails { EditError } {
 
 /// Undo the most recent transaction, restoring both document text and multi-cursor selections.
 pub fn Editor.undo(mut e: Editor) -> bool fails { EditError } {
+    if e.comp.is_some() { e.ime_cancel()? }
     let .Some(entry) = e.history.undo_stack.pop_back() else { return false }
     e.history.undo_bytes -= entry.mem_bytes
     e.history.group_open = false
@@ -798,6 +922,7 @@ pub fn Editor.undo(mut e: Editor) -> bool fails { EditError } {
 
 /// Redo the most recently undone transaction, restoring both document text and multi-cursor selections.
 pub fn Editor.redo(mut e: Editor) -> bool fails { EditError } {
+    if e.comp.is_some() { e.ime_cancel()? }
     let .Some(entry) = (try e.history.redo_stack.pop()).ok() else { return false }
     e.history.redo_bytes -= entry.mem_bytes
     e.history.group_open = false
