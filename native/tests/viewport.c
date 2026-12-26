@@ -419,6 +419,139 @@ static void verify_evicted_layout_reapplies_colors(void) {
     np_vp_destroy(vp);
 }
 
+static void verify_mixed_script_zoom_levels(void) {
+    // Mixed-script line: Latin + Vietnamese + CJK + Korean + Arabic + Emoji.
+    const wchar_t *line0 = L"Hello H\u1ed9i An \u4e2d\u6587 \uc548\ub155 \U0001f4dd end";
+    uint32_t len0 = (uint32_t)wcslen(line0);
+    // Probe cluster boundaries: 0, 6 ('H' of Hội), 8 ('i'), 13 ('中'), 16 ('안'), 19 (before 📝), 21 (after 📝), len0.
+    const uint32_t probes[] = { 0, 6, 8, 13, 16, 19, 21, len0 };
+    const uint32_t zooms[] = { 50, 75, 100, 125, 150, 200, 300 };
+    NpLineInput input = { 0, line0, len0, NULL, 0, NULL, 0, 0 };
+
+    float prev_h = 0.0f;
+    for (size_t zi = 0; zi < sizeof(zooms) / sizeof(zooms[0]); ++zi) {
+        uint32_t z = zooms[zi];
+        NpViewport *vp = np_vp_create(1);
+        assert(vp != NULL);
+        np_vp_set_style(vp, L"Consolas", 12.0f, z, 96, (int)(zi & 1), 0);
+        np_vp_set_chrome_options(vp, 1, 1, 100);
+        np_vp_set_viewport_size(vp, 1200, 160);
+        assert(np_vp_set_lines(vp, 1, &input, 1));
+
+        float lh = np_vp_line_height_dip(vp, 0);
+        if (prev_h > 0.0f) assert(lh > prev_h);
+        prev_h = lh;
+
+        for (size_t pi = 0; pi < sizeof(probes) / sizeof(probes[0]); ++pi) {
+            uint32_t col = probes[pi];
+            NpCaretRect cr;
+            assert(np_vp_caret_rect(vp, 0, col, &cr) && cr.valid);
+            assert(cr.x_dip >= np_vp_gutter_width_dip(vp));
+            NpHitTest ht;
+            float px = col < len0 ? (cr.x_dip + 0.5f) : (cr.x_dip + 4.0f);
+            assert(np_vp_hit_test(vp, px, cr.y_dip + cr.height_dip * 0.5f, &ht));
+            assert(ht.line_index == 0);
+            assert(ht.col_u16 == col);
+        }
+
+        // Surrogate-pair emoji (19..21) must never hit mid-surrogate (20) at any zoom!
+        NpRectF er;
+        assert(np_vp_selection_rects(vp, 0, 19, 2, &er, 1) == 1);
+        for (int s = 0; s <= 6; ++s) {
+            float sx = er.left + (er.right - er.left) * ((float)s / 6.0f);
+            NpHitTest eht;
+            assert(np_vp_hit_test(vp, sx, (er.top + er.bottom) * 0.5f, &eht));
+            assert(eht.col_u16 == 19 || eht.col_u16 == 21);
+        }
+        np_vp_destroy(vp);
+    }
+}
+
+static void verify_incremental_matches_full_redraw(void) {
+    const uint32_t W = 480, H = 180;
+    const wchar_t *texts[12] = {
+        L"const a = \"H\u1ed9i An \U0001f4dd\"; // line 0",
+        L"const b = \"H\u1ed9i An \U0001f4dd\"; // line 1",
+        L"const c = \"H\u1ed9i An \U0001f4dd\"; // line 2",
+        L"const d = \"H\u1ed9i An \U0001f4dd\"; // line 3",
+        L"const e = \"H\u1ed9i An \U0001f4dd\"; // line 4",
+        L"const f = \"H\u1ed9i An \U0001f4dd\"; // line 5",
+        L"const g = \"H\u1ed9i An \U0001f4dd\"; // line 6",
+        L"const h = \"H\u1ed9i An \U0001f4dd\"; // line 7",
+        L"const i = \"H\u1ed9i An \U0001f4dd\"; // line 8",
+        L"const j = \"H\u1ed9i An \U0001f4dd\"; // line 9",
+        L"const k = \"H\u1ed9i An \U0001f4dd\"; // line 10",
+        L"const l = \"H\u1ed9i An \U0001f4dd\"; // line 11",
+    };
+    NpStyleSpan sp[3] = {
+        { 0, 5, NP_STYLE_KEYWORD },
+        { 10, 11, NP_STYLE_STRING },
+        { 23, 9, NP_STYLE_COMMENT },
+    };
+    NpLineInput lines[12];
+    for (int i = 0; i < 12; ++i) {
+        lines[i] = (NpLineInput){ (uint64_t)i, texts[i], (uint32_t)wcslen(texts[i]), sp, 3, NULL, 0, i == 0 ? 5 : -1 };
+    }
+
+    NpViewport *vp = np_vp_create(1);
+    assert(vp != NULL);
+    np_vp_set_style(vp, L"Consolas", 12.0f, 100, 96, 1, 0);
+    np_vp_set_chrome_options(vp, 1, 1, 12);
+
+    HINSTANCE inst = GetModuleHandleW(NULL);
+    HWND parent = CreateWindowW(L"STATIC", NULL, WS_POPUP, -3000, -3000, (int)W, (int)H, NULL, NULL, inst, NULL);
+    assert(parent != NULL);
+    HWND child = np_vp_create_window(vp, parent, 0, 0, (int)W, (int)H);
+    assert(child != NULL);
+    ShowWindow(parent, SW_SHOWNOACTIVATE);
+
+    uint32_t *full_px = (uint32_t *)calloc((size_t)W * H, sizeof(uint32_t));
+    uint32_t *hwnd_px = (uint32_t *)calloc((size_t)W * H, sizeof(uint32_t));
+    assert(full_px && hwnd_px);
+
+    // 1. Initial full frame via HWND back buffer.
+    assert(np_vp_set_lines(vp, 1, lines, 12));
+    assert(np_vp_render_hwnd(vp));
+
+    // 2. Single-line edit on line 0 (dirty-band incremental update).
+    const wchar_t *edited0 = L"const a = \"EDITED \U0001f4dd\"; // line 0";
+    lines[0].text = edited0;
+    lines[0].text_len = (uint32_t)wcslen(edited0);
+    lines[0].caret_u16 = 17;
+    assert(np_vp_set_lines(vp, 2, lines, 12));
+    assert(np_vp_render_hwnd(vp));
+
+    // Compare retained back-buffer pixels directly against a clean full DIB render.
+    assert(np_vp_render_to_dib(vp, full_px, W, H));
+    assert(np_vp_copy_back_buffer(vp, hwnd_px, W, H));
+    for (size_t p = 0; p < (size_t)W * H; ++p) {
+        assert((hwnd_px[p] & 0x00FFFFFF) == (full_px[p] & 0x00FFFFFF));
+    }
+
+    // 3. Vertical scroll down (exercises DIB scroll-blit + exposed bottom band) and scroll back up.
+    float step = np_vp_line_height_dip(vp, 0) * 2.0f;
+    np_vp_set_scroll(vp, step, 0.0f);
+    assert(np_vp_render_hwnd(vp));
+    assert(np_vp_render_to_dib(vp, full_px, W, H));
+    assert(np_vp_copy_back_buffer(vp, hwnd_px, W, H));
+    for (size_t p = 0; p < (size_t)W * H; ++p) {
+        assert((hwnd_px[p] & 0x00FFFFFF) == (full_px[p] & 0x00FFFFFF));
+    }
+
+    np_vp_set_scroll(vp, 0.0f, 0.0f);
+    assert(np_vp_render_hwnd(vp));
+    assert(np_vp_render_to_dib(vp, full_px, W, H));
+    assert(np_vp_copy_back_buffer(vp, hwnd_px, W, H));
+    for (size_t p = 0; p < (size_t)W * H; ++p) {
+        assert((hwnd_px[p] & 0x00FFFFFF) == (full_px[p] & 0x00FFFFFF));
+    }
+
+    free(full_px);
+    free(hwnd_px);
+    np_vp_destroy(vp);
+    DestroyWindow(parent);
+}
+
 int main(void) {
     verify_evicted_layout_reapplies_colors();
     verify_themes_colors_and_dpi();
@@ -426,6 +559,8 @@ int main(void) {
     verify_wrap_zoom_scroll_and_cache();
     verify_font_fallback_and_hwnd();
     verify_gutter_current_line_brackets_and_wrapped_carets();
+    verify_mixed_script_zoom_levels();
+    verify_incremental_matches_full_redraw();
     puts("DirectWrite/Direct2D viewport glyphs, colors, themes, DPI, wrap, zoom, scroll and hit testing passed");
     return 0;
 }

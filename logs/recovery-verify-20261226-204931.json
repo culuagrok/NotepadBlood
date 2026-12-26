@@ -1,0 +1,101 @@
+{
+  "date": "2026-12-26T20:49:31.1897791+07:00",
+  "seed": 20261226,
+  "exe": {
+    "sha256": "78941B65A217D8C6CDDAF774EE7D48C41EFB2BCF8D280F83F315FD6BB078E989",
+    "size": 1033216,
+    "path": "H:\\My-Github\\culua-grok\\notepad-blood\\build\\NotepadBlood.exe"
+  },
+  "scenarios": [
+    {
+      "name": "forced-exit-before-checkpoint",
+      "last_checkpoint_tabs": [
+        "A-1766",
+        "B-7667"
+      ],
+      "uncheckpointed_edit": " UNCKPT-4728",
+      "recovered_matches_checkpoint": true,
+      "blood_recovered": [
+        "A-1766",
+        "B-7667"
+      ],
+      "richedit_recovered": [
+        "A-1766",
+        "B-7667"
+      ]
+    },
+    {
+      "name": "forced-exit-during-checkpoint-trial-1",
+      "kill_delay_ms": 2930,
+      "matched_state": "post-checkpoint",
+      "expected_tabs": [
+        "D1a-1115",
+        "D1b-8335 +D1c-5688"
+      ],
+      "recovered_matches_checkpoint": true,
+      "blood_recovered": [
+        "D1a-1115",
+        "D1b-8335 +D1c-5688"
+      ],
+      "richedit_recovered": [
+        "D1a-1115",
+        "D1b-8335 +D1c-5688"
+      ]
+    },
+    {
+      "name": "forced-exit-during-checkpoint-trial-2",
+      "kill_delay_ms": 3010,
+      "matched_state": "post-checkpoint",
+      "expected_tabs": [
+        "D2a-9249",
+        "D2b-5574 +D2c-1041"
+      ],
+      "recovered_matches_checkpoint": true,
+      "blood_recovered": [
+        "D2a-9249",
+        "D2b-5574 +D2c-1041"
+      ],
+      "richedit_recovered": [
+        "D2a-9249",
+        "D2b-5574 +D2c-1041"
+      ]
+    },
+    {
+      "name": "forced-exit-during-checkpoint-trial-3",
+      "kill_delay_ms": 3090,
+      "matched_state": "post-checkpoint",
+      "expected_tabs": [
+        "D3a-6406",
+        "D3b-1176 +D3c-3542"
+      ],
+      "recovered_matches_checkpoint": true,
+      "blood_recovered": [
+        "D3a-6406",
+        "D3b-1176 +D3c-3542"
+      ],
+      "richedit_recovered": [
+        "D3a-6406",
+        "D3b-1176 +D3c-3542"
+      ]
+    },
+    {
+      "name": "forced-exit-after-checkpoint",
+      "last_checkpoint_tabs": [
+        "S3T0-9099 OK",
+        "S3T1-15188:49 PM 12/26/2026",
+        "S3T2-2324"
+      ],
+      "recovered_matches_checkpoint": true,
+      "blood_recovered": [
+        "S3T0-9099 OK",
+        "S3T1-15188:49 PM 12/26/2026",
+        "S3T2-2324"
+      ],
+      "richedit_recovered": [
+        "S3T0-9099 OK",
+        "S3T1-15188:49 PM 12/26/2026",
+        "S3T2-2324"
+      ]
+    }
+  ]
+}

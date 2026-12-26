@@ -132,8 +132,19 @@ typedef struct CachedLayout {
     ID2D1RenderTarget *brush_rt;
     uint64_t brush_style_hash;
     int brush_dark;
+    int has_color_candidate;
     int occupied;
 } CachedLayout;
+
+typedef struct PaintedLineMeta {
+    uint64_t line_index;
+    uint64_t base_u16;
+    uint64_t content_hash;
+    float draw_y;
+    float height_dip;
+    int32_t top_px;
+    int32_t bottom_px;
+} PaintedLineMeta;
 
 typedef struct ActiveLine {
     uint64_t base_u16;
@@ -158,6 +169,7 @@ typedef struct ActiveLine {
 } ActiveLine;
 
 typedef struct BrushSet {
+    ID2D1SolidColorBrush *page;
     ID2D1SolidColorBrush *styles[NP_STYLE_COUNT];
     ID2D1SolidColorBrush *selection;
     ID2D1SolidColorBrush *caret;
@@ -181,6 +193,21 @@ struct NpViewport {
 
     ID2D1DCRenderTarget *dc_rt;
     BrushSet dc_brushes;
+
+    // Phase 11: Retained offscreen 32-bit DIB back buffer for low-memory
+    // GDI-compatible Direct2D presentation and dirty-line / scroll-blit updates.
+    HDC back_dc;
+    HBITMAP back_bmp;
+    HGDIOBJ back_old;
+    uint32_t *back_bits;
+    uint32_t back_w;
+    uint32_t back_h;
+    int back_valid;
+    int back_dirty;
+    uint64_t back_env_hash;
+    PaintedLineMeta *back_lines;
+    uint32_t back_line_count;
+    uint32_t back_line_cap;
 
     int software_only;
     int using_software;
@@ -240,6 +267,7 @@ struct NpViewport {
     uint32_t acc_sel_start;
     uint32_t acc_sel_end;
     int acc_read_only;
+    uint64_t acc_doc_epoch;
     VpUiaProvider *uia;
 
     // Phase 7: line-number gutter and current-line highlight options.
@@ -247,7 +275,7 @@ struct NpViewport {
     int highlight_current_line;
     uint64_t total_lines;
 
-    // Phase 9: viewport resize / wheel-scroll sync wakeup flags.
+    // Phase 9 & 11: viewport resize / wheel-scroll sync wakeup & startup timing counters.
     int engine_hosted;
     int needs_sync;
     float pending_wheel_dip;
@@ -255,7 +283,23 @@ struct NpViewport {
     uint64_t ready_revision, painted_revision, paint_count, scroll_paints;
     uint64_t painted_top, painted_base;
     float painted_y;
+    uint64_t window_create_us;
+    uint64_t gfx_init_us;
+    uint64_t first_paint_us;
 };
+
+static uint64_t vp_qpc_now(void) {
+    LARGE_INTEGER li;
+    QueryPerformanceCounter(&li);
+    return (uint64_t)li.QuadPart;
+}
+
+static uint64_t vp_qpc_us(uint64_t t0, uint64_t t1) {
+    static LARGE_INTEGER freq = { 0 };
+    if (freq.QuadPart == 0) QueryPerformanceFrequency(&freq);
+    if (freq.QuadPart <= 0 || t1 <= t0) return 0;
+    return ((t1 - t0) * 1000000ULL) / (uint64_t)freq.QuadPart;
+}
 
 static void vp_emit_input(NpViewport *vp, const NpInputEvent *ev) {
     if (!vp || !ev) return;
@@ -334,6 +378,10 @@ static void vp_update_ime_window(NpViewport *vp) {
 }
 
 static void release_brushes(BrushSet *bs) {
+    if (bs->page) {
+        bs->page->Release();
+        bs->page = NULL;
+    }
     for (int i = 0; i < NP_STYLE_COUNT; ++i) {
         if (bs->styles[i]) {
             bs->styles[i]->Release();
@@ -361,9 +409,14 @@ static void clear_cached_brushes(NpViewport *vp, ID2D1RenderTarget *rt);
 static int ensure_brushes(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs, int dark) {
     if (!rt) return 0;
     if (bs->styles[0] && bs->dark == dark) return 1;
+    uint64_t t0 = vp_qpc_now();
     if (vp) clear_cached_brushes(vp, rt);
     release_brushes(bs);
     VpPalette pal = vp_palette(dark);
+    if (FAILED(rt->CreateSolidColorBrush(pal.page, &bs->page))) {
+        release_brushes(bs);
+        return 0;
+    }
     for (int i = 0; i < NP_STYLE_COUNT; ++i) {
         if (FAILED(rt->CreateSolidColorBrush(pal.styles[i], &bs->styles[i]))) {
             release_brushes(bs);
@@ -382,6 +435,7 @@ static int ensure_brushes(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs, i
         return 0;
     }
     bs->dark = dark;
+    if (vp && vp->paint_count == 0) vp->gfx_init_us += vp_qpc_us(t0, vp_qpc_now());
     return 1;
 }
 
@@ -464,13 +518,37 @@ static float vp_font_dip(const NpViewport *vp) {
     return pts * (96.0f / 72.0f) * ((float)z / 100.0f);
 }
 
+static int ensure_dwrite(NpViewport *vp) {
+    if (!vp) return 0;
+    if (vp->dwrite) return 1;
+    uint64_t t0 = vp_qpc_now();
+    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                   reinterpret_cast<IUnknown **>(&vp->dwrite))) || !vp->dwrite) {
+        return 0;
+    }
+    if (vp->paint_count == 0) vp->gfx_init_us += vp_qpc_us(t0, vp_qpc_now());
+    return 1;
+}
+
+static int ensure_d2d(NpViewport *vp) {
+    if (!vp) return 0;
+    if (vp->d2d) return 1;
+    uint64_t t0 = vp_qpc_now();
+    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &vp->d2d)) || !vp->d2d) {
+        return 0;
+    }
+    if (vp->paint_count == 0) vp->gfx_init_us += vp_qpc_us(t0, vp_qpc_now());
+    return 1;
+}
+
 static int rebuild_text_format(NpViewport *vp) {
     if (vp->format) {
         vp->format->Release();
         vp->format = NULL;
     }
-    if (!vp->dwrite) return 0;
+    if (!ensure_dwrite(vp)) return 0;
 
+    uint64_t t0 = vp_qpc_now();
     float dip = vp_font_dip(vp);
     HRESULT hr = vp->dwrite->CreateTextFormat(
         vp->font_face,
@@ -501,6 +579,7 @@ static int rebuild_text_format(NpViewport *vp) {
         vp->base_line_height_dip = dip * 1.35f;
         vp->base_char_width_dip = dip * 0.6f;
     }
+    if (vp->paint_count == 0) vp->gfx_init_us += vp_qpc_us(t0, vp_qpc_now());
     return 1;
 }
 
@@ -523,7 +602,14 @@ static int find_or_create_layout(NpViewport *vp, uint64_t revision, const NpLine
     key.dpi = vp->dpi;
     key.word_wrap = vp->word_wrap ? 1 : 0;
 
-    // 1. Check cache hit.
+    // 1. Check direct-mapped hint first, then scan cache.
+    uint32_t hint = (uint32_t)(key.line_index & (VP_CACHE_CAP - 1));
+    if (vp->cache[hint].occupied && layout_key_eq(&vp->cache[hint].key, &key)) {
+        vp->cache[hint].last_used = ++vp->cache_clock;
+        vp->cache_hits++;
+        *out_slot = hint;
+        return 1;
+    }
     for (uint32_t i = 0; i < VP_CACHE_CAP; ++i) {
         if (vp->cache[i].occupied && layout_key_eq(&vp->cache[i].key, &key)) {
             vp->cache[i].last_used = ++vp->cache_clock;
@@ -545,21 +631,32 @@ static int find_or_create_layout(NpViewport *vp, uint64_t revision, const NpLine
     DWRITE_TEXT_METRICS tm;
     memset(&tm, 0, sizeof(tm));
     layout->GetMetrics(&tm);
+    float scale = (vp->dpi >= 48 ? (float)vp->dpi : 96.0f) / 96.0f;
     float h = tm.height > vp->base_line_height_dip ? tm.height : vp->base_line_height_dip;
+    h = ceilf(h * scale) / scale;
     float w = tm.widthIncludingTrailingWhitespace;
     uint32_t rows = tm.lineCount > 0 ? tm.lineCount : 1;
 
-    // 3. Pick free or LRU cache slot.
+    int has_color = 0;
+    for (uint32_t ti = 0; ti < line->text_len; ++ti) {
+        if (src[ti] >= 0x2000) { has_color = 1; break; }
+    }
+
+    // 3. Pick hint slot if free, else free or LRU cache slot.
     uint32_t victim = 0;
-    uint64_t oldest = UINT64_MAX;
-    for (uint32_t i = 0; i < VP_CACHE_CAP; ++i) {
-        if (!vp->cache[i].occupied) {
-            victim = i;
-            break;
-        }
-        if (vp->cache[i].last_used < oldest) {
-            oldest = vp->cache[i].last_used;
-            victim = i;
+    if (!vp->cache[hint].occupied) {
+        victim = hint;
+    } else {
+        uint64_t oldest = UINT64_MAX;
+        for (uint32_t i = 0; i < VP_CACHE_CAP; ++i) {
+            if (!vp->cache[i].occupied) {
+                victim = i;
+                break;
+            }
+            if (vp->cache[i].last_used < oldest) {
+                oldest = vp->cache[i].last_used;
+                victim = i;
+            }
         }
     }
     if (vp->cache[victim].layout) {
@@ -568,6 +665,7 @@ static int find_or_create_layout(NpViewport *vp, uint64_t revision, const NpLine
     // Drawing effects belong to the old layout, even when the next line has identical spans.
     vp->cache[victim].brush_rt = NULL;
     vp->cache[victim].brush_style_hash = 0;
+    vp->cache[victim].has_color_candidate = has_color;
     vp->cache[victim].key = key;
     vp->cache[victim].layout = layout;
     vp->cache[victim].height_dip = h;
@@ -581,7 +679,8 @@ static int find_or_create_layout(NpViewport *vp, uint64_t revision, const NpLine
 }
 
 static void recompute_line_positions(NpViewport *vp) {
-    float y = vp->padding_y_dip;
+    float scale = (vp->dpi >= 48 ? (float)vp->dpi : 96.0f) / 96.0f;
+    float y = floorf(vp->padding_y_dip * scale + 0.5f) / scale;
     float max_w = 0.0f;
     for (uint32_t i = 0; i < vp->active_count; ++i) {
         vp->active[i].y_dip = y;
@@ -621,6 +720,8 @@ static void clamp_scroll(NpViewport *vp) {
     if (vp->engine_hosted && vp->active_count) max_y = vp->active[0].height_dip;
     if (max_y < 0.0f) max_y = 0.0f;
     if (vp->scroll_y_dip > max_y) vp->scroll_y_dip = max_y;
+    float scale = (vp->dpi >= 48 ? (float)vp->dpi : 96.0f) / 96.0f;
+    vp->scroll_y_dip = floorf(vp->scroll_y_dip * scale + 0.5f) / scale;
 
     if (vp->word_wrap || vp->scroll_x_dip < 0.0f) {
         vp->scroll_x_dip = 0.0f;
@@ -681,6 +782,161 @@ static void clear_line_brushes(IDWriteTextLayout *layout, uint32_t text_len) {
     layout->SetDrawingEffect(NULL, full);
 }
 
+static void draw_line_item(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs,
+                           const ActiveLine *al, float draw_y, float view_w, float view_h,
+                           float gutter_w, float origin_x) {
+    IDWriteTextLayout *layout = vp->cache[al->cache_slot].layout;
+    if (!layout) return;
+
+    // 0. Current-line highlight across the full text area (covering all wrapped visual rows).
+    if (vp->highlight_current_line && (al->is_current_line || al->caret_u16 >= 0 || al->extra_caret_count > 0)) {
+        D2D1_RECT_F cl = D2D1::RectF(gutter_w, draw_y, view_w, draw_y + al->height_dip);
+        rt->FillRectangle(cl, bs->current_line);
+    }
+
+    // 0b. Line number in gutter (aligned to first visual row of wrapped line).
+    if (gutter_w > 0.0f && vp->format) {
+        wchar_t num_buf[32];
+        int nlen = swprintf(num_buf, 32, L"%llu", (unsigned long long)(al->line_index + 1));
+        if (nlen > 0) {
+            D2D1_RECT_F nr = D2D1::RectF(4.0f, draw_y, gutter_w - 8.0f, draw_y + vp->base_line_height_dip);
+            rt->DrawText(num_buf, (UINT32)nlen, vp->format, nr, bs->gutter_ink);
+        }
+    }
+
+    if (gutter_w > 0.0f)
+        rt->PushAxisAlignedClip(D2D1::RectF(gutter_w, 0, view_w, view_h), D2D1_ANTIALIAS_MODE_ALIASED);
+    // 0c. Bracket-match and search-match highlight boxes behind text.
+    for (uint32_t h = 0; h < al->highlight_count; ++h) {
+        uint32_t h_start = al->highlights[h].start_u16;
+        uint32_t h_len = al->highlights[h].len_u16;
+        if (h_len == 0 || h_start >= al->text_len) continue;
+        if (h_len > al->text_len - h_start) h_len = al->text_len - h_start;
+        ID2D1SolidColorBrush *hbrush = al->highlights[h].kind == NP_HL_ACTIVE_MATCH ? bs->active_match_bg :
+                                       al->highlights[h].kind == NP_HL_MATCH ? bs->match_bg : bs->bracket_bg;
+        UINT32 needed = 0;
+        layout->HitTestTextRange(h_start, h_len, origin_x, draw_y, NULL, 0, &needed);
+        if (needed == 0) continue;
+        DWRITE_HIT_TEST_METRICS stack_m[16];
+        DWRITE_HIT_TEST_METRICS *hm = stack_m;
+        if (needed > 16) hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
+        if (hm && SUCCEEDED(layout->HitTestTextRange(h_start, h_len, origin_x, draw_y, hm, needed, &needed))) {
+            for (UINT32 k = 0; k < needed; ++k) {
+                D2D1_RECT_F r = D2D1::RectF(hm[k].left, hm[k].top,
+                                            hm[k].left + hm[k].width, hm[k].top + hm[k].height);
+                rt->FillRectangle(r, hbrush);
+            }
+        }
+        if (hm != stack_m) free(hm);
+    }
+
+    // 1. Selection rectangles behind text (using identical HitTestTextRange measurements).
+    for (uint32_t s = 0; s < al->selection_count; ++s) {
+        uint32_t s_start = al->selections[s].start_u16;
+        uint32_t s_len = al->selections[s].len_u16;
+        if (s_len == 0 || s_start >= al->text_len) continue;
+        if (s_len > al->text_len - s_start) s_len = al->text_len - s_start;
+
+        UINT32 needed = 0;
+        layout->HitTestTextRange(s_start, s_len, origin_x, draw_y, NULL, 0, &needed);
+        if (needed == 0) continue;
+        DWRITE_HIT_TEST_METRICS stack_m[16];
+        DWRITE_HIT_TEST_METRICS *hm = stack_m;
+        if (needed > 16) {
+            hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
+            if (!hm) continue;
+        }
+        if (SUCCEEDED(layout->HitTestTextRange(s_start, s_len, origin_x, draw_y, hm, needed, &needed))) {
+            for (UINT32 k = 0; k < needed; ++k) {
+                D2D1_RECT_F r = D2D1::RectF(hm[k].left, hm[k].top,
+                                            hm[k].left + hm[k].width, hm[k].top + hm[k].height);
+                rt->FillRectangle(r, bs->selection);
+            }
+        }
+        if (hm != stack_m) free(hm);
+    }
+
+    // 2. Pre-draw syntax brushes directly on the IDWriteTextLayout, caching them per
+    // render target + theme + style spans so unchanged lines skip SetDrawingEffect.
+    CachedLayout *cl = &vp->cache[al->cache_slot];
+    int has_styled = 0;
+    uint64_t sh = 14695981039346656037ULL;
+    for (uint32_t s = 0; s < al->style_count; ++s) {
+        if (al->styles[s].kind != NP_STYLE_PLAIN && al->styles[s].kind < NP_STYLE_COUNT) {
+            has_styled = 1;
+            sh = fnv1a_bytes(&al->styles[s], sizeof(NpStyleSpan), sh);
+        }
+    }
+    if (has_styled) {
+        if (cl->brush_rt != rt || cl->brush_dark != vp->dark_theme || cl->brush_style_hash != sh) {
+            apply_line_brushes(layout, al, bs);
+            cl->brush_rt = rt;
+            cl->brush_dark = vp->dark_theme;
+            cl->brush_style_hash = sh;
+        }
+    } else if (cl->brush_rt != NULL) {
+        clear_line_brushes(layout, al->text_len);
+        cl->brush_rt = NULL;
+        cl->brush_style_hash = 0;
+    }
+    D2D1_DRAW_TEXT_OPTIONS draw_opts = cl->has_color_candidate
+        ? D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT
+        : D2D1_DRAW_TEXT_OPTIONS_NONE;
+    D2D1_POINT_2F pt = D2D1::Point2F(origin_x, draw_y);
+    rt->DrawTextLayout(pt, layout, bs->styles[NP_STYLE_PLAIN], draw_opts);
+
+    // 2b. Active IME composition underline beneath preedit text.
+    if (vp->comp_len_u16 > 0 && al->line_index == vp->comp_line_index && vp->comp_start_u16 < al->text_len) {
+        uint32_t c_len = vp->comp_len_u16;
+        if (c_len > al->text_len - vp->comp_start_u16) c_len = al->text_len - vp->comp_start_u16;
+        UINT32 needed = 0;
+        layout->HitTestTextRange(vp->comp_start_u16, c_len, origin_x, draw_y, NULL, 0, &needed);
+        if (needed > 0) {
+            DWRITE_HIT_TEST_METRICS stack_m[8];
+            DWRITE_HIT_TEST_METRICS *hm = stack_m;
+            if (needed > 8) hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
+            if (hm && SUCCEEDED(layout->HitTestTextRange(vp->comp_start_u16, c_len, origin_x, draw_y, hm, needed, &needed))) {
+                for (UINT32 k = 0; k < needed; ++k) {
+                    float y_u = hm[k].top + hm[k].height - 1.5f;
+                    D2D1_RECT_F ur = D2D1::RectF(hm[k].left, y_u, hm[k].left + hm[k].width, y_u + 1.5f);
+                    rt->FillRectangle(ur, bs->styles[NP_STYLE_KEYWORD]);
+                }
+            }
+            if (hm != stack_m) free(hm);
+        }
+    }
+
+    // 3. Caret beam(s) using identical HitTestTextPosition measurements.
+    if (al->caret_u16 >= 0) {
+        uint32_t pos = (uint32_t)al->caret_u16;
+        if (pos > al->text_len) pos = al->text_len;
+        FLOAT cx = 0.0f, cy = 0.0f;
+        DWRITE_HIT_TEST_METRICS cm;
+        memset(&cm, 0, sizeof(cm));
+        if (SUCCEEDED(layout->HitTestTextPosition(pos, FALSE, &cx, &cy, &cm))) {
+            float ch = cm.height > 1.0f ? cm.height : vp->base_line_height_dip;
+            D2D1_RECT_F cr = D2D1::RectF(origin_x + cx, draw_y + cy,
+                                         origin_x + cx + 1.5f, draw_y + cy + ch);
+            rt->FillRectangle(cr, bs->caret);
+        }
+    }
+    for (uint32_t ci = 0; ci < al->extra_caret_count; ++ci) {
+        uint32_t pos = al->extra_carets[ci];
+        if (pos > al->text_len) pos = al->text_len;
+        if ((int32_t)pos == al->caret_u16) continue;
+        FLOAT cx = 0.0f, cy = 0.0f;
+        DWRITE_HIT_TEST_METRICS cm;
+        memset(&cm, 0, sizeof(cm));
+        if (SUCCEEDED(layout->HitTestTextPosition(pos, FALSE, &cx, &cy, &cm))) {
+            float ch = cm.height > 1.0f ? cm.height : vp->base_line_height_dip;
+            D2D1_RECT_F cr = D2D1::RectF(origin_x + cx, draw_y + cy,
+                                         origin_x + cx + 1.5f, draw_y + cy + ch);
+            rt->FillRectangle(cr, bs->caret);
+        }
+    }
+    if (gutter_w > 0.0f) rt->PopAxisAlignedClip();
+}
+
 static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs) {
     VpPalette pal = vp_palette(vp->dark_theme);
     rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
@@ -701,194 +957,114 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
         float draw_y = al->y_dip - vp->scroll_y_dip;
         if (draw_y + al->height_dip < 0.0f) continue;
         if (draw_y > view_h) break;
-
-        IDWriteTextLayout *layout = vp->cache[al->cache_slot].layout;
-        if (!layout) continue;
-
-        // 0. Current-line highlight across the full text area (covering all wrapped visual rows).
-        if (vp->highlight_current_line && (al->is_current_line || al->caret_u16 >= 0 || al->extra_caret_count > 0)) {
-            D2D1_RECT_F cl = D2D1::RectF(gutter_w, draw_y, view_w, draw_y + al->height_dip);
-            rt->FillRectangle(cl, bs->current_line);
-        }
-
-        // 0b. Line number in gutter (aligned to first visual row of wrapped line).
-        if (gutter_w > 0.0f && vp->format) {
-            wchar_t num_buf[32];
-            int nlen = swprintf(num_buf, 32, L"%llu", (unsigned long long)(al->line_index + 1));
-            if (nlen > 0) {
-                D2D1_RECT_F nr = D2D1::RectF(4.0f, draw_y, gutter_w - 8.0f, draw_y + vp->base_line_height_dip);
-                rt->DrawText(num_buf, (UINT32)nlen, vp->format, nr, bs->gutter_ink);
-            }
-        }
-
-        if (gutter_w > 0.0f)
-            rt->PushAxisAlignedClip(D2D1::RectF(gutter_w, 0, view_w, view_h), D2D1_ANTIALIAS_MODE_ALIASED);
-        // 0c. Bracket-match and search-match highlight boxes behind text.
-        for (uint32_t h = 0; h < al->highlight_count; ++h) {
-            uint32_t h_start = al->highlights[h].start_u16;
-            uint32_t h_len = al->highlights[h].len_u16;
-            if (h_len == 0 || h_start >= al->text_len) continue;
-            if (h_len > al->text_len - h_start) h_len = al->text_len - h_start;
-            ID2D1SolidColorBrush *hbrush = al->highlights[h].kind == NP_HL_ACTIVE_MATCH ? bs->active_match_bg :
-                                           al->highlights[h].kind == NP_HL_MATCH ? bs->match_bg : bs->bracket_bg;
-            UINT32 needed = 0;
-            layout->HitTestTextRange(h_start, h_len, origin_x, draw_y, NULL, 0, &needed);
-            if (needed == 0) continue;
-            DWRITE_HIT_TEST_METRICS stack_m[16];
-            DWRITE_HIT_TEST_METRICS *hm = stack_m;
-            if (needed > 16) hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
-            if (hm && SUCCEEDED(layout->HitTestTextRange(h_start, h_len, origin_x, draw_y, hm, needed, &needed))) {
-                for (UINT32 k = 0; k < needed; ++k) {
-                    D2D1_RECT_F r = D2D1::RectF(hm[k].left, hm[k].top,
-                                                hm[k].left + hm[k].width, hm[k].top + hm[k].height);
-                    rt->FillRectangle(r, hbrush);
-                }
-            }
-            if (hm != stack_m) free(hm);
-        }
-
-        // 1. Selection rectangles behind text (using identical HitTestTextRange measurements).
-        for (uint32_t s = 0; s < al->selection_count; ++s) {
-            uint32_t s_start = al->selections[s].start_u16;
-            uint32_t s_len = al->selections[s].len_u16;
-            if (s_len == 0 || s_start >= al->text_len) continue;
-            if (s_len > al->text_len - s_start) s_len = al->text_len - s_start;
-
-            UINT32 needed = 0;
-            layout->HitTestTextRange(s_start, s_len, origin_x, draw_y, NULL, 0, &needed);
-            if (needed == 0) continue;
-            DWRITE_HIT_TEST_METRICS stack_m[16];
-            DWRITE_HIT_TEST_METRICS *hm = stack_m;
-            if (needed > 16) {
-                hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
-                if (!hm) continue;
-            }
-            if (SUCCEEDED(layout->HitTestTextRange(s_start, s_len, origin_x, draw_y, hm, needed, &needed))) {
-                for (UINT32 k = 0; k < needed; ++k) {
-                    D2D1_RECT_F r = D2D1::RectF(hm[k].left, hm[k].top,
-                                                hm[k].left + hm[k].width, hm[k].top + hm[k].height);
-                    rt->FillRectangle(r, bs->selection);
-                }
-            }
-            if (hm != stack_m) free(hm);
-        }
-
-        // 2. Pre-draw syntax brushes directly on the IDWriteTextLayout, caching them per
-        // render target + theme + style spans so unchanged lines skip SetDrawingEffect.
-        CachedLayout *cl = &vp->cache[al->cache_slot];
-        int has_styled = 0;
-        uint64_t sh = 14695981039346656037ULL;
-        for (uint32_t s = 0; s < al->style_count; ++s) {
-            if (al->styles[s].kind != NP_STYLE_PLAIN && al->styles[s].kind < NP_STYLE_COUNT) {
-                has_styled = 1;
-                sh = fnv1a_bytes(&al->styles[s], sizeof(NpStyleSpan), sh);
-            }
-        }
-        if (has_styled) {
-            if (cl->brush_rt != rt || cl->brush_dark != vp->dark_theme || cl->brush_style_hash != sh) {
-                apply_line_brushes(layout, al, bs);
-                cl->brush_rt = rt;
-                cl->brush_dark = vp->dark_theme;
-                cl->brush_style_hash = sh;
-            }
-        } else if (cl->brush_rt != NULL) {
-            clear_line_brushes(layout, al->text_len);
-            cl->brush_rt = NULL;
-            cl->brush_style_hash = 0;
-        }
-        D2D1_DRAW_TEXT_OPTIONS draw_opts = D2D1_DRAW_TEXT_OPTIONS_NONE;
-        for (uint32_t ti = 0; ti < al->text_len; ++ti) {
-            if (al->text[ti] >= 0x2000) {
-                draw_opts = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-                break;
-            }
-        }
-        D2D1_POINT_2F pt = D2D1::Point2F(origin_x, draw_y);
-        rt->DrawTextLayout(pt, layout, bs->styles[NP_STYLE_PLAIN], draw_opts);
-
-        // 2b. Active IME composition underline beneath preedit text.
-        if (vp->comp_len_u16 > 0 && al->line_index == vp->comp_line_index && vp->comp_start_u16 < al->text_len) {
-            uint32_t c_len = vp->comp_len_u16;
-            if (c_len > al->text_len - vp->comp_start_u16) c_len = al->text_len - vp->comp_start_u16;
-            UINT32 needed = 0;
-            layout->HitTestTextRange(vp->comp_start_u16, c_len, origin_x, draw_y, NULL, 0, &needed);
-            if (needed > 0) {
-                DWRITE_HIT_TEST_METRICS stack_m[8];
-                DWRITE_HIT_TEST_METRICS *hm = stack_m;
-                if (needed > 8) hm = (DWRITE_HIT_TEST_METRICS *)malloc(sizeof(DWRITE_HIT_TEST_METRICS) * needed);
-                if (hm && SUCCEEDED(layout->HitTestTextRange(vp->comp_start_u16, c_len, origin_x, draw_y, hm, needed, &needed))) {
-                    for (UINT32 k = 0; k < needed; ++k) {
-                        float y_u = hm[k].top + hm[k].height - 1.5f;
-                        D2D1_RECT_F ur = D2D1::RectF(hm[k].left, y_u, hm[k].left + hm[k].width, y_u + 1.5f);
-                        rt->FillRectangle(ur, bs->styles[NP_STYLE_KEYWORD]);
-                    }
-                }
-                if (hm != stack_m) free(hm);
-            }
-        }
-
-        // 3. Caret beam(s) using identical HitTestTextPosition measurements.
-        if (al->caret_u16 >= 0) {
-            uint32_t pos = (uint32_t)al->caret_u16;
-            if (pos > al->text_len) pos = al->text_len;
-            FLOAT cx = 0.0f, cy = 0.0f;
-            DWRITE_HIT_TEST_METRICS cm;
-            memset(&cm, 0, sizeof(cm));
-            if (SUCCEEDED(layout->HitTestTextPosition(pos, FALSE, &cx, &cy, &cm))) {
-                float ch = cm.height > 1.0f ? cm.height : vp->base_line_height_dip;
-                D2D1_RECT_F cr = D2D1::RectF(origin_x + cx, draw_y + cy,
-                                             origin_x + cx + 1.5f, draw_y + cy + ch);
-                rt->FillRectangle(cr, bs->caret);
-            }
-        }
-        for (uint32_t ci = 0; ci < al->extra_caret_count; ++ci) {
-            uint32_t pos = al->extra_carets[ci];
-            if (pos > al->text_len) pos = al->text_len;
-            if ((int32_t)pos == al->caret_u16) continue;
-            FLOAT cx = 0.0f, cy = 0.0f;
-            DWRITE_HIT_TEST_METRICS cm;
-            memset(&cm, 0, sizeof(cm));
-            if (SUCCEEDED(layout->HitTestTextPosition(pos, FALSE, &cx, &cy, &cm))) {
-                float ch = cm.height > 1.0f ? cm.height : vp->base_line_height_dip;
-                D2D1_RECT_F cr = D2D1::RectF(origin_x + cx, draw_y + cy,
-                                             origin_x + cx + 1.5f, draw_y + cy + ch);
-                rt->FillRectangle(cr, bs->caret);
-            }
-        }
-        if (gutter_w > 0.0f) rt->PopAxisAlignedClip();
+        draw_line_item(vp, rt, bs, al, draw_y, view_w, view_h, gutter_w, origin_x);
     }
 }
 
-static int ensure_hwnd_target(NpViewport *vp) {
-    if (!vp->hwnd || !vp->d2d) return 0;
-    if (vp->hwnd_rt) return 1;
+static uint64_t vp_env_hash(const NpViewport *vp, uint32_t w, uint32_t h) {
+    uint64_t hv = 14695981039346656037ULL;
+    hv = fnv1a_bytes(&w, sizeof(w), hv);
+    hv = fnv1a_bytes(&h, sizeof(h), hv);
+    hv = fnv1a_bytes(&vp->dpi, sizeof(vp->dpi), hv);
+    hv = fnv1a_bytes(&vp->dark_theme, sizeof(vp->dark_theme), hv);
+    hv = fnv1a_bytes(&vp->zoom_pct, sizeof(vp->zoom_pct), hv);
+    hv = fnv1a_bytes(&vp->word_wrap, sizeof(vp->word_wrap), hv);
+    hv = fnv1a_bytes(&vp->font_points, sizeof(vp->font_points), hv);
+    hv = fnv1a_bytes(vp->font_face, wcslen(vp->font_face) * sizeof(wchar_t), hv);
+    hv = fnv1a_bytes(&vp->show_line_numbers, sizeof(vp->show_line_numbers), hv);
+    hv = fnv1a_bytes(&vp->highlight_current_line, sizeof(vp->highlight_current_line), hv);
+    float gw = np_vp_gutter_width_dip(vp);
+    hv = fnv1a_bytes(&gw, sizeof(gw), hv);
+    hv = fnv1a_bytes(&vp->scroll_x_dip, sizeof(vp->scroll_x_dip), hv);
+    hv = fnv1a_bytes(&vp->padding_x_dip, sizeof(vp->padding_x_dip), hv);
+    hv = fnv1a_bytes(&vp->padding_y_dip, sizeof(vp->padding_y_dip), hv);
+    return hv;
+}
 
-    RECT rc;
-    GetClientRect(vp->hwnd, &rc);
-    uint32_t w = rc.right > rc.left ? (uint32_t)(rc.right - rc.left) : 1;
-    uint32_t h = rc.bottom > rc.top ? (uint32_t)(rc.bottom - rc.top) : 1;
-    vp->width_px = w;
-    vp->height_px = h;
-
-    D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
-        vp->software_only ? D2D1_RENDER_TARGET_TYPE_SOFTWARE : D2D1_RENDER_TARGET_TYPE_DEFAULT,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-        (float)vp->dpi, (float)vp->dpi);
-    D2D1_HWND_RENDER_TARGET_PROPERTIES hprops = D2D1::HwndRenderTargetProperties(
-        vp->hwnd, D2D1::SizeU(w, h), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
-
-    HRESULT hr = vp->d2d->CreateHwndRenderTarget(props, hprops, &vp->hwnd_rt);
-    if (FAILED(hr) && !vp->software_only) {
-        // Automatic fallback to software rendering when hardware target creation fails.
-        props.type = D2D1_RENDER_TARGET_TYPE_SOFTWARE;
-        hr = vp->d2d->CreateHwndRenderTarget(props, hprops, &vp->hwnd_rt);
-        if (SUCCEEDED(hr)) vp->using_software = 1;
-    } else if (SUCCEEDED(hr)) {
-        vp->using_software = vp->software_only ? 1 : 0;
+static uint64_t vp_line_content_hash(const NpViewport *vp, const ActiveLine *al) {
+    uint64_t hv = 14695981039346656037ULL;
+    hv = fnv1a_bytes(&al->line_index, sizeof(al->line_index), hv);
+    hv = fnv1a_bytes(&al->base_u16, sizeof(al->base_u16), hv);
+    hv = fnv1a_bytes(&al->text_len, sizeof(al->text_len), hv);
+    uint64_t th = vp->cache[al->cache_slot].key.text_hash;
+    hv = fnv1a_bytes(&th, sizeof(th), hv);
+    hv = fnv1a_bytes(&al->height_dip, sizeof(al->height_dip), hv);
+    hv = fnv1a_bytes(&al->width_dip, sizeof(al->width_dip), hv);
+    hv = fnv1a_bytes(&al->visual_rows, sizeof(al->visual_rows), hv);
+    hv = fnv1a_bytes(&al->caret_u16, sizeof(al->caret_u16), hv);
+    hv = fnv1a_bytes(&al->is_current_line, sizeof(al->is_current_line), hv);
+    hv = fnv1a_bytes(&al->style_count, sizeof(al->style_count), hv);
+    if (al->style_count > 0 && al->styles)
+        hv = fnv1a_bytes(al->styles, sizeof(NpStyleSpan) * al->style_count, hv);
+    hv = fnv1a_bytes(&al->selection_count, sizeof(al->selection_count), hv);
+    if (al->selection_count > 0 && al->selections)
+        hv = fnv1a_bytes(al->selections, sizeof(NpSelectionSpan) * al->selection_count, hv);
+    hv = fnv1a_bytes(&al->extra_caret_count, sizeof(al->extra_caret_count), hv);
+    if (al->extra_caret_count > 0 && al->extra_carets)
+        hv = fnv1a_bytes(al->extra_carets, sizeof(uint32_t) * al->extra_caret_count, hv);
+    hv = fnv1a_bytes(&al->highlight_count, sizeof(al->highlight_count), hv);
+    if (al->highlight_count > 0 && al->highlights)
+        hv = fnv1a_bytes(al->highlights, sizeof(NpHighlightSpan) * al->highlight_count, hv);
+    if (vp->comp_len_u16 > 0 && al->line_index == vp->comp_line_index) {
+        hv = fnv1a_bytes(&vp->comp_start_u16, sizeof(vp->comp_start_u16), hv);
+        hv = fnv1a_bytes(&vp->comp_len_u16, sizeof(vp->comp_len_u16), hv);
     }
-    if (FAILED(hr) || !vp->hwnd_rt) return 0;
-    vp->hwnd_rt->SetDpi((float)vp->dpi, (float)vp->dpi);
-    return ensure_brushes(vp, vp->hwnd_rt, &vp->hwnd_brushes, vp->dark_theme);
+    return hv ? hv : 1ULL;
+}
+
+static void release_back_buffer(NpViewport *vp) {
+    if (vp->back_dc) {
+        if (vp->back_old) SelectObject(vp->back_dc, vp->back_old);
+        DeleteDC(vp->back_dc);
+        vp->back_dc = NULL;
+        vp->back_old = NULL;
+    }
+    if (vp->back_bmp) {
+        DeleteObject(vp->back_bmp);
+        vp->back_bmp = NULL;
+    }
+    vp->back_bits = NULL;
+    vp->back_w = 0;
+    vp->back_h = 0;
+    vp->back_valid = 0;
+    vp->back_dirty = 1;
+    vp->back_line_count = 0;
+}
+
+static int ensure_back_buffer(NpViewport *vp, uint32_t w, uint32_t h) {
+    if (w == 0 || h == 0) return 0;
+    if (vp->back_dc && vp->back_bmp && vp->back_w == w && vp->back_h == h) return 1;
+    release_back_buffer(vp);
+    HDC screen = GetDC(NULL);
+    HDC mem = CreateCompatibleDC(screen);
+    if (screen) ReleaseDC(NULL, screen);
+    if (!mem) return 0;
+
+    BITMAPINFO bmi;
+    memset(&bmi, 0, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = (LONG)w;
+    bmi.bmiHeader.biHeight = -(LONG)h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *bits = NULL;
+    HBITMAP bmp = CreateDIBSection(mem, &bmi, DIB_RGB_COLORS, &bits, NULL, 0);
+    if (!bmp || !bits) {
+        if (bmp) DeleteObject(bmp);
+        DeleteDC(mem);
+        return 0;
+    }
+    vp->back_dc = mem;
+    vp->back_bmp = bmp;
+    vp->back_old = SelectObject(mem, bmp);
+    vp->back_bits = (uint32_t *)bits;
+    vp->back_w = w;
+    vp->back_h = h;
+    vp->back_valid = 0;
+    vp->back_dirty = 1;
+    return 1;
 }
 
 static void discard_hwnd_target(NpViewport *vp) {
@@ -898,11 +1074,13 @@ static void discard_hwnd_target(NpViewport *vp) {
         vp->hwnd_rt->Release();
         vp->hwnd_rt = NULL;
     }
+    release_back_buffer(vp);
 }
 
 static int ensure_dc_target(NpViewport *vp) {
-    if (!vp->d2d) return 0;
+    if (!ensure_d2d(vp)) return 0;
     if (!vp->dc_rt) {
+        uint64_t t0 = vp_qpc_now();
         D2D1_RENDER_TARGET_PROPERTIES props = D2D1::RenderTargetProperties(
             D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
@@ -911,9 +1089,273 @@ static int ensure_dc_target(NpViewport *vp) {
         if (FAILED(vp->d2d->CreateDCRenderTarget(&props, &vp->dc_rt)) || !vp->dc_rt) {
             return 0;
         }
+        vp->using_software = 1;
+        if (vp->paint_count == 0) vp->gfx_init_us += vp_qpc_us(t0, vp_qpc_now());
     }
     vp->dc_rt->SetDpi((float)vp->dpi, (float)vp->dpi);
     return ensure_brushes(vp, vp->dc_rt, &vp->dc_brushes, vp->dark_theme);
+}
+
+typedef struct DirtyBand {
+    int32_t y0;
+    int32_t y1;
+} DirtyBand;
+
+static void add_dirty_band(DirtyBand *bands, int *count, int cap, int32_t y0, int32_t y1, int32_t max_h) {
+    if (y0 < 0) y0 = 0;
+    if (y1 > max_h) y1 = max_h;
+    if (y1 <= y0) return;
+    for (int i = 0; i < *count; ++i) {
+        if (y0 <= bands[i].y1 + 2 && y1 >= bands[i].y0 - 2) {
+            if (y0 < bands[i].y0) bands[i].y0 = y0;
+            if (y1 > bands[i].y1) bands[i].y1 = y1;
+            // Re-merge any subsequent overlapping bands.
+            for (int j = i + 1; j < *count; ) {
+                if (bands[j].y0 <= bands[i].y1 + 2 && bands[j].y1 >= bands[i].y0 - 2) {
+                    if (bands[j].y0 < bands[i].y0) bands[i].y0 = bands[j].y0;
+                    if (bands[j].y1 > bands[i].y1) bands[i].y1 = bands[j].y1;
+                    bands[j] = bands[--(*count)];
+                } else {
+                    ++j;
+                }
+            }
+            return;
+        }
+    }
+    if (*count < cap) {
+        bands[(*count)++] = { y0, y1 };
+    } else {
+        // Fallback: collapse into bounding band.
+        int32_t lo = y0, hi = y1;
+        for (int i = 0; i < *count; ++i) {
+            if (bands[i].y0 < lo) lo = bands[i].y0;
+            if (bands[i].y1 > hi) hi = bands[i].y1;
+        }
+        bands[0] = { lo, hi };
+        *count = 1;
+    }
+}
+
+static int render_back_buffer(NpViewport *vp, uint32_t w, uint32_t h) {
+    if (!ensure_back_buffer(vp, w, h)) return 0;
+    if (!ensure_dc_target(vp)) return 0;
+
+    vp->width_px = w;
+    vp->height_px = h;
+
+    float scale = (vp->dpi >= 48 ? (float)vp->dpi : 96.0f) / 96.0f;
+    float view_w = vp_width_dip(vp);
+    float view_h = vp_height_dip(vp);
+    uint64_t env_hash = vp_env_hash(vp, w, h);
+
+    // Build metadata for current visible lines.
+    PaintedLineMeta stack_cur[128];
+    PaintedLineMeta *cur = stack_cur;
+    uint32_t cur_count = 0;
+    if (vp->active_count > 128) {
+        cur = (PaintedLineMeta *)malloc(sizeof(PaintedLineMeta) * vp->active_count);
+        if (!cur) return 0;
+    }
+    for (uint32_t i = 0; i < vp->active_count; ++i) {
+        const ActiveLine *al = &vp->active[i];
+        float draw_y = al->y_dip - vp->scroll_y_dip;
+        if (draw_y + al->height_dip < 0.0f) continue;
+        if (draw_y > view_h) break;
+        PaintedLineMeta m;
+        m.line_index = al->line_index;
+        m.base_u16 = al->base_u16;
+        m.content_hash = vp_line_content_hash(vp, al);
+        m.draw_y = draw_y;
+        m.height_dip = al->height_dip;
+        m.top_px = (int32_t)floorf(draw_y * scale);
+        m.bottom_px = (int32_t)ceilf((draw_y + al->height_dip) * scale);
+        cur[cur_count++] = m;
+    }
+
+    RECT rc = { 0, 0, (LONG)w, (LONG)h };
+    int ok = 1;
+    if (!vp->back_valid || vp->back_env_hash != env_hash) {
+        if (FAILED(vp->dc_rt->BindDC(vp->back_dc, &rc))) {
+            ok = 0;
+        } else {
+            vp->dc_rt->BeginDraw();
+            draw_with_target(vp, vp->dc_rt, &vp->dc_brushes);
+            ok = SUCCEEDED(vp->dc_rt->EndDraw()) ? 1 : 0;
+        }
+    } else {
+        DirtyBand dirty[8];
+        int dirty_count = 0;
+
+        // Detect uniform integer-pixel vertical scroll shift for DIB memmove scroll-blit.
+        int did_scroll_blit = 0;
+        if (vp->back_line_count > 0 && cur_count > 0) {
+            int32_t cand_dy = 0;
+            float cand_dy_dip = 0.0f;
+            int found_cand = 0;
+            for (uint32_t i = 0; i < cur_count && !found_cand; ++i) {
+                for (uint32_t j = 0; j < vp->back_line_count; ++j) {
+                    const PaintedLineMeta *p = &vp->back_lines[j];
+                    if (p->content_hash != 0 &&
+                        p->line_index == cur[i].line_index &&
+                        p->base_u16 == cur[i].base_u16 &&
+                        p->content_hash == cur[i].content_hash) {
+                        float dy_dip = cur[i].draw_y - p->draw_y;
+                        float dy_f = dy_dip * scale;
+                        int32_t dy_px = (int32_t)lrintf(dy_f);
+                        if (dy_px != 0 && abs(dy_px) < (int32_t)h && fabsf(dy_f - (float)dy_px) < 0.01f) {
+                            cand_dy = dy_px;
+                            cand_dy_dip = dy_dip;
+                            found_cand = 1;
+                        }
+                        break;
+                    }
+                }
+            }
+            if (found_cand) {
+                uint32_t matches = 0;
+                for (uint32_t i = 0; i < cur_count; ++i) {
+                    for (uint32_t j = 0; j < vp->back_line_count; ++j) {
+                        const PaintedLineMeta *p = &vp->back_lines[j];
+                        if (p->content_hash != 0 &&
+                            p->line_index == cur[i].line_index &&
+                            p->base_u16 == cur[i].base_u16 &&
+                            p->content_hash == cur[i].content_hash &&
+                            p->top_px >= 0 && p->bottom_px <= (int32_t)h &&
+                            fabsf((cur[i].draw_y - p->draw_y) * scale - (float)cand_dy) < 0.01f) {
+                            matches++;
+                            break;
+                        }
+                    }
+                }
+                if (matches >= 2 || (matches > 0 && matches * 2 >= cur_count)) {
+                    GdiFlush();
+                    size_t stride = (size_t)w * 4;
+                    uint8_t *bytes = (uint8_t *)vp->back_bits;
+                    if (cand_dy > 0) {
+                        uint32_t shift = (uint32_t)cand_dy;
+                        memmove(bytes + (size_t)shift * stride, bytes, (size_t)(h - shift) * stride);
+                        add_dirty_band(dirty, &dirty_count, 8, 0, cand_dy + 1, (int32_t)h);
+                    } else {
+                        uint32_t shift = (uint32_t)(-cand_dy);
+                        memmove(bytes, bytes + (size_t)shift * stride, (size_t)(h - shift) * stride);
+                        add_dirty_band(dirty, &dirty_count, 8, (int32_t)(h - shift) - 1, (int32_t)h, (int32_t)h);
+                    }
+                    for (uint32_t j = 0; j < vp->back_line_count; ++j) {
+                        PaintedLineMeta *p = &vp->back_lines[j];
+                        if (p->top_px < 0 || p->bottom_px > (int32_t)h) {
+                            // Partially clipped before shift: invalidate so newly revealed pixels redraw.
+                            p->content_hash = 0;
+                        } else {
+                            p->draw_y += cand_dy_dip;
+                            p->top_px += cand_dy;
+                            p->bottom_px += cand_dy;
+                            if (p->bottom_px <= 0 || p->top_px >= (int32_t)h) p->content_hash = 0;
+                        }
+                    }
+                    did_scroll_blit = 1;
+                }
+            }
+        }
+
+        // Mark every changed, new, or moved current line dirty.
+        for (uint32_t i = 0; i < cur_count; ++i) {
+            int unchanged = 0;
+            for (uint32_t j = 0; j < vp->back_line_count; ++j) {
+                const PaintedLineMeta *p = &vp->back_lines[j];
+                if (p->content_hash == cur[i].content_hash &&
+                    p->line_index == cur[i].line_index &&
+                    p->base_u16 == cur[i].base_u16 &&
+                    fabsf(p->draw_y - cur[i].draw_y) < 0.001f &&
+                    fabsf(p->height_dip - cur[i].height_dip) < 0.001f) {
+                    unchanged = 1;
+                    break;
+                }
+            }
+            if (!unchanged) {
+                add_dirty_band(dirty, &dirty_count, 8, cur[i].top_px - 1, cur[i].bottom_px + 1, (int32_t)h);
+            }
+        }
+        // Mark vacated bands from previous lines that no longer match.
+        for (uint32_t j = 0; j < vp->back_line_count; ++j) {
+            const PaintedLineMeta *p = &vp->back_lines[j];
+            if (p->content_hash == 0 && !did_scroll_blit) continue;
+            if (p->bottom_px <= 0 || p->top_px >= (int32_t)h) continue;
+            int kept = 0;
+            if (p->content_hash != 0) {
+                for (uint32_t i = 0; i < cur_count; ++i) {
+                    if (p->content_hash == cur[i].content_hash &&
+                        p->line_index == cur[i].line_index &&
+                        p->base_u16 == cur[i].base_u16 &&
+                        fabsf(p->draw_y - cur[i].draw_y) < 0.001f &&
+                        fabsf(p->height_dip - cur[i].height_dip) < 0.001f) {
+                        kept = 1;
+                        break;
+                    }
+                }
+            }
+            if (!kept) {
+                add_dirty_band(dirty, &dirty_count, 8, p->top_px - 1, p->bottom_px + 1, (int32_t)h);
+            }
+        }
+
+        if (dirty_count > 0) {
+            float gutter_w = np_vp_gutter_width_dip(vp);
+            float origin_x = vp_text_origin_x(vp);
+            for (int b = 0; b < dirty_count && ok; ++b) {
+                RECT band_rc = { 0, dirty[b].y0, (LONG)w, dirty[b].y1 };
+                if (FAILED(vp->dc_rt->BindDC(vp->back_dc, &band_rc))) {
+                    ok = 0;
+                    break;
+                }
+                float top_dip = (float)dirty[b].y0 / scale;
+                float bot_dip = (float)dirty[b].y1 / scale;
+                vp->dc_rt->BeginDraw();
+                vp->dc_rt->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_CLEARTYPE);
+                vp->dc_rt->SetTransform(D2D1::Matrix3x2F::Translation(0.0f, -top_dip));
+                D2D1_RECT_F band_dip = D2D1::RectF(0.0f, top_dip, view_w, bot_dip);
+                vp->dc_rt->FillRectangle(band_dip, vp->dc_brushes.page);
+                if (gutter_w > 0.0f) {
+                    D2D1_RECT_F gclip = D2D1::RectF(0.0f, top_dip, gutter_w, bot_dip);
+                    vp->dc_rt->FillRectangle(gclip, vp->dc_brushes.gutter_bg);
+                }
+                for (uint32_t i = 0; i < vp->active_count; ++i) {
+                    const ActiveLine *al = &vp->active[i];
+                    float draw_y = al->y_dip - vp->scroll_y_dip;
+                    if (draw_y + al->height_dip < top_dip - 1.0f) continue;
+                    if (draw_y > bot_dip + 1.0f) break;
+                    draw_line_item(vp, vp->dc_rt, &vp->dc_brushes, al, draw_y, view_w, view_h, gutter_w, origin_x);
+                }
+                vp->dc_rt->SetTransform(D2D1::Matrix3x2F::Identity());
+                if (FAILED(vp->dc_rt->EndDraw())) ok = 0;
+            }
+        }
+    }
+
+    if (ok) {
+        if (cur_count > vp->back_line_cap) {
+            PaintedLineMeta *grown = (PaintedLineMeta *)realloc(vp->back_lines, sizeof(PaintedLineMeta) * cur_count);
+            if (grown) {
+                vp->back_lines = grown;
+                vp->back_line_cap = cur_count;
+            }
+        }
+        if (vp->back_lines && cur_count <= vp->back_line_cap) {
+            if (cur_count > 0) memcpy(vp->back_lines, cur, sizeof(PaintedLineMeta) * cur_count);
+            vp->back_line_count = cur_count;
+            vp->back_env_hash = env_hash;
+            vp->back_valid = 1;
+            vp->back_dirty = 0;
+        } else {
+            vp->back_valid = 0;
+            vp->back_dirty = 1;
+        }
+    } else {
+        vp->back_valid = 0;
+        vp->back_dirty = 1;
+    }
+
+    if (cur != stack_cur) free(cur);
+    return ok;
 }
 
 // Forward declarations for UI Automation provider teardown/lookup.
@@ -979,6 +1421,9 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case NP_PAINT_REVISION: return (LRESULT)vp->painted_revision;
         case NP_SCROLL_PAINT: return (LRESULT)vp->scroll_paints;
         case NP_PAINT_COUNT: return (LRESULT)vp->paint_count;
+        case NP_TIME_WINDOW_US: return (LRESULT)vp->window_create_us;
+        case NP_TIME_GFX_US: return (LRESULT)vp->gfx_init_us;
+        case NP_TIME_FIRST_PAINT_US: return (LRESULT)vp->first_paint_us;
         }
         return 0;
     case WM_GETDLGCODE:
@@ -1188,6 +1633,7 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     relayout_active_lines(vp);
                 }
                 clamp_scroll(vp);
+                vp->back_dirty = 1;
                 vp->needs_sync = 1;
                 PostMessageW(hwnd, WM_NULL, 0, 0);
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -1207,6 +1653,7 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     if (vp->dc_rt) vp->dc_rt->SetDpi((float)ndpi, (float)ndpi);
                     relayout_active_lines(vp);
                     clamp_scroll(vp);
+                    vp->back_dirty = 1;
                     InvalidateRect(hwnd, NULL, FALSE);
                 }
             }
@@ -1223,6 +1670,7 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 vp->scroll_y_dip += step;
                 clamp_scroll(vp);
+                vp->back_dirty = 1;
                 InvalidateRect(hwnd, NULL, FALSE);
             }
         }
@@ -1239,6 +1687,7 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             vp->scroll_x_dip += step;
             clamp_scroll(vp);
+            vp->back_dirty = 1;
             InvalidateRect(hwnd, NULL, FALSE);
         }
         return 0;
@@ -1253,8 +1702,40 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps;
-        BeginPaint(hwnd, &ps);
-        int drawn = vp && np_vp_render_hwnd(vp);
+        HDC hdc = BeginPaint(hwnd, &ps);
+        int drawn = 0;
+        if (vp) {
+            if (vp->engine_hosted && vp->active_count == 0) {
+                // Paint theme background with GDI before first frame is pushed (avoids D2D init before ShowWindow).
+                COLORREF bg = vp->dark_theme ? RGB(0x18, 0x1a, 0x1f) : RGB(0xff, 0xff, 0xff);
+                HBRUSH br = CreateSolidBrush(bg);
+                if (br) { FillRect(hdc, &ps.rcPaint, br); DeleteObject(br); }
+            } else {
+                uint64_t t0 = vp->paint_count == 0 ? vp_qpc_now() : 0;
+                uint64_t gfx_before = vp->gfx_init_us;
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                uint32_t w = rc.right > rc.left ? (uint32_t)(rc.right - rc.left) : 0;
+                uint32_t h = rc.bottom > rc.top ? (uint32_t)(rc.bottom - rc.top) : 0;
+                if (w > 0 && h > 0) {
+                    int need_update = !vp->back_valid || vp->back_dirty || vp->back_w != w || vp->back_h != h;
+                    drawn = need_update ? render_back_buffer(vp, w, h) : 1;
+                    if (drawn && vp->back_dc) {
+                        int pw = ps.rcPaint.right - ps.rcPaint.left;
+                        int ph = ps.rcPaint.bottom - ps.rcPaint.top;
+                        if (pw > 0 && ph > 0) {
+                            BitBlt(hdc, ps.rcPaint.left, ps.rcPaint.top, pw, ph,
+                                   vp->back_dc, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+                        }
+                    }
+                }
+                if (drawn && vp->paint_count == 0 && t0 != 0) {
+                    uint64_t total_us = vp_qpc_us(t0, vp_qpc_now());
+                    uint64_t gfx_delta = vp->gfx_init_us - gfx_before;
+                    vp->first_paint_us = total_us > gfx_delta ? (total_us - gfx_delta) : 0;
+                }
+            }
+        }
         EndPaint(hwnd, &ps);
         if (drawn && vp->active_count) {
             const ActiveLine &top = vp->active[0];
@@ -1287,7 +1768,7 @@ NpViewport *np_vp_create(int software_only) {
     if (!vp) return NULL;
 
     vp->software_only = software_only ? 1 : 0;
-    vp->using_software = vp->software_only;
+    vp->using_software = 1;
     wcsncpy_s(vp->font_face, LF_FACESIZE, L"Consolas", _TRUNCATE);
     vp->font_points = 12.0f;
     vp->zoom_pct = 100;
@@ -1298,23 +1779,15 @@ NpViewport *np_vp_create(int software_only) {
     vp->padding_y_dip = 6.0f;
     vp->width_px = 800;
     vp->height_px = 600;
+    vp->base_line_height_dip = 19.0f;
+    vp->base_char_width_dip = 8.8f;
+    vp->back_dirty = 1;
     wcsncpy_s(vp->acc_name, 256, L"Text Editor", _TRUNCATE);
-
-    if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &vp->d2d)) || !vp->d2d) {
-        free(vp);
-        return NULL;
-    }
-    if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                   reinterpret_cast<IUnknown **>(&vp->dwrite))) || !vp->dwrite) {
-        vp->d2d->Release();
-        free(vp);
-        return NULL;
-    }
-    if (!rebuild_text_format(vp)) {
-        np_vp_destroy(vp);
-        return NULL;
-    }
     return vp;
+}
+
+void np_vp_record_window_us(NpViewport *vp, uint64_t us) {
+    if (vp) vp->window_create_us = us;
 }
 
 void np_vp_destroy(NpViewport *vp) {
@@ -1330,6 +1803,10 @@ void np_vp_destroy(NpViewport *vp) {
     clear_layout_cache(vp);
     np_vp_clear_input(vp);
     discard_hwnd_target(vp);
+    free(vp->back_lines);
+    vp->back_lines = NULL;
+    vp->back_line_count = 0;
+    vp->back_line_cap = 0;
     release_brushes(&vp->dc_brushes);
     if (vp->dc_rt) { vp->dc_rt->Release(); vp->dc_rt = NULL; }
     if (vp->format) { vp->format->Release(); vp->format = NULL; }
@@ -1388,7 +1865,7 @@ void np_vp_set_style(NpViewport *vp, const wchar_t *font_face, float font_points
     vp->dark_theme = dark_theme;
     vp->word_wrap = word_wrap;
 
-    if (format_changed) {
+    if (format_changed && vp->format) {
         rebuild_text_format(vp);
     }
     if (vp->hwnd_rt) {
@@ -1404,6 +1881,7 @@ void np_vp_set_style(NpViewport *vp, const wchar_t *font_face, float font_points
         vp->scroll_x_dip = 0.0f;
     }
     clamp_scroll(vp);
+    vp->back_dirty = 1;
     if (vp->hwnd) {
         InvalidateRect(vp->hwnd, NULL, FALSE);
     }
@@ -1415,6 +1893,7 @@ void np_vp_set_padding(NpViewport *vp, float padding_x_dip, float padding_y_dip)
     vp->padding_y_dip = padding_y_dip >= 0.0f ? padding_y_dip : 0.0f;
     relayout_active_lines(vp);
     clamp_scroll(vp);
+    vp->back_dirty = 1;
 }
 
 void np_vp_set_viewport_size(NpViewport *vp, uint32_t width_px, uint32_t height_px) {
@@ -1422,6 +1901,7 @@ void np_vp_set_viewport_size(NpViewport *vp, uint32_t width_px, uint32_t height_
     uint32_t nw = width_px > 0 ? width_px : 1;
     uint32_t nh = height_px > 0 ? height_px : 1;
     int width_changed = (vp->width_px != nw);
+    int size_changed = width_changed || (vp->height_px != nh);
     vp->width_px = nw;
     vp->height_px = nh;
     if (vp->hwnd_rt) {
@@ -1431,6 +1911,7 @@ void np_vp_set_viewport_size(NpViewport *vp, uint32_t width_px, uint32_t height_
         relayout_active_lines(vp);
     }
     clamp_scroll(vp);
+    if (size_changed) vp->back_dirty = 1;
 }
 
 void np_vp_set_scroll(NpViewport *vp, float scroll_y_dip, float scroll_x_dip) {
@@ -1439,8 +1920,9 @@ void np_vp_set_scroll(NpViewport *vp, float scroll_y_dip, float scroll_x_dip) {
     vp->scroll_y_dip = scroll_y_dip;
     vp->scroll_x_dip = scroll_x_dip;
     clamp_scroll(vp);
-    if (vp->hwnd && (vp->scroll_y_dip != old_y || vp->scroll_x_dip != old_x)) {
-        InvalidateRect(vp->hwnd, NULL, FALSE);
+    if (vp->scroll_y_dip != old_y || vp->scroll_x_dip != old_x) {
+        vp->back_dirty = 1;
+        if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
     }
 }
 
@@ -1501,26 +1983,24 @@ int np_vp_set_lines(NpViewport *vp, uint64_t revision, const NpLineInput *lines,
 
     recompute_line_positions(vp);
     clamp_scroll(vp);
+    vp->back_dirty = 1;
     if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
     return 1;
 }
 
 int np_vp_render_hwnd(NpViewport *vp) {
     if (!vp || !vp->hwnd) return 0;
-    if (!ensure_hwnd_target(vp)) return 0;
-    if (!ensure_brushes(vp, vp->hwnd_rt, &vp->hwnd_brushes, vp->dark_theme)) return 0;
-
-    vp->hwnd_rt->BeginDraw();
-    draw_with_target(vp, vp->hwnd_rt, &vp->hwnd_brushes);
-    HRESULT hr = vp->hwnd_rt->EndDraw();
-    if (hr == (HRESULT)D2DERR_RECREATE_TARGET) {
-        discard_hwnd_target(vp);
-        if (!ensure_hwnd_target(vp)) return 0;
-        vp->hwnd_rt->BeginDraw();
-        draw_with_target(vp, vp->hwnd_rt, &vp->hwnd_brushes);
-        hr = vp->hwnd_rt->EndDraw();
-    }
-    return SUCCEEDED(hr) ? 1 : 0;
+    RECT rc;
+    GetClientRect(vp->hwnd, &rc);
+    uint32_t w = rc.right > rc.left ? (uint32_t)(rc.right - rc.left) : 0;
+    uint32_t h = rc.bottom > rc.top ? (uint32_t)(rc.bottom - rc.top) : 0;
+    if (w == 0 || h == 0) return 0;
+    if (!render_back_buffer(vp, w, h)) return 0;
+    HDC hdc = GetDC(vp->hwnd);
+    if (!hdc) return 0;
+    BitBlt(hdc, 0, 0, (int)w, (int)h, vp->back_dc, 0, 0, SRCCOPY);
+    ReleaseDC(vp->hwnd, hdc);
+    return 1;
 }
 
 int np_vp_render_to_dc(NpViewport *vp, HDC dc, uint32_t width_px, uint32_t height_px) {
@@ -1533,6 +2013,14 @@ int np_vp_render_to_dc(NpViewport *vp, HDC dc, uint32_t width_px, uint32_t heigh
     draw_with_target(vp, vp->dc_rt, &vp->dc_brushes);
     HRESULT hr = vp->dc_rt->EndDraw();
     return SUCCEEDED(hr) ? 1 : 0;
+}
+
+int np_vp_copy_back_buffer(NpViewport *vp, uint32_t *bgra_pixels, uint32_t width_px, uint32_t height_px) {
+    if (!vp || !bgra_pixels || !vp->back_valid || !vp->back_bits) return 0;
+    if (vp->back_w != width_px || vp->back_h != height_px) return 0;
+    GdiFlush();
+    memcpy(bgra_pixels, vp->back_bits, (size_t)width_px * (size_t)height_px * 4);
+    return 1;
 }
 
 int np_vp_render_to_dib(NpViewport *vp, uint32_t *bgra_pixels, uint32_t width_px, uint32_t height_px) {
@@ -1834,6 +2322,7 @@ int32_t np_vp_end_frame(uint64_t handle) {
     vp->ready_revision = vp->revision;
     recompute_line_positions(vp);
     clamp_scroll(vp);
+    vp->back_dirty = 1;
     if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
     return 1;
 }
@@ -1942,6 +2431,7 @@ class VpUiaTextRange : public ITextRangeProvider {
     LONG refs_;
     NpViewport *vp_;
     VpUiaProvider *owner_;
+    uint64_t doc_epoch_;
     uint32_t start_;
     uint32_t end_;
 
@@ -2073,6 +2563,11 @@ public:
         if (!out) return E_POINTER;
         *out = NULL;
         if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        // Stale ranges from a previous tab/document never expose another document's text.
+        if (doc_epoch_ != vp_->acc_doc_epoch) {
+            *out = SysAllocStringLen(L"", 0);
+            return *out ? S_OK : E_OUTOFMEMORY;
+        }
         uint32_t len = vp_->acc_text_len;
         uint32_t s = start_ <= len ? start_ : len;
         uint32_t e = end_ <= len ? end_ : len;
@@ -2131,7 +2626,7 @@ public:
     }
 
     HRESULT STDMETHODCALLTYPE Select() override {
-        if (!vp_) return UIA_E_ELEMENTNOTAVAILABLE;
+        if (!vp_ || doc_epoch_ != vp_->acc_doc_epoch) return UIA_E_ELEMENTNOTAVAILABLE;
         vp_->acc_sel_start = start_;
         vp_->acc_sel_end = end_;
         return S_OK;
@@ -2334,7 +2829,7 @@ public:
 };
 
 VpUiaTextRange::VpUiaTextRange(NpViewport *vp, VpUiaProvider *owner, uint32_t s, uint32_t e)
-    : refs_(1), vp_(vp), owner_(owner), start_(s), end_(e) {
+    : refs_(1), vp_(vp), owner_(owner), doc_epoch_(vp ? vp->acc_doc_epoch : 0), start_(s), end_(e) {
     if (owner_) owner_->AddRef();
 }
 
@@ -2414,6 +2909,7 @@ void np_vp_set_composition(NpViewport *vp, uint64_t line_index, uint32_t start_u
     }
     vp->comp_start_u16 = start_u16;
     vp->comp_len_u16 = len_u16;
+    vp->back_dirty = 1;
     if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
 }
 
@@ -2431,9 +2927,16 @@ void np_vp_set_accessible_state(NpViewport *vp, const wchar_t *name,
                                 uint32_t sel_start_u16, uint32_t sel_end_u16,
                                 int read_only) {
     if (!vp) return;
-    if (name && *name) {
+    int doc_switched = 0;
+    if (!name || !*name) {
+        // Explicit tab switch / reset invalidates any previously acquired text ranges.
+        doc_switched = 1;
+    } else {
+        if (wcscmp(vp->acc_name, name) != 0) doc_switched = 1;
         wcsncpy_s(vp->acc_name, 256, name, _TRUNCATE);
     }
+    if (vp->acc_read_only != (read_only ? 1 : 0)) doc_switched = 1;
+    if (doc_switched) vp->acc_doc_epoch++;
     int text_changed = (vp->acc_text_len != text_len) ||
                        (text_len > 0 && text && vp->acc_text && memcmp(vp->acc_text, text, text_len * sizeof(wchar_t)) != 0);
     int sel_changed = (vp->acc_sel_start != sel_start_u16) || (vp->acc_sel_end != sel_end_u16);
@@ -2556,7 +3059,7 @@ void np_vp_set_acc_ffi(uint64_t handle, const uint16_t *name, size_t name_len,
         memcpy(nbuf, name, n * sizeof(wchar_t));
         nbuf[n] = 0;
     } else {
-        wcsncpy_s(nbuf, 256, L"Text Editor", _TRUNCATE);
+        nbuf[0] = 0;
     }
     np_vp_set_accessible_state(vp, nbuf, (const wchar_t *)text, (uint32_t)text_len, sel_start, sel_end, read_only);
 }
@@ -2597,12 +3100,16 @@ uint32_t np_vp_datetime_ffi(uint16_t *buf, size_t cap) {
 
 void np_vp_set_chrome_options(NpViewport *vp, int show_line_numbers, int highlight_current_line, uint64_t total_lines) {
     if (!vp) return;
-    int changed_gutter = (vp->show_line_numbers != (show_line_numbers ? 1 : 0)) || (vp->total_lines != total_lines);
+    float old_gw = np_vp_gutter_width_dip(vp);
+    int old_hl = vp->highlight_current_line;
     vp->show_line_numbers = show_line_numbers ? 1 : 0;
     vp->highlight_current_line = highlight_current_line ? 1 : 0;
     vp->total_lines = total_lines > 0 ? total_lines : 1;
-    if (changed_gutter) {
-        if (vp->word_wrap) relayout_active_lines(vp);
+    float new_gw = np_vp_gutter_width_dip(vp);
+    int gutter_changed = fabsf(old_gw - new_gw) > 0.01f;
+    if (gutter_changed || old_hl != vp->highlight_current_line) {
+        if (gutter_changed && vp->word_wrap) relayout_active_lines(vp);
+        vp->back_dirty = 1;
         if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
     }
 }
@@ -2637,6 +3144,7 @@ int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_li
         memcpy(al->highlights, highlights, sizeof(NpHighlightSpan) * highlight_count);
         al->highlight_count = highlight_count;
     }
+    vp->back_dirty = 1;
     return 1;
 }
 
@@ -2660,6 +3168,13 @@ float np_vp_take_wheel_ffi(uint64_t handle) {
     float d = vp->pending_wheel_dip;
     vp->pending_wheel_dip = 0.0f;
     return d;
+}
+
+void np_vp_present_ffi(uint64_t handle) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (vp && vp->hwnd && IsWindowVisible(vp->hwnd)) {
+        UpdateWindow(vp->hwnd);
+    }
 }
 
 int32_t np_vp_uia_active_ffi(uint64_t handle) {

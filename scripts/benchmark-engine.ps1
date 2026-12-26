@@ -1,6 +1,7 @@
 ﻿#requires -Version 7.4
 param(
     [ValidateRange(1, 50)][int]$Rounds = 8,
+    [ValidateRange(0, 20)][int]$ProbeRounds = 0,
     [switch]$Stress,
     [switch]$EditProbe,
     [switch]$CodeProbe,
@@ -40,11 +41,11 @@ if ($Stress) {
     $info.probe = $true
 } elseif ($EditProbe) {
     $cases = [ordered]@{ '1MiB' = 'sample.ts' }
-    $info.rounds = 0
+    $info.rounds = $ProbeRounds
     $info.probe = $true
 } elseif ($CodeProbe) {
     $cases = [ordered]@{ '1MiB-TS' = 'code.ts' }
-    $info.rounds = 0
+    $info.rounds = $ProbeRounds
     $info.probe = $true
 }
 
@@ -96,6 +97,7 @@ for ($round = 0; $round -le $info.rounds; $round++) {
             $row = [pscustomobject]@{
                 round = $round; scenario = $case; app = $backend
                 ready_ms = $s.ready_ms; first_paint_ms = $s.first_paint_ms
+                window_ms = $s.window_ms; gfx_ms = $s.gfx_ms; first_paint_draw_ms = $s.first_paint_draw_ms
                 cpu_ms = $s.cpu_ms; working_mib = $s.working_mib
                 private_mib = $s.private_mib; peak_working_mib = $s.peak_working_mib
                 close_ms = $s.close_ms

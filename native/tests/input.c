@@ -231,12 +231,41 @@ static void verify_uia_screen_reader_access(NpViewport *vp, HWND hwnd) {
     SafeArrayDestroy(rects);
 
     // A previously acquired range must not retain text after switching to a
-    // document whose full UIA snapshot is unavailable.
-    np_vp_set_accessible_state(vp, L"Large.txt", NULL, 0, 0, 0, 1);
-    BSTR cleared = NULL;
-    assert(SUCCEEDED(sel_range->lpVtbl->GetText(sel_range, -1, &cleared)));
-    assert(SysStringLen(cleared) == 0);
-    SysFreeString(cleared);
+    // document whose full UIA snapshot is unavailable or switching to another tab.
+    np_vp_set_accessible_state(vp, L"Large.txt", L"bounded window text", 19, 0, 7, 1);
+    BSTR stale = NULL;
+    assert(SUCCEEDED(sel_range->lpVtbl->GetText(sel_range, -1, &stale)));
+    assert(SysStringLen(stale) == 0);
+    SysFreeString(stale);
+    assert(sel_range->lpVtbl->Select(sel_range) == UIA_E_ELEMENTNOTAVAILABLE);
+
+    // Newly acquired range reads the bounded window and refuses SetValue (read-only).
+    ITextRangeProvider *large_range = NULL;
+    assert(SUCCEEDED(tp->lpVtbl->get_DocumentRange(tp, &large_range)) && large_range);
+    BSTR bounded = NULL;
+    assert(SUCCEEDED(large_range->lpVtbl->GetText(large_range, -1, &bounded)) && bounded);
+    assert(wcscmp(bounded, L"bounded window text") == 0);
+    SysFreeString(bounded);
+
+    IUnknown *ro_unk = NULL;
+    assert(SUCCEEDED(prov->lpVtbl->GetPatternProvider(prov, UIA_ValuePatternId, &ro_unk)) && ro_unk);
+    IValueProvider *ro_pat = NULL;
+    assert(SUCCEEDED(ro_unk->lpVtbl->QueryInterface(ro_unk, &IID_IValueProvider, (void **)&ro_pat)) && ro_pat);
+    BOOL ro_flag = FALSE;
+    assert(SUCCEEDED(ro_pat->lpVtbl->get_IsReadOnly(ro_pat, &ro_flag)) && ro_flag);
+    assert(ro_pat->lpVtbl->SetValue(ro_pat, L"overwrite") == E_ACCESSDENIED);
+    ro_pat->lpVtbl->Release(ro_pat);
+    ro_unk->lpVtbl->Release(ro_unk);
+
+    // Explicit tab reset (empty name, e.g. switching between two Untitled tabs) invalidates old range.
+    np_vp_set_accessible_state(vp, L"", NULL, 0, 0, 0, 1);
+    np_vp_set_accessible_state(vp, L"Untitled", L"second untitled", 15, 0, 0, 0);
+    BSTR stale2 = NULL;
+    assert(SUCCEEDED(large_range->lpVtbl->GetText(large_range, -1, &stale2)));
+    assert(SysStringLen(stale2) == 0);
+    SysFreeString(stale2);
+    large_range->lpVtbl->Release(large_range);
+
     sel_range->lpVtbl->Release(sel_range);
     sel_unk->lpVtbl->Release(sel_unk);
     SafeArrayDestroy(sel_sa);

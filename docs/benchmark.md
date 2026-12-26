@@ -1,5 +1,36 @@
 # Windows editor benchmark · 26 December 2026
 
+## Phase 11 — Stability and performance (v0.3.1 repeated results)
+
+Measured on the same Windows x64 machine (AMD Ryzen 7 4800H, 16 logical CPUs, Windows build 26100) comparing the Phase 11 starting baseline (`v0.3.0`) against `v0.3.1` (1,033,216 B / 1,009.00 KiB executable, 0 bundled DLLs) using paired alternating rounds after warm-up.
+
+### Startup, phase breakdown, and memory (8 measured pairs)
+
+| Workload | RichEdit ready | v0.3.0 Engine ready | v0.3.1 Engine ready | v0.3.0 → v0.3.1 first paint | RichEdit WS | v0.3.0 → v0.3.1 Engine WS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Blank | 97.05 ms | 96.16 ms | **83.68 ms** | 192.70 → **126.72 ms** | 21.52 MiB | 32.74 → **29.21 MiB** |
+| 64 KiB | 124.16 ms | 98.78 ms | **86.15 ms** | 231.64 → **152.57 ms** | 22.53 MiB | 36.05 → 37.30 MiB |
+| 1 MiB | 396.08 ms | 99.38 ms | **84.09 ms** | 225.28 → **155.84 ms** | 26.82 MiB | 37.06 → 38.31 MiB |
+
+In-process `QueryPerformanceCounter` breakdown of `v0.3.1` Blood startup (medians across 8 measured rounds):
+- **Blank**: window creation **15.52 ms**, DirectWrite/Direct2D init **31.86 ms**, first text paint draw **4.75 ms**.
+- **1 MiB**: window creation **16.16 ms**, DirectWrite/Direct2D init **32.47 ms**, first text paint draw **26.08 ms**.
+
+### Mixed-script typing and scrolling (3 measured pairs after warm-up)
+
+Each fixture ran 3 measured pairs after a warm-up round (160 typed characters + 60 acknowledged scroll steps per sample). Per-band `BindDC` dirty-line redraws, pixel-snapped layout/scroll positions, DIB `memmove` scroll-blits, and immediate `UpdateWindow` presentation cut mixed-emoji paint latency by **67.7%** and more than doubled mixed-emoji scroll throughput:
+
+| Metric | TypeScript RichEdit | TypeScript Engine v0.3.1 | Mixed-emoji RichEdit | Mixed-emoji Engine v0.3.1 |
+| --- | ---: | ---: | ---: | ---: |
+| First completed paint | 224.15 ms | **117.72 ms** | 431.60 ms | **141.81 ms** |
+| First edit through paint | 26.87 ms | **3.64 ms** | 16.92 ms | **9.23 ms** |
+| Character handling p95 | 4.65 ms | **3.18 ms** | 5.00 ms | 5.04 ms |
+| Input through paint p95 | 28.73 ms | **4.11 ms** | 19.74 ms | **6.13 ms** |
+| Longest recovery pause | 1.52 ms | 1.71 ms | 1.64 ms | 1.74 ms |
+| Changed scroll paints/s | 29.8 | **377.2** | 30.0 | **162.7** |
+
+[Phase 11 baseline startup](../logs/benchmark-engine-20261226-201642-p11-base.csv) · [v0.3.1 8-round startup](../logs/benchmark-engine-20261226-203715-v031.csv) · [v0.3.1 mixed-emoji 3-round](../logs/benchmark-engine-20261226-204455-v031-emoji-final.csv) · [v0.3.1 TypeScript 3-round](../logs/benchmark-engine-20261226-204710-v031-ts-final.csv)
+
 ## Blood editor engine vs RichEdit (Phase 9 paired results)
 
 The original startup and memory trials used a single 1,003,008-byte executable (979.50 KiB) with both backends. The revised typing and scrolling probes below used the 997.50 KiB beta. We ran paired trials comparing RichEdit against Blood (Blood piece-tree buffer + DirectWrite/Direct2D viewport) on the same Windows machine, alternating which backend launched first in each round.

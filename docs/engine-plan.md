@@ -1,6 +1,13 @@
 # Building the editor engine in Blood
 
-**Status — Phases 0–10 complete.** The [editor](guide.md) uses Blood by default and includes a RichEdit fallback via `--richedit`. See the [paired Phase 9 benchmarks](benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results).
+**Status — Phases 0–11 complete.** The [editor](guide.md) uses Blood by default and includes a RichEdit fallback via `--richedit`. See the [Phase 11 repeated benchmarks](benchmark.md#phase-11-stability-and-performance-v031-repeated-results).
+
+## Roadmap phases
+
+| Plan | Target | Status | Goal |
+| --- | --- | --- | --- |
+| [Phase 11 — Stability and performance](phase-11-stability-and-performance.md) | v0.3.1 | Complete | Verified sustained crash recovery and file integrity; profiled startup/memory and optimized mixed-script rendering and bounded UIA access. |
+| [Phase 12 — Code editing](phase-12-code-editing.md) | v0.4.0 | Next | Add line commands, bracket insertion, navigation, folding, regex search and word completion. |
 
 ## Why build an engine?
 

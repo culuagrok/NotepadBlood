@@ -96,3 +96,31 @@ test "accessible snapshot reports exact UTF-16 text and selection across emoji" 
     assert snap.caret_col_u16 == 9u32
     assert utf16_to_str(snap.text_utf16)? == "Hội An 📝\nLine 2"
 }
+
+test "accessible bounded snapshot transitions cleanly across the 256 KiB limit" {
+    // 1. Just below and exactly at 256 KiB -> full, read-write snapshot.
+    let at_limit = std.text.repeat("a", 262144u64)
+    let ed_at = Editor.from_str(move at_limit)
+    let snap_at = ed_at.accessible_bounded_snapshot(ACCESSIBLE_FULL_LIMIT_BYTES)?
+    assert !snap_at.is_bounded
+    assert snap_at.text_utf16.len() == 262144u64
+
+    // 2. Just above 256 KiB (262145 bytes) with Vietnamese + emoji near middle -> bounded read-only window.
+    let big = std.text.repeat("x", 150000u64)
+    let mark_start = big.len()
+    big.push("Hội An 📝")
+    let mark_end = big.len()
+    big.push(std.text.repeat("y", 150000u64))
+    assert big.len() > ACCESSIBLE_FULL_LIMIT_BYTES
+
+    let ed_big = Editor.from_str(move big)
+    ed_big.set_selections(SelectionSet.single(Selection.new(mark_start, mark_end)))?
+    let snap_big = ed_big.accessible_bounded_snapshot(ACCESSIBLE_FULL_LIMIT_BYTES)?
+    assert snap_big.is_bounded
+    assert snap_big.window_start_byte > 0u64
+    assert snap_big.text_utf16.len() <= ACCESSIBLE_WINDOW_BYTES
+    let decoded = utf16_to_str(snap_big.text_utf16)?
+    assert decoded.contains("Hội An 📝")
+    let sel_u16 = snap_big.text_utf16[snap_big.sel_start_u16.to_u64()..snap_big.sel_end_u16.to_u64()]
+    assert utf16_to_str(sel_u16)? == "Hội An 📝"
+}

@@ -218,6 +218,12 @@ pub fn Editor.dispatch(mut e: Editor, move cmd: InputCommand) -> InputOutcome fa
     }
 }
 
+/// Threshold below which UI Automation exposes the full document read-write (256 KiB).
+pub const ACCESSIBLE_FULL_LIMIT_BYTES: u64 = 262144u64
+
+/// Maximum UTF-8 slice exposed as a bounded read-only window for documents above `ACCESSIBLE_FULL_LIMIT_BYTES`.
+pub const ACCESSIBLE_WINDOW_BYTES: u64 = 65536u64
+
 /// Accessible snapshot for screen readers (Windows UI Automation).
 pub struct AccessibleSnapshot {
     pub text_utf16: Vec<u16>
@@ -226,6 +232,8 @@ pub struct AccessibleSnapshot {
     pub caret_line: u64
     pub caret_col_u16: u32
     pub line_count: u64
+    pub is_bounded: bool = false
+    pub window_start_byte: u64 = 0u64
 }
 
 /// Build a consistent UTF-16 accessible text + selection snapshot from `Editor`.
@@ -243,5 +251,59 @@ pub fn Editor.accessible_snapshot(e: Editor) -> AccessibleSnapshot fails { EditE
         caret_line: caret_pos.line,
         caret_col_u16: caret_pos.col_utf16.to_u32(),
         line_count: e.line_count(),
+        is_bounded: false,
+        window_start_byte: 0u64,
+    }
+}
+
+/// Build an accessible snapshot: full document when `byte_len <= full_limit_bytes`,
+/// or a bounded read-only UTF-16 window centered on the primary caret/selection for larger documents.
+pub fn Editor.accessible_bounded_snapshot(e: Editor, full_limit_bytes: u64) -> AccessibleSnapshot fails { EditError } {
+    let total = e.byte_len()
+    if total <= full_limit_bytes {
+        return e.accessible_snapshot()?
+    }
+    let b = e.buffer()
+    let prim = e.primary_selection()
+    let focus = prim.head
+    let half = ACCESSIBLE_WINDOW_BYTES / 2u64
+    let win_start = if focus > half { focus - half } else { 0u64 }
+    let win_end = if total - win_start > ACCESSIBLE_WINDOW_BYTES {
+        win_start + ACCESSIBLE_WINDOW_BYTES
+    } else {
+        total
+    }
+    if win_end == total && total > ACCESSIBLE_WINDOW_BYTES {
+        win_start = total - ACCESSIBLE_WINDOW_BYTES
+    }
+    // Snap to valid UTF-8 scalar boundaries.
+    while win_start < total && !b.is_char_boundary(win_start) { win_start += 1u64 }
+    while win_end > win_start && !b.is_char_boundary(win_end) { win_end -= 1u64 }
+    // Ensure primary selection start sits inside the window when possible.
+    let sel_s = prim.start()
+    let sel_e = prim.end()
+    if sel_s < win_start && sel_s + ACCESSIBLE_WINDOW_BYTES >= focus {
+        win_start = sel_s
+        while win_start > 0u64 && !b.is_char_boundary(win_start) { win_start -= 1u64 }
+        win_end = std.num.min(total, win_start + ACCESSIBLE_WINDOW_BYTES)
+        while win_end > win_start && !b.is_char_boundary(win_end) { win_end -= 1u64 }
+    }
+
+    let seg = try { b.slice(win_start, win_end)? } catch { err => fail EditError.Buffer { err: err } }
+    let u16_text = slice_to_utf16(seg)
+    let rel_s = if sel_s <= win_start { 0u64 } else if sel_s >= win_end { seg.len() } else { sel_s - win_start }
+    let rel_e = if sel_e <= win_start { 0u64 } else if sel_e >= win_end { seg.len() } else { sel_e - win_start }
+    let s_u16 = try { utf8_byte_to_utf16(seg, rel_s)? } catch { err => fail EditError.Buffer { err: err } }
+    let e_u16 = try { utf8_byte_to_utf16(seg, rel_e)? } catch { err => fail EditError.Buffer { err: err } }
+    let caret_pos = try { b.byte_to_utf16_pos(ByteOffset.new(focus))? } catch { err => fail EditError.Buffer { err: err } }
+    AccessibleSnapshot {
+        text_utf16: u16_text,
+        sel_start_u16: s_u16.value.to_u32(),
+        sel_end_u16: e_u16.value.to_u32(),
+        caret_line: caret_pos.line,
+        caret_col_u16: caret_pos.col_utf16.to_u32(),
+        line_count: e.line_count(),
+        is_bounded: true,
+        window_start_byte: win_start,
     }
 }

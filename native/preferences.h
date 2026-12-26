@@ -68,13 +68,13 @@ static void preferences_init(void) {
     DWORD len=GetEnvironmentVariableW(L"LOCALAPPDATA",pref_file,ARRAYSIZE(pref_file));
     if (!len || len+40>=ARRAYSIZE(pref_file)) { pref_file[0]=0; }
     else {
-        wcscat_s(pref_file,ARRAYSIZE(pref_file),L"\\NotepadBlood");
-        CreateDirectoryW(pref_file,NULL);
-        wcscat_s(pref_file,ARRAYSIZE(pref_file),L"\\preferences.ini");
-        GetPrivateProfileStringW(L"Editor",L"Font",pref_defaults.face,prefs.face,LF_FACESIZE,pref_file);
-        int pts=GetPrivateProfileIntW(L"Editor",L"Points",12,pref_file);
-        if (pts>=6 && pts<=72) prefs.points=pts;
-        prefs.highlight=GetPrivateProfileIntW(L"Editor",L"Highlight",1,pref_file)!=0;
+        wcscat_s(pref_file,ARRAYSIZE(pref_file),L"\\NotepadBlood\\preferences.ini");
+        if (GetFileAttributesW(pref_file) != INVALID_FILE_ATTRIBUTES) {
+            GetPrivateProfileStringW(L"Editor",L"Font",pref_defaults.face,prefs.face,LF_FACESIZE,pref_file);
+            int pts=GetPrivateProfileIntW(L"Editor",L"Points",12,pref_file);
+            if (pts>=6 && pts<=72) prefs.points=pts;
+            prefs.highlight=GetPrivateProfileIntW(L"Editor",L"Highlight",1,pref_file)!=0;
+        }
     }
     pref_collect(menu_bar);
 }
@@ -106,6 +106,10 @@ static void pref_warning(HWND dlg,const WCHAR *message) {
 
 static int pref_write(const WCHAR *section,const WCHAR *key,const WCHAR *value) {
     if (!*pref_file) return 0;
+    WCHAR dir[MAX_PATH];
+    wcscpy_s(dir,ARRAYSIZE(dir),pref_file);
+    WCHAR *slash=wcsrchr(dir,L'\\');
+    if (slash) { *slash=0; CreateDirectoryW(dir,NULL); }
     // A UTF-16 BOM enables Unicode profile values, including localized font names.
     HANDLE f=CreateFileW(pref_file,GENERIC_WRITE,0,NULL,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,NULL);
     if (f!=INVALID_HANDLE_VALUE) {

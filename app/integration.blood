@@ -316,3 +316,176 @@ test "Alt Shift mouse drag keeps a grapheme column anchor" {
         assert !es.tabs[0].dirty
     }
 }
+
+test "Phase 11 file integrity: mixed line lengths, encodings, failed save, and external change" {
+    provide { std.sys.Host, native.Legacy } {
+        let tmp = std.r#test.TempDir.with_prefix("notepad-p11-integrity")?
+        defer tmp.close_quiet()
+
+        // 1. Round-trip Vietnamese, ZWJ/flag emoji, empty lines, and a 20 KiB line across all Unicode encodings and EOLs.
+        let long_seg = std.text.repeat("Hội An 📝 ", 1400u64) // ~21 KiB line
+        let payload = "\nViệt Nam 🇻🇳 · 👨‍👩‍👧‍👦\n$long_seg\nshort\nno-trailing-nl"
+        let idx = 0u64
+        for enc in ["UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE"] {
+            for eol in ["CRLF", "LF", "CR"] {
+                let p = tmp.join("mix-$idx.txt")?
+                let tab = engine_tab_from_doc(Document {
+                    text: payload.clone(),
+                    encoding: enc.clone(),
+                    eol: eol.clone(),
+                    dirty: true,
+                })
+                store_engine_tab(mut tab, p)?
+                assert !tab.dirty
+                let reloaded = read_file(p)?
+                assert reloaded.text == payload
+                assert reloaded.encoding == enc && reloaded.eol == eol
+                assert reloaded.fingerprint == tab.fingerprint
+                idx += 1u64
+            }
+        }
+
+        // 2. Legacy round-trip: GB18030 & UTF-7 (full Vietnamese + emoji), Windows-1258 (Đ), Windows-1252 (Café €).
+        for enc in ["GB18030", "UTF-7"] {
+            let lp = tmp.join("leg-$enc.txt")?
+            let ltab = engine_tab_from_doc(Document {
+                text: "Hội An 📝\nLine 2",
+                encoding: enc.clone(),
+                eol: "LF",
+                dirty: true,
+            })
+            store_engine_tab(mut ltab, lp)?
+            let lreloaded = read_legacy(lp, enc)?
+            assert lreloaded.text == "Hội An 📝\nLine 2" && lreloaded.eol == "LF"
+        }
+        let vn_path = tmp.join("vn1258.txt")?
+        let vn_tab = engine_tab_from_doc(Document {
+            text: "Đà Nẵng\nLine 2",
+            encoding: "Windows-1258",
+            eol: "LF",
+            dirty: true,
+        })
+        let vn_try: Option<()> = try store_engine_tab(mut vn_tab, vn_path)
+        assert vn_try.is_none() // Precomposed ẵ/à must not silently lose fidelity in CP1258.
+        let vn_valid = engine_tab_from_doc(Document {
+            text: "Đông\nLine 2",
+            encoding: "Windows-1258",
+            eol: "LF",
+            dirty: true,
+        })
+        store_engine_tab(mut vn_valid, vn_path)?
+        let vn_reloaded = read_legacy(vn_path, "Windows-1258")?
+        assert vn_reloaded.text == "Đông\nLine 2" && vn_reloaded.eol == "LF"
+
+        // 3. Simulate failed save (lossy encoding refusal AND unwritable target path):
+        // original bytes on disk MUST survive intact and unsaved edits MUST remain available.
+        let safe_path = tmp.join("original.txt")?
+        let tab = engine_tab_from_doc(Document {
+            text: "original disk content\n",
+            encoding: "UTF-8",
+            eol: "CRLF",
+            dirty: true,
+        })
+        store_engine_tab(mut tab, safe_path)?
+        let orig_bytes = std.sys.Fs.read(safe_path)?
+        let orig_fp = tab.fingerprint
+
+        // Edit in memory with emoji, switch encoding to Windows-1252 -> save MUST fail cleanly.
+        let _ = tab.ed.dispatch(.Move { motion: .DocEnd, extend: false })?
+        let _ = tab.ed.dispatch(.InsertText { text: "unsaved 📝 edit" })?
+        tab.encoding = "Windows-1252"
+        tab.unsaved_base = true
+        tab.refresh_dirty()
+        assert tab.dirty
+        let fail_enc: Option<()> = try store_engine_tab(mut tab, safe_path)
+        assert fail_enc.is_none()
+        assert std.sys.Fs.read(safe_path)? == orig_bytes
+        assert tab.dirty && tab.fingerprint == orig_fp
+        assert tab.ed.text() == "original disk content\nunsaved 📝 edit"
+
+        // Simulate failed save due to missing parent directory.
+        tab.encoding = "UTF-8"
+        let bad_path = tmp.join("no_such_dir/sub/out.txt")?
+        let fail_io: Option<()> = try store_engine_tab(mut tab, bad_path)
+        assert fail_io.is_none()
+        assert std.sys.Fs.read(safe_path)? == orig_bytes
+        assert tab.dirty && tab.ed.text() == "original disk content\nunsaved 📝 edit"
+
+        // 4. External file change detection: original disk bytes updated externally, fingerprint mismatches,
+        // editor preserves unsaved text and can Save As to a separate path cleanly.
+        std.sys.write_text(safe_path, "external editor wrote this\r\n")?
+        let ext_raw = std.sys.Fs.read(safe_path)?
+        assert std.hash.xxh64(ext_raw, 0) != tab.fingerprint
+        let alt_path = tmp.join("saved-as.txt")?
+        store_engine_tab(mut tab, alt_path)?
+        assert !tab.dirty
+        assert read_file(safe_path)?.text == "external editor wrote this\n"
+        assert read_file(alt_path)?.text == "original disk content\nunsaved 📝 edit"
+    }
+}
+
+test "Phase 11 sustained editing checkpoints exclude IME and recover identically across backends" {
+    provide { std.sys.Host, native.Legacy, native.ViewportHost } {
+        let tmp = std.r#test.TempDir.with_prefix("notepad-p11-recovery")?
+        defer tmp.close_quiet()
+        let sess_path = tmp.join("session.json")?
+
+        let es = EngineSession {
+            tabs: [
+                engine_tab_from_doc(Document { text: "tab0:", dirty: true }),
+                engine_tab_from_doc(Document { text: "tab1:", dirty: true }),
+                engine_tab_from_doc(Document { text: "tab2:", dirty: true }),
+            ],
+            active: 0u64,
+            theme: 1u64,
+            zoom: 110u64,
+            wrap: true,
+            pinned: false,
+            recovered: [],
+            search_query: "",
+            search_opts: engine.SearchOptions.default(),
+        }
+
+        // Repeatable sequence of typing, paste, undo, redo, tab switches, and checkpoints.
+        for step in 0u64..15u64 {
+            let ti = step % 3u64
+            es.active = ti
+            let _ = engine_apply_command(mut es, .Move { motion: .DocEnd, extend: false })
+            let _ = engine_apply_command(mut es, .InsertText { text: " s$step" })
+            if step % 2u64 == 0u64 {
+                let _ = engine_apply_command(mut es, .Paste { text: "|Hội📝" })
+            }
+            if step % 3u64 == 1u64 {
+                let _ = engine_apply_command(mut es, .Undo)
+                let _ = engine_apply_command(mut es, .Redo)
+            }
+            // Start an uncommitted IME composition on every 5th step right before checkpoint!
+            let composing = step % 5u64 == 4u64
+            if composing {
+                let _ = engine_apply_command(mut es, .ImeStart)
+                let _ = engine_apply_command(mut es, .ImeUpdate { text: "UNCOMMITTED_IME", cursor_rel_bytes: 15u64 })
+            }
+            let expected0 = es.tabs[0].ed.committed_text()
+            let expected1 = es.tabs[1].ed.committed_text()
+            let expected2 = es.tabs[2].ed.committed_text()
+            assert !expected0.contains("UNCOMMITTED_IME")
+            assert !expected1.contains("UNCOMMITTED_IME")
+            assert !expected2.contains("UNCOMMITTED_IME")
+
+            checkpoint_engine(es, sess_path)?
+            let restored_rich = restore(sess_path)?
+            assert restored_rich.tabs.len() == 3u64
+            assert restored_rich.tabs[0].text == expected0
+            assert restored_rich.tabs[1].text == expected1
+            assert restored_rich.tabs[2].text == expected2
+            let restored_eng = engine_session_from_restored(move restored_rich)
+            assert restored_eng.tabs[0].ed.text() == expected0
+            assert restored_eng.tabs[1].ed.text() == expected1
+            assert restored_eng.tabs[2].ed.text() == expected2
+
+            if composing {
+                let _ = engine_apply_command(mut es, .ImeCancel)
+            }
+        }
+    }
+}

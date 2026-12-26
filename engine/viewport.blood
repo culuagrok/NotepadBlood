@@ -98,6 +98,7 @@ pub struct Viewport {
     priv scroll: ScrollState
     priv cache: LayoutCache
     priv pan: Option<ByteOffset> = .None
+    priv base_line_h_dip: f64 = 0.0
 }
 
 pub fn Viewport.new(cfg: ViewportConfig) -> Viewport {
@@ -143,13 +144,17 @@ pub fn Viewport.layout_key(vp: Viewport, revision: u64, line: u64) -> LayoutKey 
 }
 
 pub fn Viewport.set_size(mut vp: Viewport, width_px: u32, height_px: u32, dpi: u32) {
+    let ndpi = if dpi < 48u32 { 96u32 } else { dpi }
+    if vp.cfg.dpi != ndpi { vp.base_line_h_dip = 0.0 }
     vp.cfg.width_px = width_px
     vp.cfg.height_px = height_px
-    vp.cfg.dpi = if dpi < 48u32 { 96u32 } else { dpi }
+    vp.cfg.dpi = ndpi
 }
 
 pub fn Viewport.set_zoom(mut vp: Viewport, zoom_pct: u32) {
-    vp.cfg.zoom_pct = std.num.clamp(zoom_pct, 50u32, 300u32)
+    let z = std.num.clamp(zoom_pct, 50u32, 300u32)
+    if vp.cfg.zoom_pct != z { vp.base_line_h_dip = 0.0 }
+    vp.cfg.zoom_pct = z
 }
 
 pub fn Viewport.zoom_in(mut vp: Viewport) {
@@ -178,10 +183,15 @@ pub fn Viewport.set_theme(mut vp: Viewport, theme: ThemeKind) {
 }
 
 pub fn Viewport.set_font_points(mut vp: Viewport, font_points: u32) {
-    vp.cfg.font_points = std.num.clamp(font_points, 6u32, 72u32)
+    let p = std.num.clamp(font_points, 6u32, 72u32)
+    if vp.cfg.font_points != p { vp.base_line_h_dip = 0.0 }
+    vp.cfg.font_points = p
 }
 
 pub fn Viewport.record_line_metrics(mut vp: Viewport, revision: u64, metrics: LineMetrics) {
+    if metrics.visual_rows == 1u32 && metrics.height_dip() > 1.0 {
+        vp.base_line_h_dip = metrics.height_dip()
+    }
     let key = vp.layout_key(revision, metrics.line)
     vp.cache.put(key, metrics)
 }
@@ -190,7 +200,7 @@ pub fn Viewport.line_height_dip(vp: Viewport, revision: u64, line: u64) -> f64 {
     let key = vp.layout_key(revision, line)
     match vp.cache.peek(key) {
         .Some(m) => m.height_dip()
-        .None => default_line_height_dip(vp.cfg.font_points, vp.cfg.zoom_pct)
+        .None => if vp.base_line_h_dip > 1.0 { vp.base_line_h_dip } else { default_line_height_dip(vp.cfg.font_points, vp.cfg.zoom_pct) }
     }
 }
 

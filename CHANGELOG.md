@@ -1,6 +1,12 @@
 # Release notes
 
-## Unreleased (0.3.0-beta)
+## 0.3.1-beta (Phase 11 — Stability and performance)
+
+- **Sustained crash-recovery & file-integrity verification**: Added `scripts/verify-recovery.ps1` (seed `20261226`) testing forced kills before, during, and after 3-second checkpoints with reopen verification in both Blood and `--richedit`, plus expanded file-integrity tests covering Vietnamese/emoji/21 KiB mixed line lengths across encodings and EOLs, failed-save preservation, and external-change conflict detection.
+- **Startup, memory, and mixed-script rendering**: Replaced hardware D3D11/DXGI `ID2D1HwndRenderTarget` with a retained 32-bit offscreen DIB + software `ID2D1DCRenderTarget`, per-band `BindDC` dirty-line updates, pixel-snapped DIB `memmove` scroll-blits, deferred DWrite/D2D init, and immediate `UpdateWindow` presentation. Blank first paint dropped from **192.7 ms to 126.7 ms**, blank working set dropped from **32.7 MiB to 29.2 MiB**, mixed-emoji input-through-paint p95 dropped **67.7%** (**19.00 → 6.13 ms**, 3-round median), and mixed-emoji scroll throughput more than doubled (**70 → 162.7 fps**).
+- **Bounded UI Automation screen-reader access**: Documents above 256 KiB now expose a bounded 64 KiB read-only window centered on the active caret/selection instead of an empty string, and tab switches immediately invalidate stale `ITextRangeProvider` instances across all tabs (including Untitled tabs).
+
+## 0.3.0-beta
 
 Blood is now the default editor, with a DirectWrite/Direct2D viewport. Launch `NotepadBlood.exe --richedit` to use the fallback.
 

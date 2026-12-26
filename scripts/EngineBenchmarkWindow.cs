@@ -21,6 +21,7 @@ public static class EngineBenchmarkWindow {
 
     public sealed class Sample {
         public double ready_ms, first_paint_ms, cpu_ms, working_mib, private_mib, peak_working_mib, close_ms;
+        public double window_ms, gfx_ms, first_paint_draw_ms;
         public double idle_cpu_ms, first_edit_ms;
         public double key_median_ms, key_p95_ms, key_max_ms;
         public double paint_median_ms, paint_p95_ms, paint_max_ms;
@@ -31,6 +32,7 @@ public static class EngineBenchmarkWindow {
     // fence: a revision is acknowledged only by the editor's own message loop.
     const uint ObserveFrame = 0x8231;
     const int Edited = 0, Painted = 1, Scrolled = 2, PaintCount = 3;
+    const int TimeWindowUs = 4, TimeGfxUs = 5, TimeFirstPaintUs = 6;
 
     static long Observe(IntPtr edit, int what) {
         if (SendMessageTimeoutW(edit, ObserveFrame, (IntPtr)what, IntPtr.Zero, 2, 5000, out var value) == IntPtr.Zero)
@@ -97,6 +99,11 @@ public static class EngineBenchmarkWindow {
             if (edit == IntPtr.Zero) throw new Exception("Missing editor " + editClass);
             AwaitAdvance(edit, PaintCount, 0);
             sample.first_paint_ms = clock.Elapsed.TotalMilliseconds;
+            if (useEngine) {
+                sample.window_ms = Observe(edit, TimeWindowUs) / 1000.0;
+                sample.gfx_ms = Observe(edit, TimeGfxUs) / 1000.0;
+                sample.first_paint_draw_ms = Observe(edit, TimeFirstPaintUs) / 1000.0;
+            }
 
             Thread.Sleep(1000);
             p.Refresh();

@@ -81,11 +81,20 @@ typedef struct NpViewport NpViewport;
 // Synchronous benchmark observations on the editor HWND. Values change only
 // after a frame was prepared or a successful WM_PAINT has completed.
 #define NP_OBSERVE_FRAME (WM_APP + 0x231)
-enum { NP_EDIT_REVISION, NP_PAINT_REVISION, NP_SCROLL_PAINT, NP_PAINT_COUNT };
+enum {
+    NP_EDIT_REVISION = 0,
+    NP_PAINT_REVISION = 1,
+    NP_SCROLL_PAINT = 2,
+    NP_PAINT_COUNT = 3,
+    NP_TIME_WINDOW_US = 4,
+    NP_TIME_GFX_US = 5,
+    NP_TIME_FIRST_PAINT_US = 6
+};
 
 // Lifecycle
 NpViewport *np_vp_create(int software_only);
 void np_vp_destroy(NpViewport *vp);
+void np_vp_record_window_us(NpViewport *vp, uint64_t us);
 
 // Create a read-only child HWND backed by Direct2D/DirectWrite.
 HWND np_vp_create_window(NpViewport *vp, HWND parent, int x, int y, int w, int h);
@@ -107,6 +116,7 @@ int np_vp_set_lines(NpViewport *vp, uint64_t revision, const NpLineInput *lines,
 int np_vp_render_hwnd(NpViewport *vp);
 int np_vp_render_to_dc(NpViewport *vp, HDC dc, uint32_t width_px, uint32_t height_px);
 int np_vp_render_to_dib(NpViewport *vp, uint32_t *bgra_pixels, uint32_t width_px, uint32_t height_px);
+int np_vp_copy_back_buffer(NpViewport *vp, uint32_t *bgra_pixels, uint32_t width_px, uint32_t height_px);
 
 // Unified measurements (use the exact same cached IDWriteTextLayout instances as drawing)
 int np_vp_hit_test(NpViewport *vp, float x_dip, float y_dip, NpHitTest *out);

@@ -332,18 +332,20 @@ fn engine_refresh(mut es: EngineSession, reveal: bool) needs { native.ViewportHo
         .None => native.ViewportHost.set_composition(h, 0u64, 0u32, 0u32)
     }
 
+    // Flush the pending WM_PAINT immediately after the frame, scroll, caret, and IME span are ready.
+    native.ViewportHost.present(h)
+
     // Update UI Automation accessible snapshot only when a screen reader/UIA client has queried the viewport.
     if native.ViewportHost.uia_active(h) != 0 {
         let title = if es.tabs[i].path.is_empty() { "Untitled" } else {
             std.path.file_name_in(.Windows, es.tabs[i].path) ?? es.tabs[i].path.clone()
         }
         let name = std.utf16.utf8_to_utf16(title)
-        if es.tabs[i].ed.byte_len() <= 262144u64 {
-            let snap: Option<engine.AccessibleSnapshot> = try es.tabs[i].ed.accessible_snapshot()
-            if move snap is .Some(acc) {
-                native.ViewportHost.set_accessible(h, name, acc.text_utf16, acc.sel_start_u16, acc.sel_end_u16, 0)
-                return
-            }
+        let snap: Option<engine.AccessibleSnapshot> = try es.tabs[i].ed.accessible_bounded_snapshot(engine.ACCESSIBLE_FULL_LIMIT_BYTES)
+        if move snap is .Some(acc) {
+            let ro = if acc.is_bounded { 1 } else { 0 }
+            native.ViewportHost.set_accessible(h, name, acc.text_utf16, acc.sel_start_u16, acc.sel_end_u16, ro)
+            return
         }
         // Never expose the previous document through the shared provider.
         native.ViewportHost.set_accessible(h, name, [], 0u32, 0u32, 1)
@@ -358,6 +360,11 @@ fn engine_activate(mut es: EngineSession, i: u64) needs { native.Desktop, native
             es.tabs[old].syntax.reset()
         }
         es.tabs[old].box_anchor = .None
+        let h = native.ViewportHost.active_handle()
+        if h != 0u64 && native.ViewportHost.uia_active(h) != 0 {
+            // Invalidate any UIA range held for the previous tab, even across two Untitled tabs.
+            native.ViewportHost.set_accessible(h, [], [], 0u32, 0u32, 1)
+        }
     }
     es.active = i
     native.Desktop.select(i)

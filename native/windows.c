@@ -838,6 +838,9 @@ int np_start(int hide) {
     // Version 5 controls, without our manifest, do not know this class.
     InitCommonControlsEx(&(INITCOMMONCONTROLSEX){sizeof controls,ICC_STANDARD_CLASSES});
     if ((!engine_mode && !rich) || !InitCommonControlsEx(&controls)) goto fail;
+    LARGE_INTEGER qpc_freq, qpc_win0, qpc_win1;
+    QueryPerformanceFrequency(&qpc_freq);
+    QueryPerformanceCounter(&qpc_win0);
     WNDCLASSW wc = { .lpfnWndProc=frame_proc, .hInstance=instance, .lpszClassName=frame_class,
         .hCursor=LoadCursorW(NULL,IDC_ARROW),
         .hIcon=LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,0,0,LR_DEFAULTSIZE|LR_SHARED) };
@@ -851,7 +854,8 @@ int np_start(int hide) {
     look_start();
     menu_bar = build_menu();
     preferences_init();
-    chrome.bar = *pref_file && GetPrivateProfileIntW(L"Window",L"MenuBar",0,pref_file);
+    chrome.bar = *pref_file && GetFileAttributesW(pref_file) != INVALID_FILE_ATTRIBUTES &&
+                 GetPrivateProfileIntW(L"Window",L"MenuBar",0,pref_file);
     CheckMenuItem(menu_bar,133,chrome.bar ? MF_CHECKED : MF_UNCHECKED);
     chrome.icon = LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,px(16),px(16),0);
     // Windows reserved room for a caption before the frame could decline it.
@@ -869,7 +873,12 @@ int np_start(int hide) {
         np_vp_set_hosted(engine_vp, 1);
         editor = np_vp_create_window(engine_vp, frame, 0, 0, 1, 1);
         if (!editor) goto fail;
-        np_vp_set_style(engine_vp, prefs.face, (float)prefs.points, (uint32_t)zoom, (uint32_t)dpi, theme, flags & 1);
+        QueryPerformanceCounter(&qpc_win1);
+        if (qpc_freq.QuadPart > 0) {
+            uint64_t us = (uint64_t)(((qpc_win1.QuadPart - qpc_win0.QuadPart) * 1000000LL) / qpc_freq.QuadPart);
+            np_vp_record_window_us(engine_vp, us);
+        }
+        np_vp_set_style(engine_vp, prefs.face, (float)prefs.points, (uint32_t)zoom, (uint32_t)dpi, theme, 1);
     }
     layout();
     return 1;
