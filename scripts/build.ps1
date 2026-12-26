@@ -15,7 +15,7 @@ try {
     Invoke-BloodStep @('check')
     if ($Test) { Invoke-BloodStep @('test') }
     $mode = if ($Dev) { '--dev' } else { '--release' }
-    Invoke-BloodStep @('build', $mode, '-o', 'build/NotepadBlood.exe')
+    Invoke-BloodStep @('build', 'notepad.main', $mode, '-o', 'build/NotepadBlood.exe')
     & "$PSScriptRoot/icon.ps1" (Resolve-Path build/NotepadBlood.exe).Path
     if (!$Dev) {
         $archive = 'NotepadBlood-win-x64.zip'

@@ -1,0 +1,30 @@
+namespace native
+
+// Native handles and each undo stack stay in Win32. Borrowed UTF-16
+// strings are NUL-terminated and live only for the duration of the call.
+pub extern service Desktop {
+    fn fullpath(text: [u16], mut buf: [u16]) -> u64 = "np_fullpath"
+    fn start(hidden: i32) -> i32 = "np_start"
+    fn finish() = "np_finish"
+    fn next() -> i32 = "np_next"
+    fn schedule() = "np_schedule"
+    fn reserve() -> i32 = "np_reserve"
+    fn ready(index: u64) -> i32 = "np_ready"
+    fn load(index: u64, text: [u16]) -> i32 = "np_load"
+    fn add(text: [u16]) -> i32 = "np_add"
+    fn remove(index: u64) = "np_remove"
+    fn select(index: u64) = "np_select"
+    fn label(index: u64, caption: [u16], info: [u16]) = "np_label"
+    fn style(theme: u64, zoom: u64, flags: u64) = "np_style"
+    fn length(mode: i32) -> u64 = "np_length"
+    fn copy(mode: i32, mut buf: [u16]) -> u64 = "np_copy"
+    fn insert(text: [u16]) = "np_insert"
+    fn replace(text: [u16]) = "np_replace"
+    fn dialog(mode: i32, text: [u16]) -> i32 = "np_dialog"
+    fn choose(save: i32) -> i32 = "np_choose"
+}
+
+pub extern service Legacy {
+    fn decode(cp: i32, src: [u8], mut dst: [u16]) -> u64 = "np_legacy_decode"
+    fn encode(cp: i32, src: [u16], mut dst: [u8]) -> u64 = "np_legacy_encode"
+}

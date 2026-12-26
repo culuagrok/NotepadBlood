@@ -1,10 +1,5 @@
 namespace notepad
 
-extern service Legacy {
-    fn decode(cp: i32, src: [u8], mut dst: [u16]) -> u64 = "np_legacy_decode"
-    fn encode(cp: i32, src: [u16], mut dst: [u8]) -> u64 = "np_legacy_encode"
-}
-
 fn legacy_name(cmd: i32) -> str {
     match cmd {
         200 => "Windows-1252"
@@ -57,46 +52,46 @@ fn legacy_code(enc: str) -> i32 {
     }
 }
 
-fn legacy_text(cp: i32, raw: [u8]) -> str needs { Legacy } fails { std.Malformed } {
+fn legacy_text(cp: i32, raw: [u8]) -> str needs { native.Legacy } fails { std.Malformed } {
     if cp == 0 { fail std.Malformed { at: 0 } }
     if raw.len() == 0 { return "" }
     if cp == 65000 { return utf7_decode(raw)? }
     let buf = Vec.new<u16>()
-    let n = Legacy.decode(cp, raw, mut buf)
+    let n = native.Legacy.decode(cp, raw, mut buf)
     if n == 0 { fail std.Malformed { at: 0 } }
     buf = Vec.filled<u16>(n, 0)
-    if Legacy.decode(cp, raw, mut buf) != n { fail std.Malformed { at: 0 } }
+    if native.Legacy.decode(cp, raw, mut buf) != n { fail std.Malformed { at: 0 } }
     let text = std.utf16.utf16_to_utf8_strict(buf)?
     if text.contains("\x00") { fail std.Malformed { at: 0 } }
     text
 }
 
-fn legacy_bytes(cp: i32, text: str) -> Vec<u8> needs { Legacy } fails { std.Malformed } {
+fn legacy_bytes(cp: i32, text: str) -> Vec<u8> needs { native.Legacy } fails { std.Malformed } {
     if cp == 0 { fail std.Malformed { at: 0 } }
     let buf = Vec.new<u8>()
     if text.is_empty() { return buf }
     if cp == 65000 { return utf7_encode(text) }
     let units = std.utf16.utf8_to_utf16(text)
-    let n = Legacy.encode(cp, units, mut buf)
+    let n = native.Legacy.encode(cp, units, mut buf)
     if n == 0 { fail std.Malformed { at: 0 } }
     buf = Vec.filled<u8>(n, 0)
-    if Legacy.encode(cp, units, mut buf) != n || legacy_text(cp, buf)? != text {
+    if native.Legacy.encode(cp, units, mut buf) != n || legacy_text(cp, buf)? != text {
         fail std.Malformed { at: 0 }
     }
     buf
 }
 
-fn read_legacy(path: str, enc: str) -> Document needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed } {
+fn read_legacy(path: str, enc: str) -> Document needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed } {
     if legacy_code(enc) == 0 { fail std.Malformed { at: 0 } }
     read_as(path, enc)?
 }
 
-fn read_as(path: str, enc: str) -> Document needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed } {
+fn read_as(path: str, enc: str) -> Document needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed } {
     decode_as(path, std.sys.Fs.read(path)?, enc)?
 }
 
 test "legacy fallback, explicit reloading, and refused lossy writes" {
-    provide { std.sys.MemFs, Legacy } {
+    provide { std.sys.MemFs, native.Legacy } {
         let raw: Vec<u8> = [192, 128, 13, 10]
         std.sys.Fs.write_atomic("note.txt", raw)?
         let western = read_file("note.txt")?
@@ -113,7 +108,7 @@ test "legacy fallback, explicit reloading, and refused lossy writes" {
 }
 
 test "legacy multibyte input preserves characters and rejects truncation" {
-    provide { Legacy } {
+    provide { native.Legacy } {
         let euc: Vec<u8> = [164, 162]
         assert legacy_bytes(legacy_code("EUC-JP"), "あ")? == euc
         let sjis: Vec<u8> = [130, 160]
@@ -124,7 +119,7 @@ test "legacy multibyte input preserves characters and rejects truncation" {
 }
 
 test "legacy menu encodings round trip representative text" {
-    provide { Legacy } {
+    provide { native.Legacy } {
         let samples = ["€", "Ñ", "€", "Č", "Ж", "Ж", "Ω", "Ğ", "א", "ب", "ก", "Đ",
                        "あ", "あ", "汉", "📝", "漢", "한", "日本語📝+", "日本語"]
         for i in 0..samples.len() {
@@ -213,7 +208,7 @@ test "legacy UTF-7 includes plus signs, supplementary characters and rejects mal
 }
 
 test "legacy ISO-2022-JP validates escapes, pairs and refuses substitutions" {
-    provide { Legacy } {
+    provide { native.Legacy } {
         let raw: Vec<u8> = [27,36,66,70,124,75,92,56,108,27,40,66]
         assert legacy_text(50220, raw)? == "日本語"
         assert legacy_bytes(50220, "日本語")? == raw

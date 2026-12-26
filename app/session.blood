@@ -47,7 +47,7 @@ fn checkpoint(s: Session, path: str) needs { std.sys.Fs } fails { std.sys.IoErro
     std.sys.Fs.write_atomic(path, std.json.encode(saved))?
 }
 
-fn restore(path: str) -> Session needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+fn restore(path: str) -> Session needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     if !std.sys.Fs.exists(path)? { return Session {} }
     let s = std.json.decode<Session>(std.sys.Fs.read_text(path)?)?
     if s.active >= s.tabs.len() { s.active = 0 }
@@ -82,7 +82,7 @@ test "closing and reopening retains edited notes and bounds history" {
 }
 
 test "round trip session and refresh clean files only" {
-    provide { std.sys.MemFs, Legacy } {
+    provide { std.sys.MemFs, native.Legacy } {
         let s = Session { zoom: 125, active: 1, theme: 2 }
         s.tabs.push(Document { path: "file.txt", text: "old" })
         s.tabs.push(Document { text: "unsaved\n📝", dirty: true })
@@ -98,7 +98,7 @@ test "round trip session and refresh clean files only" {
 
 // Old releases kept one checkpoint per detached window. Save the IDs in
 // the same atomic checkpoint as their tabs and leave the originals intact.
-fn recover_windows(mut s: Session, dir: str) needs { std.sys.Fs, Desktop, Legacy } {
+fn recover_windows(mut s: Session, dir: str) needs { std.sys.Fs, native.Desktop, native.Legacy } {
     let files = std.sys.Fs.list(dir) ?? []
     for file in files {
         let name = file.name
@@ -123,7 +123,7 @@ fn recover_windows(mut s: Session, dir: str) needs { std.sys.Fs, Desktop, Legacy
 }
 
 test "old windows recover once, keeping conflicting drafts separate" {
-    provide { std.sys.MemFs, Desktop, Legacy } {
+    provide { std.sys.MemFs, native.Desktop, native.Legacy } {
         std.sys.Fs.make_dir_all("profile")?
         let old = "{\"sticky\":true,\"preview\":true,\"paper\":true,\"theme\":4,\"tabs\":[{\"path\":\"x.txt\",\"dirty\":true,\"text\":\"draft 📝\",\"base\":\"old\",\"saved_encoding\":\"UTF-8\"}]}"
         std.sys.write_text("profile/window-23.json", old)?

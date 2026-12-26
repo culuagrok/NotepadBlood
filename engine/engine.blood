@@ -1,0 +1,8 @@
+namespace engine
+
+/// Engine crate format version for workspace foundation checks.
+pub fn version() -> str { "0.3.0-dev" }
+
+test "engine package loads without host dependencies" {
+    assert version() == "0.3.0-dev"
+}

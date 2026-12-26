@@ -28,8 +28,10 @@ The smoke test creates a disposable profile inside `build`. Add `-Capture` to sa
 
 ## Code map
 
-- `main.blood` and `events.blood` handle application startup, saving and command dispatch.
-- `document.blood` and `legacy.blood` preserve encoding and line endings.
-- `session.blood` handles recovery. `import.blood` reads NotepadGo backups.
+- `workspace.blood` groups the portable `engine/` library and the `app/` package.
+- `engine/` holds the platform-independent Blood editor engine library (no Win32 or filesystem dependencies).
+- `app/main.blood` and `app/events.blood` handle application startup, saving and command dispatch.
+- `app/document.blood` and `app/legacy.blood` preserve encoding and line endings.
+- `app/session.blood` handles recovery. `app/import.blood` reads NotepadGo backups.
 - `native/windows.c` hosts Win32 and RichEdit. The headers in `native` implement the window, preferences, search, syntax highlighting and multi-cursor editing.
-- Tests live beside the Blood code, in `integration.blood` and under `native/tests`.
+- Tests live beside the Blood code, in `app/integration.blood` and under `native/tests`.

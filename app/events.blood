@@ -1,12 +1,12 @@
 namespace notepad
 
-fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, Legacy } {
+fn run(mut s: Session, path: str, args: Vec<str>) needs { native.Desktop, std.sys.Fs, native.Legacy } {
     let history = Vec.new<Document>()
     // Set the initial font and wrap mode before putting text into RichEdit.
     appearance(s)
     let selected = s.active
     for i in 0..s.tabs.len() {
-        if Desktop.reserve() == 0 {
+        if native.Desktop.reserve() == 0 {
             warn("Could not restore all tabs. The session file was left unchanged.")
             return
         }
@@ -20,11 +20,11 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
         open_path(mut s, file)
     }
     if s.tabs.is_empty() && !append_tab(mut s, Document {}) { return }
-    Desktop.schedule()
+    native.Desktop.schedule()
     let pending = true
     let modified = false
     loop {
-        let cmd = Desktop.next()
+        let cmd = native.Desktop.next()
         let i = s.active
         // EN_CHANGE only marks the tab. Copy the text once at a command
         // boundary or the next checkpoint, never on each keystroke.
@@ -33,7 +33,7 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
                 s.tabs[i].dirty = true
                 label(s)
             }
-            if !pending { Desktop.schedule() }
+            if !pending { native.Desktop.schedule() }
             pending = true
             modified = true
             continue
@@ -52,10 +52,10 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
             let ok = persist(s, path)
             if cmd == 0 && (ok || message(1, "Quit without a session backup? Unsaved notes could be lost.") == 6) { break }
             pending = !ok
-            if pending { Desktop.schedule() }
+            if pending { native.Desktop.schedule() }
             continue
         }
-        if !pending { Desktop.schedule() }
+        if !pending { native.Desktop.schedule() }
         pending = true
         if cmd >= 1000 {
             let index = (cmd - 1000).to_u64()
@@ -63,11 +63,11 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
         } else if cmd == 1 {
             let _ = append_tab(mut s, Document {})
         } else if cmd == 2 || cmd == 11 {
-            if cmd == 11 || Desktop.choose(0) != 0 {
+            if cmd == 11 || native.Desktop.choose(0) != 0 {
                 let file = fetch(2) ?? ""
                 if !file.is_empty() { open_path(mut s, file) }
             }
-        } else if cmd == 12 && Desktop.choose(0) != 0 {
+        } else if cmd == 12 && native.Desktop.choose(0) != 0 {
             let source = fetch(2) ?? ""
             let docs: Option<Vec<Document>> = try import_notes(source)
             if docs is .Some(notes) {
@@ -103,7 +103,7 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
                 let neighbor = if i + 1 < s.tabs.len() { i + 1 } else { i - 1 }
                 if !prepare_tab(s, neighbor) { continue }
             }
-            Desktop.remove(i)
+            native.Desktop.remove(i)
             s.close(mut history)
             if s.tabs.is_empty() && !append_tab(mut s, Document {}) { return }
             let next = s.active
@@ -142,7 +142,7 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
             }
             let loaded: Option<Document> = try read_legacy(file, legacy_name(cmd - 100))
             if loaded is .Some(doc) {
-                Desktop.replace(wide(doc.text))
+                native.Desktop.replace(wide(doc.text))
                 s.tabs[i] = doc.clone()
             } else { warn("Could not read this file in the selected encoding.") }
         } else if cmd >= 60 && cmd <= 66 {

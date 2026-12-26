@@ -1,11 +1,10 @@
 Package {
-    name: "notepad"
+    name: "native"
     version: "0.2.0"
-    entry: "notepad.main"
     ffi: Ffi {
         symbols: ["np_*"]
         windows: Link {
-            c_sources: ["native/windows.c", "native/legacy.c"]
+            c_sources: ["windows.c", "legacy.c"]
             libs: ["user32", "gdi32", "comctl32", "comdlg32", "shell32", "advapi32"]
             ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
         }

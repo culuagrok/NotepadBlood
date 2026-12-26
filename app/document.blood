@@ -28,11 +28,11 @@ fn ending(s: str) -> str {
     if crlf >= lf && crlf >= cr { "CRLF" } else if lf >= cr { "LF" } else { "CR" }
 }
 
-fn decode(path: str, raw: [u8]) -> Document needs { Legacy } fails { std.Malformed } {
+fn decode(path: str, raw: [u8]) -> Document needs { native.Legacy } fails { std.Malformed } {
     decode_as(path, raw, "")?
 }
 
-fn decode_as(path: str, raw: [u8], hint: str) -> Document needs { Legacy } fails { std.Malformed } {
+fn decode_as(path: str, raw: [u8], hint: str) -> Document needs { native.Legacy } fails { std.Malformed } {
     let enc = "UTF-8"
     let text = ""
     let cp = legacy_code(hint)
@@ -70,7 +70,7 @@ fn decode_as(path: str, raw: [u8], hint: str) -> Document needs { Legacy } fails
                fingerprint: std.hash.xxh64(raw, 0), encoding: enc }
 }
 
-fn encoded(doc: Document) -> Vec<u8> needs { Legacy } fails { std.Malformed } {
+fn encoded(doc: Document) -> Vec<u8> needs { native.Legacy } fails { std.Malformed } {
     if doc.text.contains("\x00") { fail std.Malformed { at: 0 } }
     let s = doc.text.replace("\n", match doc.eol { "CRLF" => "\r\n", "CR" => "\r", _ => "\n" })
     let buf = std.bytes.Bytes.new()
@@ -87,11 +87,11 @@ fn encoded(doc: Document) -> Vec<u8> needs { Legacy } fails { std.Malformed } {
     std.bytes.Bytes.into_vec(move buf)
 }
 
-fn read_file(path: str) -> Document needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed } {
+fn read_file(path: str) -> Document needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed } {
     decode(path, std.sys.Fs.read(path)?)?
 }
 
-fn store_file(mut doc: Document, path: str) needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed } {
+fn store_file(mut doc: Document, path: str) needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed } {
     let bytes = encoded(doc)?
     std.sys.Fs.write_atomic(path, bytes)?
     doc.path = path.clone()
@@ -108,7 +108,7 @@ test "dominant line ending, ties and Windows default" {
 }
 
 test "Unicode and line endings survive file conversion" {
-    provide { Legacy } {
+    provide { native.Legacy } {
         for enc in ["UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE"] {
             for eol in ["CRLF", "LF", "CR"] {
                 let doc = Document { text: "Hội An 📝\n中文\n", encoding: enc.clone(), eol: eol.clone() }
@@ -120,7 +120,7 @@ test "Unicode and line endings survive file conversion" {
 }
 
 test "refuse NUL, invalid marked UTF-8 and partial UTF-16" {
-    provide { Legacy } {
+    provide { native.Legacy } {
         let a: Vec<u8> = [65, 0, 66]
         let b: Vec<u8> = [239, 187, 191, 255]
         let c: Vec<u8> = [255, 254, 32]

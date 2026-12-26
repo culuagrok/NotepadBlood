@@ -60,7 +60,7 @@ function New-VersionResource([version]$Version) {
     $variables = New-VersionNode 'VarFileInfo' $null 1 @(, $translation)
     , (New-VersionNode 'VS_VERSION_INFO' $fixed.ToArray() 0 @($info, $variables))
 }
-if ((Get-Content "$PSScriptRoot\..\package.blood" -Raw) -notmatch 'version: "(\d+\.\d+\.\d+)"') { throw 'No version in package.blood.' }
+if ((Get-Content "$PSScriptRoot\..\app\package.blood" -Raw) -notmatch 'version: "(\d+\.\d+\.\d+)"') { throw 'No version in app/package.blood.' }
 $versionInfo = New-VersionResource $Matches[1]
 $source = [Drawing.Image]::FromFile("$PSScriptRoot\..\assets\icon.png")
 $handle = [NotepadResources]::BeginUpdateResource($Exe, $false)

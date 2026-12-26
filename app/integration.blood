@@ -1,15 +1,15 @@
 namespace notepad
 
 test "Windows editor preserves multiline Unicode, edits and tab selection" {
-    provide { Desktop } {
-        assert Desktop.start(1) == 1
-        defer Desktop.finish()
+    provide { native.Desktop } {
+        assert native.Desktop.start(1) == 1
+        defer native.Desktop.finish()
         let s = Session {}
         assert append_tab(mut s, Document { text: "Hội An 📝\n中文\n" })
         assert fetch(0)? == "Hội An 📝\n中文\n"
         assert append_tab(mut s, Document {})
-        Desktop.insert(wide("new\ntext"))
-        assert Desktop.next() == 90
+        native.Desktop.insert(wide("new\ntext"))
+        assert native.Desktop.next() == 90
         assert capture(mut s)
         assert s.tabs[1].text == "new\ntext"
         activate(mut s, 0)
@@ -17,16 +17,16 @@ test "Windows editor preserves multiline Unicode, edits and tab selection" {
         s.theme = 1
         appearance(s)
         assert fetch(0)? == "Hội An 📝\n中文\n"
-        Desktop.replace(wide("a\nb\n"))
+        native.Desktop.replace(wide("a\nb\n"))
         assert fetch(0)? == "a\nb\n"
-        Desktop.remove(0)
-        Desktop.select(0)
+        native.Desktop.remove(0)
+        native.Desktop.select(0)
         assert fetch(0)? == "new\ntext"
     }
 }
 
 test "Windows file and session survive atomic replacement and restart" {
-    provide { std.sys.Host, Legacy } {
+    provide { std.sys.Host, native.Legacy } {
         let tmp = std.r#test.TempDir.with_prefix("notepad-blood")?
         defer tmp.close_quiet()
         let file = tmp.join("Việt.txt")?
@@ -50,9 +50,9 @@ test "Windows file and session survive atomic replacement and restart" {
 }
 
 test "streaming large tabs keeps text across chunk boundaries and style changes" {
-    provide { Desktop } {
-        assert Desktop.start(1) == 1
-        defer Desktop.finish()
+    provide { native.Desktop } {
+        assert native.Desktop.start(1) == 1
+        defer native.Desktop.finish()
         let s = Session {}
         appearance(s)
         // Place surrogate pairs across common 4/8/16 KiB buffer boundaries.
@@ -70,27 +70,27 @@ test "streaming large tabs keeps text across chunk boundaries and style changes"
         s.theme = 1
         appearance(s)
         assert fetch(0)? == line
-        Desktop.insert(wide("prefix\n"))
-        assert Desktop.next() == 90
+        native.Desktop.insert(wide("prefix\n"))
+        assert native.Desktop.next() == 90
         assert fetch(0)? == "prefix\n$line"
     }
 }
 
 test "restored tabs defer native loading and preserve drafts" {
-    provide { Desktop } {
-        assert Desktop.start(1) == 1
-        defer Desktop.finish()
+    provide { native.Desktop } {
+        assert native.Desktop.start(1) == 1
+        defer native.Desktop.finish()
         let s = Session {}
         assert append_tab(mut s, Document { text: "active" })
         s.tabs.push(Document { text: "draft 📝", dirty: true })
-        assert Desktop.reserve() == 1
+        assert native.Desktop.reserve() == 1
         label_tab(s, 1)
-        assert Desktop.ready(1) == 0
+        assert native.Desktop.ready(1) == 0
         assert fetch(0)? == "active"
         activate(mut s, 1)
         assert fetch(0)? == "draft 📝"
-        Desktop.insert(wide("new "))
-        assert Desktop.next() == 90
+        native.Desktop.insert(wide("new "))
+        assert native.Desktop.next() == 90
         activate(mut s, 0)
         activate(mut s, 1)
         assert fetch(0)? == "new draft 📝"

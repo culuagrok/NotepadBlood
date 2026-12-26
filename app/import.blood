@@ -54,7 +54,7 @@ fn go_id(id: str) -> bool {
     true
 }
 
-fn go_disk(t: GoTab) -> Option<Document> needs { std.sys.Fs, Legacy } {
+fn go_disk(t: GoTab) -> Option<Document> needs { std.sys.Fs, native.Legacy } {
     // Exclude UNC, device namespaces and alternate streams.
     if t.path.contains("\x00") || !std.path.is_abs_in(.Windows, t.path) || t.path.len() < 3 ||
        t.path.byte(1) != 58 || t.path[2..t.path.len()].contains(":") { return .None }
@@ -71,7 +71,7 @@ fn go_disk(t: GoTab) -> Option<Document> needs { std.sys.Fs, Legacy } {
     disk
 }
 
-fn go_tab(dir: str, t: GoTab) -> Option<Document> needs { std.sys.Fs, Legacy } {
+fn go_tab(dir: str, t: GoTab) -> Option<Document> needs { std.sys.Fs, native.Legacy } {
     if !go_id(t.id) { return .None }
     if !t.edited { return go_disk(t) }
     let path = std.path.join(dir, "${t.id}.txt")
@@ -99,7 +99,7 @@ fn go_tab(dir: str, t: GoTab) -> Option<Document> needs { std.sys.Fs, Legacy } {
     .Some(move doc)
 }
 
-fn import_notes(path: str) -> Vec<Document> needs { std.sys.Fs, Legacy } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+fn import_notes(path: str) -> Vec<Document> needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let data = std.json.decode<GoSession>(std.sys.Fs.read_text(path)?)?
     let out = Vec.new<Document>()
     if data.version != 1 && data.version != 2 { return out }
@@ -117,7 +117,7 @@ fn import_notes(path: str) -> Vec<Document> needs { std.sys.Fs, Legacy } fails {
 }
 
 test "import v2 recovers edited backups without changing the source" {
-    provide { std.sys.MemFs, Legacy } {
+    provide { std.sys.MemFs, native.Legacy } {
         std.sys.Fs.make_dir_all("Session/backup")?
         let source = "Session/backup/0123456789abcdef.txt"
         std.sys.write_text(source, "Hội An\n📝")?
@@ -135,7 +135,7 @@ test "import rejects traversal and Windows device names" {
 }
 
 test "import v1 detaches stale backups and skips missing ones" {
-    provide { std.sys.MemFs, Legacy } {
+    provide { std.sys.MemFs, native.Legacy } {
         std.sys.Fs.make_dir_all("Session/backup")?
         std.sys.write_text("Session/backup/0123456789abcdef.txt", "edited")?
         std.sys.write_text("Session/session.json", "{\"version\":1,\"tabs\":[{\"id\":\"0123456789abcdef\",\"path\":\"C:/doc.txt\",\"edited\":true,\"encoding\":\"utf-8\",\"eol\":\"lf\",\"stamp\":{\"mod\":123,\"size\":4}},{\"id\":\"abcdef0123456789\",\"edited\":true}]}")?

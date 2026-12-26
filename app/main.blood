@@ -1,46 +1,22 @@
 namespace notepad
 
-// Native handles and each undo stack stay in Win32. Borrowed UTF-16
-// strings are NUL-terminated and live only for the duration of the call.
-extern service Desktop {
-    fn fullpath(text: [u16], mut buf: [u16]) -> u64 = "np_fullpath"
-    fn start(hidden: i32) -> i32 = "np_start"
-    fn finish() = "np_finish"
-    fn next() -> i32 = "np_next"
-    fn schedule() = "np_schedule"
-    fn reserve() -> i32 = "np_reserve"
-    fn ready(index: u64) -> i32 = "np_ready"
-    fn load(index: u64, text: [u16]) -> i32 = "np_load"
-    fn add(text: [u16]) -> i32 = "np_add"
-    fn remove(index: u64) = "np_remove"
-    fn select(index: u64) = "np_select"
-    fn label(index: u64, caption: [u16], info: [u16]) = "np_label"
-    fn style(theme: u64, zoom: u64, flags: u64) = "np_style"
-    fn length(mode: i32) -> u64 = "np_length"
-    fn copy(mode: i32, mut buf: [u16]) -> u64 = "np_copy"
-    fn insert(text: [u16]) = "np_insert"
-    fn replace(text: [u16]) = "np_replace"
-    fn dialog(mode: i32, text: [u16]) -> i32 = "np_dialog"
-    fn choose(save: i32) -> i32 = "np_choose"
-}
-
 fn wide(s: str) -> Vec<u16> { std.sys.utf8_to_utf16_nul(s) }
 
-fn message(mode: i32, text: str) -> i32 needs { Desktop } {
-    Desktop.dialog(mode, wide(text))
+fn message(mode: i32, text: str) -> i32 needs { native.Desktop } {
+    native.Desktop.dialog(mode, wide(text))
 }
 
-fn warn(text: str) needs { Desktop } { let _ = message(0, text) }
+fn warn(text: str) needs { native.Desktop } { let _ = message(0, text) }
 
-fn fetch(mode: i32) -> str needs { Desktop } fails { std.Malformed } {
-    let n = Desktop.length(mode) + 1
+fn fetch(mode: i32) -> str needs { native.Desktop } fails { std.Malformed } {
+    let n = native.Desktop.length(mode) + 1
     let buf = Vec.filled<u16>(n, 0)
-    let count = Desktop.copy(mode, mut buf)
+    let count = native.Desktop.copy(mode, mut buf)
     if count >= n { fail std.Malformed { at: n } }
     normalize(std.utf16.utf16_to_utf8_strict(buf[0..count])?)
 }
 
-fn capture(mut s: Session) -> bool needs { Desktop } {
+fn capture(mut s: Session) -> bool needs { native.Desktop } {
     let result = try fetch(0)
     if move result is .Ok(text) {
         s.tabs[s.active].text = move text
@@ -50,9 +26,9 @@ fn capture(mut s: Session) -> bool needs { Desktop } {
     false
 }
 
-fn label(s: Session) needs { Desktop } { label_tab(s, s.active) }
+fn label(s: Session) needs { native.Desktop } { label_tab(s, s.active) }
 
-fn label_tab(s: Session, i: u64) needs { Desktop } {
+fn label_tab(s: Session, i: u64) needs { native.Desktop } {
     let doc = s.tabs[i]
     let name = if doc.path.is_empty() { "Untitled" } else { std.path.file_name_in(.Windows, doc.path) ?? doc.path.clone() }
     let title = if doc.dirty { "*$name" } else { name.clone() }
@@ -61,33 +37,33 @@ fn label_tab(s: Session, i: u64) needs { Desktop } {
     info.push(doc.eol)
     let zoom = s.zoom
     info.push("\t$zoom%")
-    Desktop.label(i, wide(title), wide(info))
+    native.Desktop.label(i, wide(title), wide(info))
 }
 
-fn appearance(s: Session) needs { Desktop } {
+fn appearance(s: Session) needs { native.Desktop } {
     let flags = if s.wrap { 1u64 } else { 0u64 }
     if s.pinned { flags += 2 }
-    Desktop.style(s.theme, s.zoom, flags)
+    native.Desktop.style(s.theme, s.zoom, flags)
 }
 
-fn prepare_tab(s: Session, i: u64) -> bool needs { Desktop } {
-    if Desktop.ready(i) != 0 || Desktop.load(i, wide(s.tabs[i].text)) != 0 { return true }
+fn prepare_tab(s: Session, i: u64) -> bool needs { native.Desktop } {
+    if native.Desktop.ready(i) != 0 || native.Desktop.load(i, wide(s.tabs[i].text)) != 0 { return true }
     warn("Cannot load this tab. Its contents are still in the session.")
     false
 }
 
-fn activate(mut s: Session, i: u64) needs { Desktop } {
+fn activate(mut s: Session, i: u64) needs { native.Desktop } {
     if !prepare_tab(s, i) {
-        Desktop.select(s.active)
+        native.Desktop.select(s.active)
         return
     }
     s.active = i
-    Desktop.select(i)
+    native.Desktop.select(i)
     label(s)
 }
 
-fn append_tab(mut s: Session, move doc: Document) -> bool needs { Desktop } {
-    if Desktop.add(wide(doc.text)) == 0 {
+fn append_tab(mut s: Session, move doc: Document) -> bool needs { native.Desktop } {
+    if native.Desktop.add(wide(doc.text)) == 0 {
         warn("Could not create an editor for this document.")
         return false
     }
@@ -97,9 +73,9 @@ fn append_tab(mut s: Session, move doc: Document) -> bool needs { Desktop } {
     true
 }
 
-fn open_path(mut s: Session, file: str) needs { Desktop, std.sys.Fs, Legacy } {
+fn open_path(mut s: Session, file: str) needs { native.Desktop, std.sys.Fs, native.Legacy } {
     let buf = Vec.filled<u16>(32768, 0)
-    let n = Desktop.fullpath(wide(file), mut buf)
+    let n = native.Desktop.fullpath(wide(file), mut buf)
     if n == 0 || n >= buf.len() {
         warn("Cannot resolve this file path.")
         return
@@ -117,10 +93,10 @@ fn open_path(mut s: Session, file: str) needs { Desktop, std.sys.Fs, Legacy } {
     }
 }
 
-fn save(mut s: Session, i: u64, save_as: bool) -> bool needs { Desktop, std.sys.Fs, Legacy } {
+fn save(mut s: Session, i: u64, save_as: bool) -> bool needs { native.Desktop, std.sys.Fs, native.Legacy } {
     let path = s.tabs[i].path.clone()
     if save_as || path.is_empty() {
-        if Desktop.choose(1) == 0 { return false }
+        if native.Desktop.choose(1) == 0 { return false }
         path = fetch(2) ?? ""
         if path.is_empty() { return false }
         if s.find(path) is .Some(other) && other != i {
@@ -146,19 +122,19 @@ fn save(mut s: Session, i: u64, save_as: bool) -> bool needs { Desktop, std.sys.
     true
 }
 
-fn persist(s: Session, path: str) -> bool needs { Desktop, std.sys.Fs } {
+fn persist(s: Session, path: str) -> bool needs { native.Desktop, std.sys.Fs } {
     if (try checkpoint(s, path)).is_ok() { return true }
     warn("Could not back up the session to $path. Save your work before exiting.")
     false
 }
 
 pub fn main() {
-    provide { std.sys.Host, Desktop, Legacy } {
+    provide { std.sys.Host, native.Desktop, native.Legacy } {
         let root = std.sys.Env.var("LOCALAPPDATA") ?? "."
         let dir = std.path.join(root, "NotepadBlood")
         let path = std.path.join(dir, "session.json")
-        if Desktop.start(0) == 0 { return }
-        defer Desktop.finish()
+        if native.Desktop.start(0) == 0 { return }
+        defer native.Desktop.finish()
         if (try std.sys.Fs.make_dir_all(dir)).is_err() {
             warn("Cannot create session directory $dir")
             return

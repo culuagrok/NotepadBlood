@@ -34,4 +34,4 @@ Before upgrading, close the old version and back up `%LOCALAPPDATA%\NotepadBlood
 
 To bring over notes from NotepadGo, choose **File → Import NotepadGo session**. See the [import guide](docs/guide.md#bring-over-existing-notes) for details.
 
-Built with Blood, Win32 and RichEdit. [Build from source](docs/build.md) · [MIT License](LICENSE)
+Built with Blood, Win32 and RichEdit. [Build from source](docs/build.md) · [Editor engine roadmap](docs/engine-plan.md) · [MIT License](LICENSE)
