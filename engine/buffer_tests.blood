@@ -5,9 +5,10 @@ namespace engine
 // ---------------------------------------------------------------------------
 
 fn ref_insert(s: str, at: u64, ins: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() + ins.len())
+    let clean = normalize_lf(ins.clone())
+    let out = std.bytes.Bytes.with_capacity(s.len() + clean.len())
     out.push_str_range(s, 0u64, at)
-    out.push_str(ins)
+    out.push_str(clean)
     out.push_str_range(s, at, s.len() - at)
     std.bytes.Bytes.into_str(move out) ?? ""
 }
@@ -20,9 +21,10 @@ fn ref_delete(s: str, start: u64, end: u64) -> str {
 }
 
 fn ref_replace(s: str, start: u64, end: u64, ins: str) -> str {
-    let out = std.bytes.Bytes.with_capacity(s.len() - (end - start) + ins.len())
+    let clean = normalize_lf(ins.clone())
+    let out = std.bytes.Bytes.with_capacity(s.len() - (end - start) + clean.len())
     out.push_str_range(s, 0u64, start)
-    out.push_str(ins)
+    out.push_str(clean)
     out.push_str_range(s, end, s.len() - end)
     std.bytes.Bytes.into_str(move out) ?? ""
 }
@@ -78,7 +80,7 @@ fn pick_boundary(s: str, raw_pick: u64) -> u64 {
 }
 
 fn sample_fragment(choice: u64) -> str {
-    match choice % 16u64 {
+    match choice % 19u64 {
         0u64 => ""
         1u64 => "a"
         2u64 => "\n"
@@ -94,6 +96,9 @@ fn sample_fragment(choice: u64) -> str {
         12u64 => "   \t  "
         13u64 => "مرحبا\n안녕하세요"
         14u64 => "0123456789abcdef"
+        15u64 => "\r\n"
+        16u64 => "\r"
+        17u64 => "win\r\nmac\runix\n"
         _ => "x\ny"
     }
 }
@@ -112,6 +117,14 @@ fn build_fixture(target_bytes: u64) -> str {
         out.push_str(line_str)
     }
     std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+fn zero_alloc_utf16_roundtrip(b: Buffer, offset: ByteOffset) -> u64 fails { BufferError } {
+    let u16p = b.byte_to_utf16_pos(offset)?
+    let back = b.utf16_pos_to_byte(u16p)?
+    assert back == offset
+    u16p.col_utf16
 }
 
 @budget(max_heap_allocs: 0, max_buffer_copies: 0)
@@ -334,8 +347,9 @@ test "randomized edits agree with reference string" (seed: u64) {
             for _ in 0u64..burst {
                 let ch = sample_fragment(next_rng(mut rng))
                 b.insert(at, ch)?
+                let norm_len = normalize_lf(ch.clone()).len()
                 expected = ref_insert(expected, at, ch)
-                at += ch.len()
+                at += norm_len
             }
         } else if op < 8u64 {
             // Delete
@@ -467,6 +481,94 @@ test "minified single-line 1 MiB buffer handles edits and slices without full co
     assert b.slice(b.byte_len() - 1u64, b.byte_len())? == "]"
     let lc = b.byte_to_line_col(ByteOffset.new(b.byte_len()))?
     assert lc == LineCol.new(0u64, orig_len + 2u64)
+    b.validate()?
+}
+
+test "UTF-16 cursor round trip on a 1 MiB line allocates zero bytes" {
+    let raw = std.text.repeat("{\"k\":\"v\",\"u\":\"HộiAn📝\"},", 40000u64) // ~1.04 MiB, single line
+    let b = Buffer.from_str(move raw)
+    // Fragment the 1 MiB line across pieces so streaming crosses piece seams too.
+    b.insert(0u64, "[✨")?
+    let split_pos = b.byte_len() / 2u64
+    while !b.is_char_boundary(split_pos) { split_pos -= 1u64 }
+    b.insert(split_pos, "🔥")?
+    b.insert(b.byte_len(), "]")?
+    b.validate()?
+
+    let start_off = ByteOffset.new(0u64)
+    let mid_off = ByteOffset.new(split_pos + 4u64)
+    let end_off = ByteOffset.new(b.byte_len())
+
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let c0 = std.perf.buffer_copies()
+
+    let _ = zero_alloc_utf16_roundtrip(b, start_off)?
+    let _ = zero_alloc_utf16_roundtrip(b, mid_off)?
+    let _ = zero_alloc_utf16_roundtrip(b, end_off)?
+
+    assert std.perf.heap_allocs() - a0 == 0u64
+    assert std.perf.heap_bytes() - b0 == 0u64
+    assert std.perf.buffer_copies() - c0 == 0u64
+}
+
+test "LF normalization is consistent across from_str, from_text, insert, and replace" {
+    let sample = "alpha\r\nbeta\rgamma"
+
+    let b_from_str = Buffer.from_str(sample.clone())
+    let b_from_text = Buffer.from_text(sample.clone())
+
+    let b_insert = Buffer.new()
+    b_insert.insert(0u64, sample)?
+
+    let b_replace = Buffer.from_str("placeholder")
+    b_replace.replace(0u64, 11u64, sample)?
+
+    for b in [b_from_str, b_from_text, b_insert, b_replace] {
+        assert b.line_count() == 3u64
+        assert b.to_str() == "alpha\nbeta\ngamma"
+        assert b.line_text(0u64)? == "alpha"
+        assert b.line_text(1u64)? == "beta"
+        assert b.line_text(2u64)? == "gamma"
+        b.validate()?
+    }
+
+    // Sequential typing of CR/CRLF also normalizes cleanly without leaving CR in chunks.
+    let b_seq = Buffer.from_str("x")
+    b_seq.insert(1u64, "\r\n")?
+    b_seq.insert(2u64, "y")?
+    b_seq.insert(3u64, "\r")?
+    b_seq.insert(4u64, "z")?
+    assert b_seq.to_str() == "x\ny\nz"
+    assert b_seq.line_count() == 3u64
+    b_seq.validate()?
+}
+
+test "u64.MAX offsets and columns return typed errors without overflowing" {
+    let max_u64 = std.u64.MAX
+    let b = Buffer.from_str("first\nsecond 📝\nthird")
+    let rev_before = b.revision()
+
+    assert (try b.line_col_to_byte(LineCol.new(0u64, max_u64))).is_err()
+    assert (try b.line_col_to_byte(LineCol.new(1u64, max_u64))).is_err()
+    assert (try b.line_col_to_byte(LineCol.new(max_u64, max_u64))).is_err()
+    assert (try b.utf16_pos_to_byte(Utf16Pos.new(0u64, max_u64))).is_err()
+    assert (try b.utf16_pos_to_byte(Utf16Pos.new(1u64, max_u64))).is_err()
+    assert (try b.utf16_pos_to_byte(Utf16Pos.new(max_u64, max_u64))).is_err()
+    assert (try b.byte_to_line_col(ByteOffset.new(max_u64))).is_err()
+    assert (try b.byte_to_utf16_pos(ByteOffset.new(max_u64))).is_err()
+    assert (try b.line_start_byte(max_u64)).is_err()
+    assert (try b.line_end_byte(max_u64)).is_err()
+    assert (try b.byte_at(max_u64)).is_err()
+    assert (try b.slice(0u64, max_u64)).is_err()
+    assert (try b.slice(max_u64, max_u64)).is_err()
+    assert (try b.insert(max_u64, "x")).is_err()
+    assert (try b.delete(0u64, max_u64)).is_err()
+    assert (try b.replace(0u64, max_u64, "x")).is_err()
+    assert (try utf8_byte_to_utf16("Hội An 📝", max_u64)).is_err()
+    assert (try utf16_to_utf8_byte("Hội An 📝", Utf16Offset.new(max_u64))).is_err()
+
+    assert b.revision() == rev_before
     b.validate()?
 }
 

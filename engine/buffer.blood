@@ -625,12 +625,18 @@ pub fn Buffer.new() -> Buffer {
     }
 }
 
-/// Create a buffer from an LF-normalized UTF-8 string without copying its text bytes.
+fn has_cr(text: str) -> bool {
+    let raw: [u8] = text
+    std.bytes.find_byte(raw, 0u64, raw.len(), 13u8) < raw.len()
+}
+
+/// Create a buffer from UTF-8 text, normalizing CRLF/CR to LF (zero-copy when already LF).
 pub fn Buffer.from_str(move text: str) -> Buffer {
+    let clean = normalize_lf(move text)
     let b = Buffer.new()
-    if text.is_empty() { return b }
-    let tlen = text.len()
-    let chunk = make_chunk_from_str(move text)
+    if clean.is_empty() { return b }
+    let tlen = clean.len()
+    let chunk = make_chunk_from_str(move clean)
     let lf_count = chunk.lf_offsets.len()
     b.chunks.push(move chunk)
     let p = Piece { chunk_id: 0u32, start: 0u64, len: tlen, lf_start: 0u64, lf_count: lf_count }
@@ -638,9 +644,9 @@ pub fn Buffer.from_str(move text: str) -> Buffer {
     b
 }
 
-/// Create a buffer from arbitrary text, normalizing CRLF/CR to LF (zero-copy when already LF).
+/// Alias for `Buffer.from_str`, normalizing CRLF/CR to LF (zero-copy when already LF).
 pub fn Buffer.from_text(move text: str) -> Buffer {
-    Buffer.from_str(normalize_lf(move text))
+    Buffer.from_str(move text)
 }
 
 pub fn Buffer.byte_len(b: Buffer) -> u64 {
@@ -718,7 +724,7 @@ pub fn Buffer.slice(b: Buffer, start: u64, end: u64) -> str fails { BufferError 
         } else if rem < l_bytes + b.nodes[i].piece.len {
             let rel = rem - l_bytes
             let p = b.nodes[i].piece
-            if rel + want <= p.len {
+            if want <= p.len - rel {
                 let s = b.chunks[p.chunk_id.to_u64()].data
                 return s[(p.start + rel)..(p.start + rel + want)].clone()
             }
@@ -751,9 +757,7 @@ pub fn Buffer.for_each_slice(b: Buffer, start: u64, end: u64, f: [u8] -> ()) fai
     b.visit_slices(b.root, 0u64, start, end, f)
 }
 
-/// Insert valid UTF-8 `text` at byte `offset`. Rejects invalid offsets before mutating.
-pub fn Buffer.insert(mut b: Buffer, offset: u64, text: str) fails { BufferError } {
-    b.validate_char_boundary(offset)?
+fn Buffer.insert_normalized(mut b: Buffer, offset: u64, text: str) {
     if text.is_empty() { return }
     if b.try_append_in_place(offset, text) {
         return
@@ -771,6 +775,19 @@ pub fn Buffer.insert(mut b: Buffer, offset: u64, text: str) fails { BufferError 
     b.revision += 1u64
 }
 
+/// Insert valid UTF-8 `text` at byte `offset`, normalizing CRLF/CR to LF.
+/// Rejects invalid offsets before mutating.
+pub fn Buffer.insert(mut b: Buffer, offset: u64, text: str) fails { BufferError } {
+    b.validate_char_boundary(offset)?
+    if text.is_empty() { return }
+    if has_cr(text) {
+        let clean = normalize_lf(text.clone())
+        b.insert_normalized(offset, clean)
+    } else {
+        b.insert_normalized(offset, text)
+    }
+}
+
 /// Delete the half-open UTF-8 byte range `[start, end)`. Rejects invalid ranges before mutating.
 pub fn Buffer.delete(mut b: Buffer, start: u64, end: u64) fails { BufferError } {
     b.validate_range(start, end)?
@@ -782,28 +799,37 @@ pub fn Buffer.delete(mut b: Buffer, start: u64, end: u64) fails { BufferError } 
     b.revision += 1u64
 }
 
-/// Replace the half-open UTF-8 byte range `[start, end)` with `text`.
-/// Rejects invalid ranges before mutating the tree.
-pub fn Buffer.replace(mut b: Buffer, start: u64, end: u64, text: str) fails { BufferError } {
-    b.validate_range(start, end)?
+fn Buffer.replace_normalized(mut b: Buffer, start: u64, end: u64, text: str) {
     if start == end {
-        if !text.is_empty() {
-            b.insert(start, text)?
-        }
-        return
-    }
-    if text.is_empty() {
-        b.delete(start, end)?
+        b.insert_normalized(start, text)
         return
     }
     let (left, rest) = b.split_at_byte(b.root, start)
     let (mid, right) = b.split_at_byte(rest, end - start)
     b.free_subtree(mid)
+    if text.is_empty() {
+        b.root = b.join_coalescing(left, right)
+        b.revision += 1u64
+        return
+    }
     let piece = b.append_text_to_chunks(text)
     let new_node = b.alloc_node(piece)
     let with_left = b.join_coalescing(left, new_node)
     b.root = b.join_coalescing(with_left, right)
     b.revision += 1u64
+}
+
+/// Replace the half-open UTF-8 byte range `[start, end)` with `text`, normalizing CRLF/CR to LF.
+/// Rejects invalid ranges before mutating the tree.
+pub fn Buffer.replace(mut b: Buffer, start: u64, end: u64, text: str) fails { BufferError } {
+    b.validate_range(start, end)?
+    if start == end && text.is_empty() { return }
+    if has_cr(text) {
+        let clean = normalize_lf(text.clone())
+        b.replace_normalized(start, end, clean)
+    } else {
+        b.replace_normalized(start, end, text)
+    }
 }
 
 pub fn Buffer.replace_range(mut b: Buffer, range: ByteRange, text: str) fails { BufferError } {
@@ -915,34 +941,182 @@ pub fn Buffer.byte_to_line_col(b: Buffer, offset: ByteOffset) -> LineCol fails {
 /// Convert a 0-based logical `(line, col_bytes)` into a document UTF-8 byte offset.
 pub fn Buffer.line_col_to_byte(b: Buffer, pos: LineCol) -> ByteOffset fails { BufferError } {
     let r = b.line_byte_range(pos.line)?
-    if pos.col_bytes > r.len() {
-        fail BufferError.OutOfBounds { offset: r.start.value + pos.col_bytes, len: r.end.value }
+    let line_len = r.len()
+    if pos.col_bytes > line_len {
+        fail BufferError.OutOfBounds { offset: pos.col_bytes, len: line_len }
     }
     let abs = r.start.value + pos.col_bytes
     b.validate_char_boundary(abs)?
     ByteOffset { value: abs }
 }
 
+fn Buffer.count_utf16_in_range(b: Buffer, idx: u32, node_start: u64, q_start: u64, q_end: u64) -> u64 {
+    if idx == NONE || q_start >= q_end { return 0u64 }
+    let i = idx.to_u64()
+    let sub_bytes = b.nodes[i].subtree_bytes
+    if q_end <= node_start || q_start >= node_start + sub_bytes { return 0u64 }
+    let total = 0u64
+    let l = b.nodes[i].left
+    let l_bytes = node_bytes(b.nodes, l)
+    if l != NONE && q_start < node_start + l_bytes {
+        total += b.count_utf16_in_range(l, node_start, q_start, q_end)
+    }
+    let p_doc_start = node_start + l_bytes
+    let p = b.nodes[i].piece
+    let p_doc_end = p_doc_start + p.len
+    if q_start < p_doc_end && q_end > p_doc_start {
+        let from_rel = if q_start > p_doc_start { q_start - p_doc_start } else { 0u64 }
+        let to_rel = if q_end < p_doc_end { q_end - p_doc_start } else { p.len }
+        let raw: [u8] = b.chunks[p.chunk_id.to_u64()].data
+        total += utf16_len_bytes(raw[(p.start + from_rel)..(p.start + to_rel)])
+    }
+    let r = b.nodes[i].right
+    if r != NONE && q_end > p_doc_end {
+        total += b.count_utf16_in_range(r, p_doc_end, q_start, q_end)
+    }
+    total
+}
+
+@derive(Copy)
+struct Utf16Scan {
+    target: u64
+    units: u64
+    bytes: u64
+    found: bool
+    surrogate_split: bool
+}
+
+fn scan_utf16_bytes(seg: [u8], mut st: Utf16Scan) {
+    let i = 0u64
+    let len = seg.len()
+    while i < len {
+        let na = std.bytes.find_non_ascii(seg, i, len)
+        let ascii_run = na - i
+        let rem = st.target - st.units
+        if ascii_run >= rem {
+            st.units += rem
+            st.bytes += rem
+            st.found = true
+            return
+        }
+        st.units += ascii_run
+        st.bytes += ascii_run
+        i = na
+        if i >= len { break }
+        if st.units == st.target {
+            st.found = true
+            return
+        }
+        let b0 = seg[i]
+        let step_bytes = if b0 < 224u8 { 2u64 } else if b0 < 240u8 { 3u64 } else { 4u64 }
+        let step_units = if b0 >= 240u8 { 2u64 } else { 1u64 }
+        if step_units > st.target - st.units {
+            st.surrogate_split = true
+            return
+        }
+        st.units += step_units
+        st.bytes += step_bytes
+        i += step_bytes
+    }
+}
+
+fn Buffer.scan_utf16_in_range(b: Buffer, idx: u32, node_start: u64, q_start: u64, q_end: u64, mut st: Utf16Scan) {
+    if idx == NONE || q_start >= q_end || st.found || st.surrogate_split { return }
+    let i = idx.to_u64()
+    let sub_bytes = b.nodes[i].subtree_bytes
+    if q_end <= node_start || q_start >= node_start + sub_bytes { return }
+    let l = b.nodes[i].left
+    let l_bytes = node_bytes(b.nodes, l)
+    if l != NONE && q_start < node_start + l_bytes {
+        b.scan_utf16_in_range(l, node_start, q_start, q_end, mut st)
+        if st.found || st.surrogate_split { return }
+    }
+    let p_doc_start = node_start + l_bytes
+    let p = b.nodes[i].piece
+    let p_doc_end = p_doc_start + p.len
+    if q_start < p_doc_end && q_end > p_doc_start {
+        let from_rel = if q_start > p_doc_start { q_start - p_doc_start } else { 0u64 }
+        let to_rel = if q_end < p_doc_end { q_end - p_doc_start } else { p.len }
+        let raw: [u8] = b.chunks[p.chunk_id.to_u64()].data
+        scan_utf16_bytes(raw[(p.start + from_rel)..(p.start + to_rel)], mut st)
+        if st.found || st.surrogate_split { return }
+    }
+    let r = b.nodes[i].right
+    if r != NONE && q_end > p_doc_end {
+        b.scan_utf16_in_range(r, p_doc_end, q_start, q_end, mut st)
+    }
+}
+
+fn Buffer.collect_utf16_range(b: Buffer, idx: u32, node_start: u64, q_start: u64, q_end: u64, mut out: Vec<u16>) {
+    if idx == NONE || q_start >= q_end { return }
+    let i = idx.to_u64()
+    let sub_bytes = b.nodes[i].subtree_bytes
+    if q_end <= node_start || q_start >= node_start + sub_bytes { return }
+    let l = b.nodes[i].left
+    let l_bytes = node_bytes(b.nodes, l)
+    if l != NONE && q_start < node_start + l_bytes {
+        b.collect_utf16_range(l, node_start, q_start, q_end, mut out)
+    }
+    let p_doc_start = node_start + l_bytes
+    let p = b.nodes[i].piece
+    let p_doc_end = p_doc_start + p.len
+    if q_start < p_doc_end && q_end > p_doc_start {
+        let from_rel = if q_start > p_doc_start { q_start - p_doc_start } else { 0u64 }
+        let to_rel = if q_end < p_doc_end { q_end - p_doc_start } else { p.len }
+        let s = b.chunks[p.chunk_id.to_u64()].data
+        std.utf16.utf8_to_utf16_into(s[(p.start + from_rel)..(p.start + to_rel)], mut out)
+    }
+    let r = b.nodes[i].right
+    if r != NONE && q_end > p_doc_end {
+        b.collect_utf16_range(r, p_doc_end, q_start, q_end, mut out)
+    }
+}
+
 /// Convert a document UTF-8 byte offset into a `(line, col_utf16)` position for Win32/DirectWrite.
+/// Traverses borrowed pieces directly with zero allocations.
 pub fn Buffer.byte_to_utf16_pos(b: Buffer, offset: ByteOffset) -> Utf16Pos fails { BufferError } {
     let lc = b.byte_to_line_col(offset)?
-    let line_str = b.line_text(lc.line)?
-    let u16_col = utf8_byte_to_utf16(line_str, lc.col_bytes)?
-    Utf16Pos { line: lc.line, col_utf16: u16_col.value }
+    if lc.col_bytes == 0u64 {
+        return Utf16Pos { line: lc.line, col_utf16: 0u64 }
+    }
+    let line_start = offset.value - lc.col_bytes
+    let u16_col = b.count_utf16_in_range(b.root, 0u64, line_start, offset.value)
+    Utf16Pos { line: lc.line, col_utf16: u16_col }
 }
 
 /// Convert a `(line, col_utf16)` position from Win32/DirectWrite into a document UTF-8 byte offset.
+/// Traverses borrowed pieces directly with zero allocations.
 pub fn Buffer.utf16_pos_to_byte(b: Buffer, pos: Utf16Pos) -> ByteOffset fails { BufferError } {
     let r = b.line_byte_range(pos.line)?
-    let line_str = b.slice(r.start.value, r.end.value)?
-    let col_b = utf16_to_utf8_byte(line_str, Utf16Offset { value: pos.col_utf16 })?
-    ByteOffset { value: r.start.value + col_b.value }
+    if pos.col_utf16 == 0u64 {
+        return r.start
+    }
+    let st = Utf16Scan {
+        target: pos.col_utf16,
+        units: 0u64,
+        bytes: 0u64,
+        found: false,
+        surrogate_split: false,
+    }
+    b.scan_utf16_in_range(b.root, 0u64, r.start.value, r.end.value, mut st)
+    if st.surrogate_split {
+        let total_u16 = b.count_utf16_in_range(b.root, 0u64, r.start.value, r.end.value)
+        fail BufferError.InvalidUtf16Offset { utf16_offset: pos.col_utf16, utf16_len: total_u16 }
+    }
+    if st.found || st.units == st.target {
+        return ByteOffset { value: r.start.value + st.bytes }
+    }
+    fail BufferError.InvalidUtf16Offset { utf16_offset: pos.col_utf16, utf16_len: st.units }
 }
 
-/// Convert a single logical line (without trailing `\n`) to UTF-16 code units.
+/// Convert a single logical line (without trailing `\n`) to UTF-16 code units without
+/// materializing an intermediate UTF-8 string.
 pub fn Buffer.line_to_utf16(b: Buffer, line: u64) -> Vec<u16> fails { BufferError } {
-    let s = b.line_text(line)?
-    slice_to_utf16(s)
+    let r = b.line_byte_range(line)?
+    if r.is_empty() { return Vec.new<u16>() }
+    let out = Vec.with_capacity<u16>(r.len())
+    b.collect_utf16_range(b.root, 0u64, r.start.value, r.end.value, mut out)
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1028,9 +1202,12 @@ fn Buffer.validate_subtree(b: Buffer, idx: u32, mut seen: Vec<bool>) -> Validati
 /// Verify all piece-tree invariants: AVL balance, subtree byte/LF sums,
 /// chunk bounds, UTF-8 boundaries, newline index accuracy, and arena counts.
 pub fn Buffer.validate(b: Buffer) fails { BufferError } {
-    // Validate each chunk's newline table is strictly ascending and exact.
+    // Validate each chunk is LF-only (no CR) and its newline table is strictly ascending and exact.
     for ci in 0u64..b.chunks.len() {
         let raw: [u8] = b.chunks[ci].data
+        if std.bytes.find_byte(raw, 0u64, raw.len(), 13u8) < raw.len() {
+            fail BufferError.TreeCorrupted { code: 36u64 }
+        }
         let lfs = b.chunks[ci].lf_offsets
         let prev = 0u64
         for k in 0u64..lfs.len() {

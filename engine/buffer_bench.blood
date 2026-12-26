@@ -151,3 +151,16 @@ pub fn bench_line_lookup_100mib(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+pub fn bench_utf16_roundtrip_1mib_line(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.text.repeat("{\"k\":\"v\",\"u\":\"HộiAn📝\"},", 40000u64)
+    let buf = Buffer.from_str(move raw)
+    let mid = ByteOffset.new(buf.byte_len() / 2u64)
+    let acc = 0u64
+    while b.step() {
+        let u16p = (try buf.byte_to_utf16_pos(mid)).ok() ?? Utf16Pos.new(0u64, 0u64)
+        let back = (try buf.utf16_pos_to_byte(u16p)).ok() ?? ByteOffset.new(0u64)
+        acc = acc.wrapping_add(back.value)
+    }
+    acc
+}

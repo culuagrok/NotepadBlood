@@ -141,17 +141,18 @@ pub fn normalize_lf(move text: str) -> str {
     std.bytes.Bytes.into_str(move out) ?? ""
 }
 
-/// Count UTF-16 code units needed to encode `text`.
-pub fn utf16_len(text: str) -> u64 {
-    let raw: [u8] = text
+/// Count UTF-16 code units needed to encode valid UTF-8 bytes without allocating.
+pub fn utf16_len_bytes(raw: [u8]) -> u64 {
     let units = 0u64
     let i = 0u64
-    while i < raw.len() {
+    let len = raw.len()
+    while i < len {
+        let na = std.bytes.find_non_ascii(raw, i, len)
+        units += na - i
+        i = na
+        if i >= len { break }
         let b = raw[i]
-        if b < 128u8 {
-            units += 1u64
-            i += 1u64
-        } else if b < 224u8 {
+        if b < 224u8 {
             units += 1u64
             i += 2u64
         } else if b < 240u8 {
@@ -165,6 +166,12 @@ pub fn utf16_len(text: str) -> u64 {
     units
 }
 
+/// Count UTF-16 code units needed to encode `text`.
+pub fn utf16_len(text: str) -> u64 {
+    let raw: [u8] = text
+    utf16_len_bytes(raw)
+}
+
 /// Convert a UTF-8 byte offset within `text` to a UTF-16 code-unit offset.
 pub fn utf8_byte_to_utf16(text: str, byte_offset: u64) -> Utf16Offset fails { BufferError } {
     let raw: [u8] = text
@@ -175,25 +182,7 @@ pub fn utf8_byte_to_utf16(text: str, byte_offset: u64) -> Utf16Offset fails { Bu
     if !is_utf8_boundary_bytes(raw, byte_offset) {
         fail BufferError.NotCharBoundary { offset: byte_offset }
     }
-    let units = 0u64
-    let i = 0u64
-    while i < byte_offset {
-        let b = raw[i]
-        if b < 128u8 {
-            units += 1u64
-            i += 1u64
-        } else if b < 224u8 {
-            units += 1u64
-            i += 2u64
-        } else if b < 240u8 {
-            units += 1u64
-            i += 3u64
-        } else {
-            units += 2u64
-            i += 4u64
-        }
-    }
-    Utf16Offset { value: units }
+    Utf16Offset { value: utf16_len_bytes(raw[0u64..byte_offset]) }
 }
 
 /// Convert a UTF-16 code-unit offset within `text` to a UTF-8 byte offset.
@@ -205,14 +194,22 @@ pub fn utf16_to_utf8_byte(text: str, utf16_offset: Utf16Offset) -> ByteOffset fa
     let i = 0u64
     let len = raw.len()
     while i < len {
+        let na = std.bytes.find_non_ascii(raw, i, len)
+        let ascii_run = na - i
+        if ascii_run >= target - units {
+            return ByteOffset { value: i + (target - units) }
+        }
+        units += ascii_run
+        i = na
+        if i >= len { break }
         if units == target {
             return ByteOffset { value: i }
         }
         let b = raw[i]
-        let step_bytes = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+        let step_bytes = if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
         let step_units = if b >= 240u8 { 2u64 } else { 1u64 }
-        if units + step_units > target {
-            fail BufferError.InvalidUtf16Offset { utf16_offset: target, utf16_len: utf16_len(text) }
+        if step_units > target - units {
+            fail BufferError.InvalidUtf16Offset { utf16_offset: target, utf16_len: utf16_len_bytes(raw) }
         }
         units += step_units
         i += step_bytes
