@@ -15,7 +15,7 @@ The script checks the package, runs Blood tests with `-Test`, builds the executa
 
 ## Verification
 
-PowerShell 7.4 or later can run the native control tests and an isolated launch, Unicode save and draft recovery test.
+PowerShell 7.4 or later can run the native control tests and isolated tests for Unicode saving, timed recovery after a forced exit, relaunch and forwarding files to the running editor.
 
 ~~~powershell
 .\scripts\test-native.ps1

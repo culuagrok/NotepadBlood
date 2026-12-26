@@ -1,6 +1,10 @@
 # Reproducing the Windows editor benchmark
 
-Use PowerShell 7.4 or later. Follow [the Windows build guide](build.md) and install Go with the toolchain specified in the sibling NotepadGo checkout. Close both editors before starting. The benchmark opens real windows. Avoid typing into the test windows or running other workloads during the comparison.
+Use PowerShell 7.4 or later. For a Blood-only comparison, skip to [Compare two Blood builds](#compare-two-blood-builds).
+
+## Compare Blood with Go
+
+Follow [the Windows build guide](build.md) and install Go with the toolchain specified in the sibling NotepadGo checkout. Close both editors before starting. The benchmark opens real windows. Avoid typing into the test windows or running other workloads during the comparison.
 
 ~~~powershell
 .\scripts\build-benchmark.ps1
@@ -16,6 +20,18 @@ Each invocation prints a timestamp. Use the timestamp from the **repeated run** 
 $stamp = '20261226-102715' # replace with the repeated run's timestamp
 .\scripts\summarize-benchmark.ps1 -Csv ".\logs\benchmark-$stamp.csv" | Format-Table
 ~~~
+
+## Compare two Blood builds
+
+Build the earlier revision in a separate checkout and copy its release executable to `build/Baseline.exe`. Build the current version with the same toolchain. Run the commands separately with the editors closed.
+
+~~~powershell
+.\scripts\benchmark.ps1 -Baseline build\Baseline.exe -Rounds 8
+.\scripts\benchmark.ps1 -Baseline build\Baseline.exe -Stress
+.\scripts\benchmark.ps1 -Baseline build\Baseline.exe -EditProbe
+~~~
+
+The repeated run supports the same summary script. Stress runs one pair each for 10, 50 and 100 MiB, with the baseline first. The edit probe opens a 1 MiB file with a TypeScript extension to enable highlighting, samples process CPU time over four idle seconds, then sends 160 individual WM_CHAR messages with a 25 ms pause after each. It measures how long the UI thread takes to accept each character, including stalls during checkpoints. It excludes the time until the change appears on screen. The script checks that the draft contains all typed characters after shutdown and that the original file hash is unchanged.
 
 ## How to interpret the results
 

@@ -13,14 +13,16 @@ public static class BenchmarkWindow {
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, StringBuilder buf, int capacity);
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint msg, IntPtr wp, IntPtr lp, uint flags, uint ms, out IntPtr result);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint msg, IntPtr wp, IntPtr lp);
+    [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
     [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
     [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
 
     public sealed class Sample {
+        public double idle_cpu_ms, key_median_ms, key_p95_ms, key_max_ms;
         public double ready_ms, cpu_ms, working_mib, private_mib, peak_working_mib, close_ms;
     }
 
-    public static Sample Measure(string exe, string dir, string file, string title) {
+    public static Sample Measure(string exe, string dir, string file, string title, bool editProbe = false) {
         var start = new ProcessStartInfo(exe) {
             UseShellExecute = false, WorkingDirectory = dir
         };
@@ -60,6 +62,27 @@ public static class BenchmarkWindow {
             sample.working_mib = p.WorkingSet64 / 1048576d;
             sample.private_mib = p.PrivateMemorySize64 / 1048576d;
             sample.peak_working_mib = p.PeakWorkingSet64 / 1048576d;
+            if (editProbe) {
+                var edit = FindWindowEx(main, IntPtr.Zero, "RICHEDIT50W", null);
+                if (edit == IntPtr.Zero) throw new Exception("No RichEdit in benchmark window");
+                Thread.Sleep(4000);
+                p.Refresh();
+                sample.idle_cpu_ms = p.TotalProcessorTime.TotalMilliseconds - sample.cpu_ms;
+                // Measure synchronous WM_CHAR handling, including any wait
+                // for a busy UI thread. Display presentation is excluded.
+                var keys = new double[160];
+                for (int i=0; i<keys.Length; ++i) {
+                    clock.Restart();
+                    if (SendMessageTimeoutW(edit, 0x102, (IntPtr)'x', (IntPtr)1, 2, 5000, out _) == IntPtr.Zero)
+                        throw new Exception("Typing timed out");
+                    keys[i] = clock.Elapsed.TotalMilliseconds;
+                    Thread.Sleep(25);
+                }
+                Array.Sort(keys);
+                sample.key_median_ms = (keys[79]+keys[80])/2;
+                sample.key_p95_ms = keys[151];
+                sample.key_max_ms = keys[159];
+            }
             clock.Restart();
             if (!PostMessageW(main, 0x10, IntPtr.Zero, IntPtr.Zero) || !p.WaitForExit(15000))
                 throw new Exception("WM_CLOSE did not exit the benchmark process");
@@ -72,5 +95,3 @@ public static class BenchmarkWindow {
         }
     }
 }
-
-

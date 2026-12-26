@@ -1,8 +1,35 @@
 # Windows editor benchmark · 26 December 2026
 
-## Windows feature build
+## Single-window code editor
 
-The portable build adds multi-cursor editing, trackers, syntax highlighting, secondary windows and offline diagram and math rendering. It loads WebView2 only when a Markdown preview requests rich content. These startup tests leave preview and background images off. They do not measure the memory of a running WebView or additional windows.
+The executable shrank from 3,360,256 to 696,832 bytes (79% smaller). The 406,250-byte ZIP contains only the executable and the app license. The editor retains syntax highlighting and multiple cursors.
+
+### Startup and memory
+
+We compared the original Blood build (`6ed5f7d`) with the simplified release (`3c59c0d`). Each of the first three rows is a median of eight pairs after warm-up. Each larger size had one diagnostic pair. The large-file run preceded a change to how the editor schedules a retry after a failed capture and skips captures during encoding changes. Both builds used the same mixed-language fixtures.
+
+| File | Before | After | Working set before | Working set after |
+| --- | ---: | ---: | ---: | ---: |
+| Blank | 74.62 ms | 72.04 ms | 18.62 MiB | 18.49 MiB |
+| 64 KiB | 95.62 ms | 96.22 ms | 19.66 MiB | 19.48 MiB |
+| 1 MiB | 357.96 ms | 367.77 ms | 24.01 MiB | 23.65 MiB |
+| 10 MiB | 2.98 s | 2.99 s | 62.22 MiB | 52.46 MiB |
+| 50 MiB | 17.06 s | 15.71 s | 229.10 MiB | 179.54 MiB |
+| 100 MiB | 34.16 s | 31.71 s | 437.15 MiB | 337.74 MiB |
+
+The 100 MiB trial used about 99 MiB less memory. The blank window opened slightly faster, but 64 KiB and 1 MiB startup medians rose 0.6% and 2.7%. Large Unicode files still take seconds to open. RichEdit uses automatic font selection for these files to preserve glyphs such as emoji and Korean text. Large ASCII files can skip that work during import. Restored tabs load their native editor when first selected. The application still reads clean files from disk during session recovery.
+
+### Typing and idle CPU
+
+In one 1 MiB probe with highlighting enabled, median character handling was 1.45 ms before and 1.47 ms after. The 95th percentile fell from 3.28 to 2.55 ms. The longest observed pause increased from 6.66 to 20.29 ms. Both processes recorded zero CPU milliseconds over the four-second idle sample. This short sample cannot establish a sustained typing improvement.
+
+- [Method](benchmark-method.md) · [Startup measurements](../logs/benchmark-20261226-142407.csv) · [Summary](../logs/benchmark-20261226-142407-summary.csv) · [Build hashes](../logs/benchmark-20261226-142407.json)
+- [Large-file measurements](../logs/benchmark-20261226-142054.csv) · [Build hashes](../logs/benchmark-20261226-142054.json)
+- [Typing measurements](../logs/benchmark-20261226-142348.csv) · [Build hashes](../logs/benchmark-20261226-142348.json)
+
+## Historical Windows feature build
+
+The earlier portable build added multi-cursor editing, trackers, syntax highlighting, secondary windows and offline diagram and math rendering. It loaded WebView2 only when a Markdown preview requests rich content. These startup tests leave preview and background images off. They do not measure the memory of a running WebView or additional windows.
 
 | Document | Blood ready | Go ready | Blood working set | Go working set |
 | --- | ---: | ---: | ---: | ---: |
@@ -42,7 +69,7 @@ The shipped version uses `EM_STREAMIN` with Unicode plain text. It keeps automat
 
 ## Other measurements
 
-Each cell lists **Blood / Go** in the latest eight-round run. Working set and private bytes were sampled one second after readiness, along with cumulative process CPU time. Close time includes session persistence and process exit.
+Each cell lists **Blood / Go** in the earlier streaming run. Working set and private bytes were sampled one second after readiness, along with cumulative process CPU time. Close time includes session persistence and process exit.
 
 | Metric | Blank | 64 KiB | 1 MiB |
 | --- | ---: | ---: | ---: |

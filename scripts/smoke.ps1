@@ -24,7 +24,7 @@ public static class SmokeWindow {
 }
 "@
 }
-function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
+function Invoke-TestEditor([int[]]$Commands, [switch]$First, [switch]$Crash, [switch]$Forward) {
     $options = @{
         FilePath = $exe
         WorkingDirectory = $folder
@@ -42,6 +42,23 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
             if ($process.MainWindowHandle -and $process.MainWindowTitle.EndsWith('Notepad Blood')) { break }
         }
         if (!$process.MainWindowHandle -or !$process.MainWindowTitle.EndsWith('Notepad Blood')) { throw 'Editor did not initialize.' }
+        if ($Forward) {
+            [IO.File]::WriteAllText("$folder\sample.ts", "const value = 42;")
+            $options.ArgumentList = 'sample.ts'
+            $sender = Start-Process @options
+            try {
+                if (!$sender.WaitForExit(8000) -or $sender.ExitCode) { throw 'Second launch did not forward its file.' }
+            } finally {
+                if (!$sender.HasExited) { $sender.Kill() }
+                $sender.Dispose()
+            }
+            for ($i=0; $i -lt 50; $i++) {
+                $process.Refresh()
+                if ($process.MainWindowTitle.StartsWith('sample.ts')) { break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (!$process.MainWindowTitle.StartsWith('sample.ts')) { throw 'Forwarded tab did not open.' }
+        }
         foreach ($command in $Commands) {
             if (![SmokeWindow]::PostMessage($process.MainWindowHandle, 0x111, $command, 0)) { throw 'Command delivery failed.' }
             Start-Sleep -Milliseconds 150
@@ -61,6 +78,20 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
                 } finally { $bmp.Dispose() }
             }
         }
+        if ($Crash) {
+            # Stop only our disposable process after its own timed checkpoint.
+            for ($i=0; $i -lt 80; $i++) {
+                if (Test-Path -LiteralPath $session) {
+                    $saved = Get-Content -LiteralPath $session -Raw | ConvertFrom-Json
+                    if ($saved.tabs.Count -eq 2 -and $saved.tabs[1].dirty -and $saved.theme -eq 1) { break }
+                }
+                Start-Sleep -Milliseconds 100
+            }
+            if ($i -eq 80) { throw 'No complete timed checkpoint.' }
+            $process.Kill()
+            $process.WaitForExit()
+            return $saved
+        }
         if (!$process.WaitForExit(10000)) { throw 'Editor failed to shut down.' }
         if ($process.ExitCode -ne 0) { throw "Exit code $($process.ExitCode)" }
     } finally {
@@ -69,10 +100,14 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
     }
     Get-Content -LiteralPath $session -Raw | ConvertFrom-Json
 }
-$first = Invoke-TestEditor -First -Commands 61,3,1,77,21,10
+$first = Invoke-TestEditor -First -Crash -Commands 61,3,1,77,21
 if ([IO.File]::ReadAllText($file) -cne "# smoke test 📝`n") { throw 'Unicode save failed.' }
 if ($first.tabs.Count -ne 2 -or !$first.tabs[1].dirty -or !$first.tabs[1].text) { throw 'Draft checkpoint failed.' }
 $second = Invoke-TestEditor -Commands 8,10
 if ($second.active -ne 0 -or $second.theme -ne 1 -or $second.tabs[1].text -cne $first.tabs[1].text) { throw 'Restart failed.' }
-"[$(Get-Date -Format o)] Passed launch, Unicode save, tab editing, theme, quit and restart." |
+$third = Invoke-TestEditor -Forward -Commands 10
+if ($third.tabs.Count -ne 3 -or $third.tabs[2].path -ne "$folder\sample.ts" -or $third.tabs[1].text -cne $first.tabs[1].text) {
+    throw 'Forwarded file or inactive draft missing.'
+}
+"[$(Get-Date -Format o)] Passed Unicode save, timed recovery, restart, theme, file forwarding and quit." |
     Tee-Object -FilePath "$root\logs\smoke.log" -Append
