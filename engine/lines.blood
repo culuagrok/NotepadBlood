@@ -1,0 +1,234 @@
+namespace engine
+
+/// UTF-8 byte offset from the start of a document.
+@derive(Copy, Eq, Ord, Show)
+pub struct ByteOffset {
+    pub value: u64
+}
+
+/// Half-open UTF-8 byte range `[start, end)`.
+@derive(Copy, Eq, Show)
+pub struct ByteRange {
+    pub start: ByteOffset
+    pub end: ByteOffset
+}
+
+/// 0-based logical line index.
+@derive(Copy, Eq, Ord, Show)
+pub struct LineIndex {
+    pub value: u64
+}
+
+/// 0-based logical line and UTF-8 byte column within that line.
+@derive(Copy, Eq, Ord, Show)
+pub struct LineCol {
+    pub line: u64
+    pub col_bytes: u64
+}
+
+/// 0-based wrapped visual row and visual column (distinct from logical lines).
+@derive(Copy, Eq, Ord, Show)
+pub struct VisualPos {
+    pub row: u64
+    pub col: u64
+}
+
+/// UTF-16 code-unit offset within a text slice or line.
+@derive(Copy, Eq, Ord, Show)
+pub struct Utf16Offset {
+    pub value: u64
+}
+
+/// 0-based logical line and UTF-16 code-unit column for Windows boundaries.
+@derive(Copy, Eq, Ord, Show)
+pub struct Utf16Pos {
+    pub line: u64
+    pub col_utf16: u64
+}
+
+/// Errors reported by buffer range, position, and tree validation checks.
+@derive(Copy, Eq, Show)
+pub enum BufferError {
+    OutOfBounds { offset: u64, len: u64 }
+    InvalidRange { start: u64, end: u64, len: u64 }
+    NotCharBoundary { offset: u64 }
+    InvalidLine { line: u64, line_count: u64 }
+    InvalidUtf16Offset { utf16_offset: u64, utf16_len: u64 }
+    TreeCorrupted { code: u64 }
+}
+
+pub fn ByteOffset.new(value: u64) -> ByteOffset {
+    ByteOffset { value: value }
+}
+
+pub fn ByteRange.new(start: u64, end: u64) -> ByteRange {
+    ByteRange { start: ByteOffset { value: start }, end: ByteOffset { value: end } }
+}
+
+pub fn ByteRange.len(r: ByteRange) -> u64 {
+    if r.end.value >= r.start.value { r.end.value - r.start.value } else { 0u64 }
+}
+
+pub fn ByteRange.is_empty(r: ByteRange) -> bool {
+    r.start.value >= r.end.value
+}
+
+pub fn ByteRange.contains(r: ByteRange, offset: ByteOffset) -> bool {
+    offset.value >= r.start.value && offset.value < r.end.value
+}
+
+pub fn LineIndex.new(value: u64) -> LineIndex {
+    LineIndex { value: value }
+}
+
+pub fn LineCol.new(line: u64, col_bytes: u64) -> LineCol {
+    LineCol { line: line, col_bytes: col_bytes }
+}
+
+pub fn VisualPos.new(row: u64, col: u64) -> VisualPos {
+    VisualPos { row: row, col: col }
+}
+
+pub fn Utf16Offset.new(value: u64) -> Utf16Offset {
+    Utf16Offset { value: value }
+}
+
+pub fn Utf16Pos.new(line: u64, col_utf16: u64) -> Utf16Pos {
+    Utf16Pos { line: line, col_utf16: col_utf16 }
+}
+
+/// True when `pos` is a valid UTF-8 character boundary in `raw`.
+pub fn is_utf8_boundary_bytes(raw: [u8], pos: u64) -> bool {
+    if pos == 0u64 || pos == raw.len() { return true }
+    if pos > raw.len() { return false }
+    (raw[pos] & 192u8) != 128u8
+}
+
+/// Normalize CRLF and CR line endings to LF. Zero-copy when no CR exists.
+pub fn normalize_lf(move text: str) -> str {
+    let len = text.len()
+    let has_cr = {
+        let raw: [u8] = text
+        std.bytes.find_byte(raw, 0u64, len, 13u8) < len
+    }
+    if !has_cr { return text }
+    let out = std.bytes.Bytes.with_capacity(len)
+    {
+        let raw: [u8] = text
+        let seg_start = 0u64
+        let i = 0u64
+        while i < len {
+            let cr = std.bytes.find_byte(raw, i, len, 13u8)
+            if cr == len {
+                if seg_start < len {
+                    out.push_bytes(raw[seg_start..len])
+                }
+                break
+            }
+            if cr > seg_start {
+                out.push_bytes(raw[seg_start..cr])
+            }
+            out.push_byte(10u8)
+            if cr + 1u64 < len && raw[cr + 1u64] == 10u8 {
+                i = cr + 2u64
+            } else {
+                i = cr + 1u64
+            }
+            seg_start = i
+        }
+    }
+    // Replacing valid UTF-8 '\r'/'\r\n' with '\n' always yields valid UTF-8.
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+/// Count UTF-16 code units needed to encode `text`.
+pub fn utf16_len(text: str) -> u64 {
+    let raw: [u8] = text
+    let units = 0u64
+    let i = 0u64
+    while i < raw.len() {
+        let b = raw[i]
+        if b < 128u8 {
+            units += 1u64
+            i += 1u64
+        } else if b < 224u8 {
+            units += 1u64
+            i += 2u64
+        } else if b < 240u8 {
+            units += 1u64
+            i += 3u64
+        } else {
+            units += 2u64
+            i += 4u64
+        }
+    }
+    units
+}
+
+/// Convert a UTF-8 byte offset within `text` to a UTF-16 code-unit offset.
+pub fn utf8_byte_to_utf16(text: str, byte_offset: u64) -> Utf16Offset fails { BufferError } {
+    let raw: [u8] = text
+    let len = raw.len()
+    if byte_offset > len {
+        fail BufferError.OutOfBounds { offset: byte_offset, len: len }
+    }
+    if !is_utf8_boundary_bytes(raw, byte_offset) {
+        fail BufferError.NotCharBoundary { offset: byte_offset }
+    }
+    let units = 0u64
+    let i = 0u64
+    while i < byte_offset {
+        let b = raw[i]
+        if b < 128u8 {
+            units += 1u64
+            i += 1u64
+        } else if b < 224u8 {
+            units += 1u64
+            i += 2u64
+        } else if b < 240u8 {
+            units += 1u64
+            i += 3u64
+        } else {
+            units += 2u64
+            i += 4u64
+        }
+    }
+    Utf16Offset { value: units }
+}
+
+/// Convert a UTF-16 code-unit offset within `text` to a UTF-8 byte offset.
+/// Fails if `utf16_offset` exceeds the slice length or splits a surrogate pair.
+pub fn utf16_to_utf8_byte(text: str, utf16_offset: Utf16Offset) -> ByteOffset fails { BufferError } {
+    let raw: [u8] = text
+    let target = utf16_offset.value
+    let units = 0u64
+    let i = 0u64
+    let len = raw.len()
+    while i < len {
+        if units == target {
+            return ByteOffset { value: i }
+        }
+        let b = raw[i]
+        let step_bytes = if b < 128u8 { 1u64 } else if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
+        let step_units = if b >= 240u8 { 2u64 } else { 1u64 }
+        if units + step_units > target {
+            fail BufferError.InvalidUtf16Offset { utf16_offset: target, utf16_len: utf16_len(text) }
+        }
+        units += step_units
+        i += step_bytes
+    }
+    if units == target {
+        return ByteOffset { value: len }
+    }
+    fail BufferError.InvalidUtf16Offset { utf16_offset: target, utf16_len: units }
+}
+
+/// Encode a visible UTF-8 text slice into UTF-16 code units for Win32/DirectWrite.
+pub fn slice_to_utf16(text: str) -> Vec<u16> {
+    std.utf16.utf8_to_utf16(text)
+}
+
+/// Decode UTF-16 code units strictly back to UTF-8.
+pub fn utf16_to_str(units: [u16]) -> str fails { std.Malformed } {
+    std.utf16.utf16_to_utf8_strict(units)?
+}

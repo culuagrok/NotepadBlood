@@ -1,0 +1,153 @@
+namespace engine
+
+fn bench_fixture(target_bytes: u64) -> str {
+    let prefix = "Hội An 📝 | The quick brown fox jumps over the lazy dog. | 0123456789 "
+    let line = std.bytes.Bytes.with_capacity(128u64)
+    line.push_str(prefix)
+    while line.len() < 127u64 { line.push_byte(46u8) }
+    line.push_byte(10u8)
+    let line_str = std.bytes.Bytes.into_str(move line) ?? ""
+    let count = target_bytes / line_str.len()
+    let out = std.bytes.Bytes.with_capacity(count * line_str.len())
+    for _ in 0u64..count {
+        out.push_str(line_str)
+    }
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn bench_load_1mib(mut b: std.perf.Bencher) -> u64 {
+    let raw = bench_fixture(1024u64 * 1024u64)
+    let acc = 0u64
+    while b.step() {
+        let buf = Buffer.from_str(raw.clone())
+        acc = acc.wrapping_add(buf.line_count())
+    }
+    acc
+}
+
+pub fn bench_load_10mib(mut b: std.perf.Bencher) -> u64 {
+    let raw = bench_fixture(10u64 * 1024u64 * 1024u64)
+    let acc = 0u64
+    while b.step() {
+        let buf = Buffer.from_str(raw.clone())
+        acc = acc.wrapping_add(buf.line_count())
+    }
+    acc
+}
+
+pub fn bench_edit_begin_10mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(10u64 * 1024u64 * 1024u64))
+    let acc = 0u64
+    while b.step() {
+        if (try buf.insert(0u64, "const v = 1;\n")).is_err() { break }
+        if (try buf.delete(0u64, 13u64)).is_err() { break }
+        acc = acc.wrapping_add(buf.revision())
+    }
+    acc
+}
+
+pub fn bench_edit_middle_10mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(10u64 * 1024u64 * 1024u64))
+    let mid = (try buf.line_start_byte(buf.line_count() / 2u64)).ok().map { move x => x.value } ?? 0u64
+    let acc = 0u64
+    while b.step() {
+        if (try buf.insert(mid, "const v = 1;\n")).is_err() { break }
+        if (try buf.delete(mid, mid + 13u64)).is_err() { break }
+        acc = acc.wrapping_add(buf.revision())
+    }
+    acc
+}
+
+pub fn bench_edit_end_10mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(10u64 * 1024u64 * 1024u64))
+    let end = buf.byte_len()
+    let acc = 0u64
+    while b.step() {
+        if (try buf.insert(end, "const v = 1;\n")).is_err() { break }
+        if (try buf.delete(end, end + 13u64)).is_err() { break }
+        acc = acc.wrapping_add(buf.revision())
+    }
+    acc
+}
+
+pub fn bench_type_seq_middle_10mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(10u64 * 1024u64 * 1024u64))
+    let mid = (try buf.line_start_byte(buf.line_count() / 2u64)).ok().map { move x => x.value } ?? 0u64
+    let acc = 0u64
+    while b.step() {
+        for i in 0u64..64u64 {
+            if (try buf.insert(mid + i, "a")).is_err() { break }
+        }
+        if (try buf.delete(mid, mid + 64u64)).is_err() { break }
+        acc = acc.wrapping_add(buf.revision())
+    }
+    acc
+}
+
+pub fn bench_line_lookup_10mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(10u64 * 1024u64 * 1024u64))
+    let lines = buf.line_count()
+    let idx = 0u64
+    let acc = 0u64
+    while b.step() {
+        let target = idx % lines
+        let start = (try buf.line_start_byte(target)).ok().map { move x => x.value } ?? 0u64
+        let lc = (try buf.byte_to_line_col(ByteOffset.new(start))).ok().map { move x => x.line } ?? 0u64
+        acc = acc.wrapping_add(start + lc)
+        idx += 997u64
+    }
+    acc
+}
+
+pub fn bench_slice_viewport_10mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(10u64 * 1024u64 * 1024u64))
+    let start_line = buf.line_count() / 2u64
+    let acc = 0u64
+    while b.step() {
+        let s = (try buf.line_start_byte(start_line)).ok().map { move x => x.value } ?? 0u64
+        let e = (try buf.line_end_byte(start_line + 40u64)).ok().map { move x => x.value } ?? s
+        let text = (try buf.slice(s, e)).ok() ?? ""
+        acc = acc.wrapping_add(text.len())
+    }
+    acc
+}
+
+pub fn bench_edit_middle_10mib_single_line(mut b: std.perf.Bencher) -> u64 {
+    let raw = std.text.repeat("0123456789abcdef", 655360u64) // 10 MiB single line
+    let buf = Buffer.from_str(move raw)
+    let mid = buf.byte_len() / 2u64
+    let acc = 0u64
+    while b.step() {
+        if (try buf.insert(mid, "const v = 1;")).is_err() { break }
+        if (try buf.delete(mid, mid + 12u64)).is_err() { break }
+        acc = acc.wrapping_add(buf.revision())
+    }
+    acc
+}
+
+pub fn bench_edit_middle_100mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(100u64 * 1024u64 * 1024u64))
+    let mid = (try buf.line_start_byte(buf.line_count() / 2u64)).ok().map { move x => x.value } ?? 0u64
+    let acc = 0u64
+    while b.step() {
+        if (try buf.insert(mid, "const v = 1;\n")).is_err() { break }
+        if (try buf.delete(mid, mid + 13u64)).is_err() { break }
+        acc = acc.wrapping_add(buf.revision())
+    }
+    acc
+}
+
+pub fn bench_line_lookup_100mib(mut b: std.perf.Bencher) -> u64 {
+    let buf = Buffer.from_str(bench_fixture(100u64 * 1024u64 * 1024u64))
+    let lines = buf.line_count()
+    let idx = 0u64
+    let acc = 0u64
+    while b.step() {
+        let target = idx % lines
+        let start = (try buf.line_start_byte(target)).ok().map { move x => x.value } ?? 0u64
+        let lc = (try buf.byte_to_line_col(ByteOffset.new(start))).ok().map { move x => x.line } ?? 0u64
+        acc = acc.wrapping_add(start + lc)
+        idx += 7919u64
+    }
+    acc
+}

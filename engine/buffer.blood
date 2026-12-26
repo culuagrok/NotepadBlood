@@ -1,0 +1,1074 @@
+namespace engine
+
+const NONE: u32 = 4294967295u32
+const ADD_CHUNK_LIMIT: u64 = 65536u64
+
+struct Chunk {
+    data: str
+    lf_offsets: Vec<u64>
+}
+
+@derive(Copy, Eq, Show)
+struct Piece {
+    chunk_id: u32
+    start: u64
+    len: u64
+    lf_start: u64
+    lf_count: u64
+}
+
+struct Node {
+    left: u32
+    right: u32
+    height: u8
+    piece: Piece
+    subtree_bytes: u64
+    subtree_lfs: u64
+}
+
+/// AVL-balanced piece tree storing UTF-8 LF-normalized text without copying
+/// the original document on local edits.
+pub struct Buffer {
+    priv chunks: Vec<Chunk>
+    priv nodes: Vec<Node>
+    priv free_list: Vec<u32>
+    priv root: u32
+    priv live_nodes: u64
+    priv active_add_chunk: u32
+    priv revision: u64
+}
+
+// ---------------------------------------------------------------------------
+// Internal chunk & index helpers
+// ---------------------------------------------------------------------------
+
+fn index_newlines_into(raw: [u8], from: u64, to: u64, mut out: Vec<u64>) -> u64 {
+    let pos = from
+    let count = 0u64
+    while pos < to {
+        let found = std.bytes.find_byte(raw, pos, to, 10u8)
+        if found == to { break }
+        out.push(found)
+        count += 1u64
+        pos = found + 1u64
+    }
+    count
+}
+
+fn lower_bound_u64(xs: [u64], from: u64, to: u64, target: u64) -> u64 {
+    let lo = from
+    let hi = to
+    while lo < hi {
+        let mid = lo + ((hi - lo) / 2u64)
+        if xs[mid] < target {
+            lo = mid + 1u64
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn can_coalesce(a: Piece, b: Piece) -> bool {
+    a.chunk_id == b.chunk_id &&
+        a.start + a.len == b.start &&
+        a.lf_start + a.lf_count == b.lf_start
+}
+
+fn make_chunk_from_str(move text: str) -> Chunk {
+    let lfs = Vec.new<u64>()
+    {
+        let raw: [u8] = text
+        let _ = index_newlines_into(raw, 0u64, raw.len(), mut lfs)
+    }
+    Chunk { data: text, lf_offsets: lfs }
+}
+
+// ---------------------------------------------------------------------------
+// Internal AVL primitives (flat node arena, no parent pointers)
+// ---------------------------------------------------------------------------
+
+fn node_height(nodes: [Node], idx: u32) -> u8 {
+    if idx == NONE { 0u8 } else { nodes[idx.to_u64()].height }
+}
+
+fn node_bytes(nodes: [Node], idx: u32) -> u64 {
+    if idx == NONE { 0u64 } else { nodes[idx.to_u64()].subtree_bytes }
+}
+
+fn node_lfs(nodes: [Node], idx: u32) -> u64 {
+    if idx == NONE { 0u64 } else { nodes[idx.to_u64()].subtree_lfs }
+}
+
+fn refresh(mut nodes: Vec<Node>, idx: u32) {
+    let i = idx.to_u64()
+    let l = nodes[i].left
+    let r = nodes[i].right
+    let hl = if l == NONE { 0u8 } else { nodes[l.to_u64()].height }
+    let hr = if r == NONE { 0u8 } else { nodes[r.to_u64()].height }
+    let lb = if l == NONE { 0u64 } else { nodes[l.to_u64()].subtree_bytes }
+    let rb = if r == NONE { 0u64 } else { nodes[r.to_u64()].subtree_bytes }
+    let ll = if l == NONE { 0u64 } else { nodes[l.to_u64()].subtree_lfs }
+    let rl = if r == NONE { 0u64 } else { nodes[r.to_u64()].subtree_lfs }
+    nodes[i].height = (if hl >= hr { hl } else { hr }) + 1u8
+    nodes[i].subtree_bytes = lb + nodes[i].piece.len + rb
+    nodes[i].subtree_lfs = ll + nodes[i].piece.lf_count + rl
+}
+
+fn rotate_left(mut nodes: Vec<Node>, x: u32) -> u32 {
+    let xi = x.to_u64()
+    let y = nodes[xi].right
+    let yi = y.to_u64()
+    let t2 = nodes[yi].left
+    nodes[xi].right = t2
+    nodes[yi].left = x
+    refresh(mut nodes, x)
+    refresh(mut nodes, y)
+    y
+}
+
+fn rotate_right(mut nodes: Vec<Node>, y: u32) -> u32 {
+    let yi = y.to_u64()
+    let x = nodes[yi].left
+    let xi = x.to_u64()
+    let t2 = nodes[xi].right
+    nodes[yi].left = t2
+    nodes[xi].right = y
+    refresh(mut nodes, y)
+    refresh(mut nodes, x)
+    x
+}
+
+fn rebalance(mut nodes: Vec<Node>, idx: u32) -> u32 {
+    refresh(mut nodes, idx)
+    let i = idx.to_u64()
+    let l = nodes[i].left
+    let r = nodes[i].right
+    let hl = if l == NONE { 0u8 } else { nodes[l.to_u64()].height }
+    let hr = if r == NONE { 0u8 } else { nodes[r.to_u64()].height }
+    if hl > hr + 1u8 {
+        let li = l.to_u64()
+        let ll = nodes[li].left
+        let lr = nodes[li].right
+        let hll = if ll == NONE { 0u8 } else { nodes[ll.to_u64()].height }
+        let hlr = if lr == NONE { 0u8 } else { nodes[lr.to_u64()].height }
+        if hlr > hll {
+            nodes[i].left = rotate_left(mut nodes, l)
+        }
+        return rotate_right(mut nodes, idx)
+    }
+    if hr > hl + 1u8 {
+        let ri = r.to_u64()
+        let rl = nodes[ri].left
+        let rr = nodes[ri].right
+        let hrl = if rl == NONE { 0u8 } else { nodes[rl.to_u64()].height }
+        let hrr = if rr == NONE { 0u8 } else { nodes[rr.to_u64()].height }
+        if hrl > hrr {
+            nodes[i].right = rotate_right(mut nodes, r)
+        }
+        return rotate_left(mut nodes, idx)
+    }
+    idx
+}
+
+fn join_right(mut nodes: Vec<Node>, tl: u32, k: u32, tr: u32) -> u32 {
+    let tli = tl.to_u64()
+    let c = nodes[tli].right
+    let hc = if c == NONE { 0u8 } else { nodes[c.to_u64()].height }
+    let hr = if tr == NONE { 0u8 } else { nodes[tr.to_u64()].height }
+    if hc <= hr + 1u8 {
+        let ki = k.to_u64()
+        nodes[ki].left = c
+        nodes[ki].right = tr
+        let new_k = rebalance(mut nodes, k)
+        nodes[tli].right = new_k
+        return rebalance(mut nodes, tl)
+    }
+    let next_r = join_right(mut nodes, c, k, tr)
+    nodes[tli].right = next_r
+    rebalance(mut nodes, tl)
+}
+
+fn join_left(mut nodes: Vec<Node>, tl: u32, k: u32, tr: u32) -> u32 {
+    let tri = tr.to_u64()
+    let c = nodes[tri].left
+    let hc = if c == NONE { 0u8 } else { nodes[c.to_u64()].height }
+    let hl = if tl == NONE { 0u8 } else { nodes[tl.to_u64()].height }
+    if hc <= hl + 1u8 {
+        let ki = k.to_u64()
+        nodes[ki].left = tl
+        nodes[ki].right = c
+        let new_k = rebalance(mut nodes, k)
+        nodes[tri].left = new_k
+        return rebalance(mut nodes, tr)
+    }
+    let next_l = join_left(mut nodes, tl, k, c)
+    nodes[tri].left = next_l
+    rebalance(mut nodes, tr)
+}
+
+fn join_with(mut nodes: Vec<Node>, tl: u32, k: u32, tr: u32) -> u32 {
+    let hl = if tl == NONE { 0u8 } else { nodes[tl.to_u64()].height }
+    let hr = if tr == NONE { 0u8 } else { nodes[tr.to_u64()].height }
+    if hl > hr + 1u8 {
+        return join_right(mut nodes, tl, k, tr)
+    }
+    if hr > hl + 1u8 {
+        return join_left(mut nodes, tl, k, tr)
+    }
+    let ki = k.to_u64()
+    nodes[ki].left = tl
+    nodes[ki].right = tr
+    refresh(mut nodes, k)
+    k
+}
+
+fn pop_rightmost(mut nodes: Vec<Node>, idx: u32) -> (u32, u32) {
+    let i = idx.to_u64()
+    let r = nodes[i].right
+    if r == NONE {
+        let l = nodes[i].left
+        nodes[i].left = NONE
+        nodes[i].right = NONE
+        refresh(mut nodes, idx)
+        return (l, idx)
+    }
+    let (new_r, popped) = pop_rightmost(mut nodes, r)
+    nodes[i].right = new_r
+    let bal = rebalance(mut nodes, idx)
+    (bal, popped)
+}
+
+fn pop_leftmost(mut nodes: Vec<Node>, idx: u32) -> (u32, u32) {
+    let i = idx.to_u64()
+    let l = nodes[i].left
+    if l == NONE {
+        let r = nodes[i].right
+        nodes[i].left = NONE
+        nodes[i].right = NONE
+        refresh(mut nodes, idx)
+        return (idx, r)
+    }
+    let (popped, new_l) = pop_leftmost(mut nodes, l)
+    nodes[i].left = new_l
+    let bal = rebalance(mut nodes, idx)
+    (popped, bal)
+}
+
+fn leftmost_node(nodes: [Node], idx: u32) -> u32 {
+    let cur = idx
+    while cur != NONE {
+        let l = nodes[cur.to_u64()].left
+        if l == NONE { return cur }
+        cur = l
+    }
+    NONE
+}
+
+fn rightmost_node(nodes: [Node], idx: u32) -> u32 {
+    let cur = idx
+    while cur != NONE {
+        let r = nodes[cur.to_u64()].right
+        if r == NONE { return cur }
+        cur = r
+    }
+    NONE
+}
+
+// ---------------------------------------------------------------------------
+// Buffer private methods
+// ---------------------------------------------------------------------------
+
+fn Buffer.alloc_node(mut b: Buffer, piece: Piece) -> u32 {
+    b.live_nodes += 1u64
+    let node = Node {
+        left: NONE,
+        right: NONE,
+        height: 1u8,
+        piece: piece,
+        subtree_bytes: piece.len,
+        subtree_lfs: piece.lf_count,
+    }
+    if !b.free_list.is_empty() {
+        let idx = b.free_list.pop() ?? 0u32
+        b.nodes[idx.to_u64()] = node
+        return idx
+    }
+    let idx = b.nodes.len().to_u32()
+    b.nodes.push(node)
+    idx
+}
+
+fn Buffer.free_node(mut b: Buffer, idx: u32) {
+    let i = idx.to_u64()
+    b.nodes[i].left = NONE
+    b.nodes[i].right = NONE
+    b.nodes[i].height = 0u8
+    b.nodes[i].piece.len = 0u64
+    b.nodes[i].subtree_bytes = 0u64
+    b.nodes[i].subtree_lfs = 0u64
+    b.free_list.push(idx)
+    b.live_nodes -= 1u64
+}
+
+fn Buffer.free_subtree(mut b: Buffer, idx: u32) {
+    if idx == NONE { return }
+    let i = idx.to_u64()
+    let l = b.nodes[i].left
+    let r = b.nodes[i].right
+    b.free_subtree(l)
+    b.free_subtree(r)
+    b.free_node(idx)
+}
+
+fn Buffer.join_coalescing(mut b: Buffer, tl: u32, tr: u32) -> u32 {
+    if tl == NONE { return tr }
+    if tr == NONE { return tl }
+    let (l_rest, mid) = pop_rightmost(mut b.nodes, tl)
+    let r_first_peek = leftmost_node(b.nodes, tr)
+    if r_first_peek != NONE && can_coalesce(b.nodes[mid.to_u64()].piece, b.nodes[r_first_peek.to_u64()].piece) {
+        let (r_first, r_rest) = pop_leftmost(mut b.nodes, tr)
+        let extra = b.nodes[r_first.to_u64()].piece
+        let mi = mid.to_u64()
+        b.nodes[mi].piece.len += extra.len
+        b.nodes[mi].piece.lf_count += extra.lf_count
+        refresh(mut b.nodes, mid)
+        b.free_node(r_first)
+        return join_with(mut b.nodes, l_rest, mid, r_rest)
+    }
+    join_with(mut b.nodes, l_rest, mid, tr)
+}
+
+fn Buffer.split_piece(b: Buffer, p: Piece, rel_byte: u64) -> (Piece, Piece) {
+    let split_abs = p.start + rel_byte
+    let lf_end = p.lf_start + p.lf_count
+    let split_lf = lower_bound_u64(b.chunks[p.chunk_id.to_u64()].lf_offsets, p.lf_start, lf_end, split_abs)
+    let left = Piece {
+        chunk_id: p.chunk_id,
+        start: p.start,
+        len: rel_byte,
+        lf_start: p.lf_start,
+        lf_count: split_lf - p.lf_start,
+    }
+    let right = Piece {
+        chunk_id: p.chunk_id,
+        start: split_abs,
+        len: p.len - rel_byte,
+        lf_start: split_lf,
+        lf_count: lf_end - split_lf,
+    }
+    (left, right)
+}
+
+fn Buffer.split_at_byte(mut b: Buffer, idx: u32, offset: u64) -> (u32, u32) {
+    if idx == NONE { return (NONE, NONE) }
+    if offset == 0u64 { return (NONE, idx) }
+    let i = idx.to_u64()
+    if offset == b.nodes[i].subtree_bytes { return (idx, NONE) }
+    let l = b.nodes[i].left
+    let r = b.nodes[i].right
+    let l_bytes = node_bytes(b.nodes, l)
+    let p = b.nodes[i].piece
+    if offset < l_bytes {
+        let (ll, lr) = b.split_at_byte(l, offset)
+        b.nodes[i].left = NONE
+        b.nodes[i].right = NONE
+        let right_tree = join_with(mut b.nodes, lr, idx, r)
+        return (ll, right_tree)
+    }
+    if offset == l_bytes {
+        b.nodes[i].left = NONE
+        b.nodes[i].right = NONE
+        let right_tree = join_with(mut b.nodes, NONE, idx, r)
+        return (l, right_tree)
+    }
+    if offset == l_bytes + p.len {
+        b.nodes[i].left = NONE
+        b.nodes[i].right = NONE
+        let left_tree = join_with(mut b.nodes, l, idx, NONE)
+        return (left_tree, r)
+    }
+    if offset > l_bytes + p.len {
+        let (rl, rr) = b.split_at_byte(r, offset - l_bytes - p.len)
+        b.nodes[i].left = NONE
+        b.nodes[i].right = NONE
+        let left_tree = join_with(mut b.nodes, l, idx, rl)
+        return (left_tree, rr)
+    }
+    // Offset lands strictly inside `idx`'s piece.
+    let (lp, rp) = b.split_piece(p, offset - l_bytes)
+    b.nodes[i].piece = lp
+    b.nodes[i].left = NONE
+    b.nodes[i].right = NONE
+    refresh(mut b.nodes, idx)
+    let r_node = b.alloc_node(rp)
+    let left_tree = join_with(mut b.nodes, l, idx, NONE)
+    let right_tree = join_with(mut b.nodes, NONE, r_node, r)
+    (left_tree, right_tree)
+}
+
+fn Buffer.append_text_to_chunks(mut b: Buffer, text: str) -> Piece {
+    let tlen = text.len()
+    // Large insertions get their own dedicated chunk so the active add chunk stays small.
+    if tlen > ADD_CHUNK_LIMIT {
+        let chunk_id = b.chunks.len().to_u32()
+        let chunk = make_chunk_from_str(text.clone())
+        let lf_count = chunk.lf_offsets.len()
+        b.chunks.push(move chunk)
+        return Piece { chunk_id: chunk_id, start: 0u64, len: tlen, lf_start: 0u64, lf_count: lf_count }
+    }
+    if b.active_add_chunk == NONE || b.chunks[b.active_add_chunk.to_u64()].data.len() + tlen > ADD_CHUNK_LIMIT {
+        let chunk_id = b.chunks.len().to_u32()
+        b.chunks.push(Chunk { data: "", lf_offsets: Vec.new<u64>() })
+        b.active_add_chunk = chunk_id
+    }
+    let cid = b.active_add_chunk
+    let ci = cid.to_u64()
+    let start = b.chunks[ci].data.len()
+    let lf_start = b.chunks[ci].lf_offsets.len()
+    b.chunks[ci].data.push(text)
+    let new_len = b.chunks[ci].data.len()
+    let lf_count = {
+        let raw: [u8] = b.chunks[ci].data
+        index_newlines_into(raw, start, new_len, mut b.chunks[ci].lf_offsets)
+    }
+    Piece { chunk_id: cid, start: start, len: tlen, lf_start: lf_start, lf_count: lf_count }
+}
+
+/// Fast path for sequential typing: if `offset` sits right at the end of a piece
+/// that terminates at the end of `active_add_chunk` and fits without growing past
+/// `ADD_CHUNK_LIMIT`, extend the piece in-place with zero node allocations.
+fn Buffer.try_append_in_place(mut b: Buffer, offset: u64, text: str) -> bool {
+    let tlen = text.len()
+    if tlen == 0u64 || offset == 0u64 || b.root == NONE || b.active_add_chunk == NONE {
+        return false
+    }
+    let cid = b.active_add_chunk
+    let ci = cid.to_u64()
+    let chunk_len = b.chunks[ci].data.len()
+    if chunk_len + tlen > ADD_CHUNK_LIMIT {
+        return false
+    }
+    // Locate the piece covering `offset - 1` and record ancestor indices on a fixed stack.
+    let target = offset - 1u64
+    let path = [0u32; 64]
+    let depth = 0u64
+    let cur = b.root
+    let rem = target
+    while cur != NONE {
+        path[depth] = cur
+        depth += 1u64
+        let i = cur.to_u64()
+        let l = b.nodes[i].left
+        let l_bytes = node_bytes(b.nodes, l)
+        if rem < l_bytes {
+            cur = l
+        } else if rem < l_bytes + b.nodes[i].piece.len {
+            let p = b.nodes[i].piece
+            // Must land on the exact last byte of this piece AND end of active_add_chunk.
+            if rem != l_bytes + p.len - 1u64 || p.chunk_id != cid || p.start + p.len != chunk_len {
+                return false
+            }
+            b.chunks[ci].data.push(text)
+            let new_len = b.chunks[ci].data.len()
+            let added_lfs = {
+                let raw: [u8] = b.chunks[ci].data
+                index_newlines_into(raw, chunk_len, new_len, mut b.chunks[ci].lf_offsets)
+            }
+            b.nodes[i].piece.len += tlen
+            b.nodes[i].piece.lf_count += added_lfs
+            let k = depth
+            while k > 0u64 {
+                k -= 1u64
+                let ai = path[k].to_u64()
+                b.nodes[ai].subtree_bytes += tlen
+                b.nodes[ai].subtree_lfs += added_lfs
+            }
+            b.revision += 1u64
+            return true
+        } else {
+            rem -= l_bytes + b.nodes[i].piece.len
+            cur = b.nodes[i].right
+        }
+    }
+    false
+}
+
+fn Buffer.validate_char_boundary(b: Buffer, offset: u64) fails { BufferError } {
+    let total = b.byte_len()
+    if offset > total {
+        fail BufferError.OutOfBounds { offset: offset, len: total }
+    }
+    if offset == 0u64 || offset == total { return }
+    let cur = b.root
+    let rem = offset
+    while cur != NONE {
+        let i = cur.to_u64()
+        let l = b.nodes[i].left
+        let l_bytes = node_bytes(b.nodes, l)
+        if rem < l_bytes {
+            cur = l
+        } else if rem < l_bytes + b.nodes[i].piece.len {
+            let rel = rem - l_bytes
+            if rel == 0u64 { return }
+            let p = b.nodes[i].piece
+            let raw: [u8] = b.chunks[p.chunk_id.to_u64()].data
+            if !is_utf8_boundary_bytes(raw, p.start + rel) {
+                fail BufferError.NotCharBoundary { offset: offset }
+            }
+            return
+        } else {
+            rem -= l_bytes + b.nodes[i].piece.len
+            cur = b.nodes[i].right
+        }
+    }
+}
+
+fn Buffer.validate_range(b: Buffer, start: u64, end: u64) fails { BufferError } {
+    let total = b.byte_len()
+    if start > end || end > total {
+        fail BufferError.InvalidRange { start: start, end: end, len: total }
+    }
+    b.validate_char_boundary(start)?
+    b.validate_char_boundary(end)?
+}
+
+fn Buffer.collect_slice(b: Buffer, idx: u32, node_start: u64, q_start: u64, q_end: u64, mut out: std.bytes.Bytes) {
+    if idx == NONE || q_start >= q_end { return }
+    let i = idx.to_u64()
+    let sub_bytes = b.nodes[i].subtree_bytes
+    if q_end <= node_start || q_start >= node_start + sub_bytes { return }
+    let l = b.nodes[i].left
+    let l_bytes = node_bytes(b.nodes, l)
+    if l != NONE && q_start < node_start + l_bytes {
+        b.collect_slice(l, node_start, q_start, q_end, mut out)
+    }
+    let p_doc_start = node_start + l_bytes
+    let p = b.nodes[i].piece
+    let p_doc_end = p_doc_start + p.len
+    if q_start < p_doc_end && q_end > p_doc_start {
+        let from_rel = if q_start > p_doc_start { q_start - p_doc_start } else { 0u64 }
+        let to_rel = if q_end < p_doc_end { q_end - p_doc_start } else { p.len }
+        out.push_str_range(b.chunks[p.chunk_id.to_u64()].data, p.start + from_rel, to_rel - from_rel)
+    }
+    let r = b.nodes[i].right
+    if r != NONE && q_end > p_doc_end {
+        b.collect_slice(r, p_doc_end, q_start, q_end, mut out)
+    }
+}
+
+fn Buffer.visit_slices(b: Buffer, idx: u32, node_start: u64, q_start: u64, q_end: u64, f: [u8] -> ()) {
+    if idx == NONE || q_start >= q_end { return }
+    let i = idx.to_u64()
+    let sub_bytes = b.nodes[i].subtree_bytes
+    if q_end <= node_start || q_start >= node_start + sub_bytes { return }
+    let l = b.nodes[i].left
+    let l_bytes = node_bytes(b.nodes, l)
+    if l != NONE && q_start < node_start + l_bytes {
+        b.visit_slices(l, node_start, q_start, q_end, f)
+    }
+    let p_doc_start = node_start + l_bytes
+    let p = b.nodes[i].piece
+    let p_doc_end = p_doc_start + p.len
+    if q_start < p_doc_end && q_end > p_doc_start {
+        let from_rel = if q_start > p_doc_start { q_start - p_doc_start } else { 0u64 }
+        let to_rel = if q_end < p_doc_end { q_end - p_doc_start } else { p.len }
+        let raw: [u8] = b.chunks[p.chunk_id.to_u64()].data
+        f(raw[(p.start + from_rel)..(p.start + to_rel)])
+    }
+    let r = b.nodes[i].right
+    if r != NONE && q_end > p_doc_end {
+        b.visit_slices(r, p_doc_end, q_start, q_end, f)
+    }
+}
+
+/// Byte offset of the `k`-th `\n` in the document (0-based, `k < total_lfs`).
+fn Buffer.nth_lf_byte(b: Buffer, k: u64) -> u64 {
+    let cur = b.root
+    let rem_lf = k
+    let bytes_before = 0u64
+    while cur != NONE {
+        let i = cur.to_u64()
+        let l = b.nodes[i].left
+        let l_lfs = node_lfs(b.nodes, l)
+        let l_bytes = node_bytes(b.nodes, l)
+        if rem_lf < l_lfs {
+            cur = l
+        } else if rem_lf < l_lfs + b.nodes[i].piece.lf_count {
+            let p = b.nodes[i].piece
+            let local_lf = rem_lf - l_lfs
+            let chunk_lf_pos = b.chunks[p.chunk_id.to_u64()].lf_offsets[p.lf_start + local_lf]
+            return bytes_before + l_bytes + (chunk_lf_pos - p.start)
+        } else {
+            rem_lf -= l_lfs + b.nodes[i].piece.lf_count
+            bytes_before += l_bytes + b.nodes[i].piece.len
+            cur = b.nodes[i].right
+        }
+    }
+    b.byte_len()
+}
+
+// ---------------------------------------------------------------------------
+// Public Buffer API
+// ---------------------------------------------------------------------------
+
+/// Create an empty buffer (0 bytes, 1 empty line).
+pub fn Buffer.new() -> Buffer {
+    Buffer {
+        chunks: Vec.new<Chunk>(),
+        nodes: Vec.new<Node>(),
+        free_list: Vec.new<u32>(),
+        root: NONE,
+        live_nodes: 0u64,
+        active_add_chunk: NONE,
+        revision: 0u64,
+    }
+}
+
+/// Create a buffer from an LF-normalized UTF-8 string without copying its text bytes.
+pub fn Buffer.from_str(move text: str) -> Buffer {
+    let b = Buffer.new()
+    if text.is_empty() { return b }
+    let tlen = text.len()
+    let chunk = make_chunk_from_str(move text)
+    let lf_count = chunk.lf_offsets.len()
+    b.chunks.push(move chunk)
+    let p = Piece { chunk_id: 0u32, start: 0u64, len: tlen, lf_start: 0u64, lf_count: lf_count }
+    b.root = b.alloc_node(p)
+    b
+}
+
+/// Create a buffer from arbitrary text, normalizing CRLF/CR to LF (zero-copy when already LF).
+pub fn Buffer.from_text(move text: str) -> Buffer {
+    Buffer.from_str(normalize_lf(move text))
+}
+
+pub fn Buffer.byte_len(b: Buffer) -> u64 {
+    node_bytes(b.nodes, b.root)
+}
+
+pub fn Buffer.is_empty(b: Buffer) -> bool {
+    b.root == NONE
+}
+
+pub fn Buffer.line_count(b: Buffer) -> u64 {
+    node_lfs(b.nodes, b.root) + 1u64
+}
+
+pub fn Buffer.piece_count(b: Buffer) -> u64 {
+    b.live_nodes
+}
+
+pub fn Buffer.chunk_count(b: Buffer) -> u64 {
+    b.chunks.len()
+}
+
+pub fn Buffer.tree_height(b: Buffer) -> u8 {
+    node_height(b.nodes, b.root)
+}
+
+pub fn Buffer.revision(b: Buffer) -> u64 {
+    b.revision
+}
+
+pub fn Buffer.is_char_boundary(b: Buffer, offset: u64) -> bool {
+    (try b.validate_char_boundary(offset)).is_ok()
+}
+
+/// Read the raw UTF-8 byte at `offset`.
+pub fn Buffer.byte_at(b: Buffer, offset: u64) -> u8 fails { BufferError } {
+    let total = b.byte_len()
+    if offset >= total {
+        fail BufferError.OutOfBounds { offset: offset, len: total }
+    }
+    let cur = b.root
+    let rem = offset
+    while cur != NONE {
+        let i = cur.to_u64()
+        let l = b.nodes[i].left
+        let l_bytes = node_bytes(b.nodes, l)
+        if rem < l_bytes {
+            cur = l
+        } else if rem < l_bytes + b.nodes[i].piece.len {
+            let p = b.nodes[i].piece
+            let raw: [u8] = b.chunks[p.chunk_id.to_u64()].data
+            return raw[p.start + (rem - l_bytes)]
+        } else {
+            rem -= l_bytes + b.nodes[i].piece.len
+            cur = b.nodes[i].right
+        }
+    }
+    fail BufferError.TreeCorrupted { code: 1u64 }
+}
+
+/// Read the half-open UTF-8 byte range `[start, end)`.
+pub fn Buffer.slice(b: Buffer, start: u64, end: u64) -> str fails { BufferError } {
+    b.validate_range(start, end)?
+    if start == end { return "" }
+    let want = end - start
+    // Fast path: if the entire range lies inside one piece, copy just that span directly.
+    let cur = b.root
+    let rem = start
+    while cur != NONE {
+        let i = cur.to_u64()
+        let l = b.nodes[i].left
+        let l_bytes = node_bytes(b.nodes, l)
+        if rem < l_bytes {
+            cur = l
+        } else if rem < l_bytes + b.nodes[i].piece.len {
+            let rel = rem - l_bytes
+            let p = b.nodes[i].piece
+            if rel + want <= p.len {
+                let s = b.chunks[p.chunk_id.to_u64()].data
+                return s[(p.start + rel)..(p.start + rel + want)].clone()
+            }
+            break
+        } else {
+            rem -= l_bytes + b.nodes[i].piece.len
+            cur = b.nodes[i].right
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(want)
+    b.collect_slice(b.root, 0u64, start, end, mut out)
+    std.bytes.Bytes.into_str(move out) ?? ""
+}
+
+pub fn Buffer.slice_range(b: Buffer, range: ByteRange) -> str fails { BufferError } {
+    b.slice(range.start.value, range.end.value)?
+}
+
+/// Materialize the full buffer as a single owned UTF-8 string.
+pub fn Buffer.to_str(b: Buffer) -> str {
+    let total = b.byte_len()
+    if total == 0u64 { return "" }
+    b.slice(0u64, total) ?? ""
+}
+
+/// Stream borrowed UTF-8 byte chunks across `[start, end)` without allocating a combined string.
+pub fn Buffer.for_each_slice(b: Buffer, start: u64, end: u64, f: [u8] -> ()) fails { BufferError } {
+    b.validate_range(start, end)?
+    if start == end { return }
+    b.visit_slices(b.root, 0u64, start, end, f)
+}
+
+/// Insert valid UTF-8 `text` at byte `offset`. Rejects invalid offsets before mutating.
+pub fn Buffer.insert(mut b: Buffer, offset: u64, text: str) fails { BufferError } {
+    b.validate_char_boundary(offset)?
+    if text.is_empty() { return }
+    if b.try_append_in_place(offset, text) {
+        return
+    }
+    let piece = b.append_text_to_chunks(text)
+    let new_node = b.alloc_node(piece)
+    if b.root == NONE {
+        b.root = new_node
+        b.revision += 1u64
+        return
+    }
+    let (left, right) = b.split_at_byte(b.root, offset)
+    let with_left = b.join_coalescing(left, new_node)
+    b.root = b.join_coalescing(with_left, right)
+    b.revision += 1u64
+}
+
+/// Delete the half-open UTF-8 byte range `[start, end)`. Rejects invalid ranges before mutating.
+pub fn Buffer.delete(mut b: Buffer, start: u64, end: u64) fails { BufferError } {
+    b.validate_range(start, end)?
+    if start == end { return }
+    let (left, rest) = b.split_at_byte(b.root, start)
+    let (mid, right) = b.split_at_byte(rest, end - start)
+    b.free_subtree(mid)
+    b.root = b.join_coalescing(left, right)
+    b.revision += 1u64
+}
+
+/// Replace the half-open UTF-8 byte range `[start, end)` with `text`.
+/// Rejects invalid ranges before mutating the tree.
+pub fn Buffer.replace(mut b: Buffer, start: u64, end: u64, text: str) fails { BufferError } {
+    b.validate_range(start, end)?
+    if start == end {
+        if !text.is_empty() {
+            b.insert(start, text)?
+        }
+        return
+    }
+    if text.is_empty() {
+        b.delete(start, end)?
+        return
+    }
+    let (left, rest) = b.split_at_byte(b.root, start)
+    let (mid, right) = b.split_at_byte(rest, end - start)
+    b.free_subtree(mid)
+    let piece = b.append_text_to_chunks(text)
+    let new_node = b.alloc_node(piece)
+    let with_left = b.join_coalescing(left, new_node)
+    b.root = b.join_coalescing(with_left, right)
+    b.revision += 1u64
+}
+
+pub fn Buffer.replace_range(mut b: Buffer, range: ByteRange, text: str) fails { BufferError } {
+    b.replace(range.start.value, range.end.value, text)?
+}
+
+// ---------------------------------------------------------------------------
+// Line index and position conversions
+// ---------------------------------------------------------------------------
+
+/// Byte offset where 0-based `line` begins.
+pub fn Buffer.line_start_byte(b: Buffer, line: u64) -> ByteOffset fails { BufferError } {
+    let lines = b.line_count()
+    if line >= lines {
+        fail BufferError.InvalidLine { line: line, line_count: lines }
+    }
+    if line == 0u64 { return ByteOffset { value: 0u64 } }
+    ByteOffset { value: b.nth_lf_byte(line - 1u64) + 1u64 }
+}
+
+/// Byte offset where 0-based `line` ends, excluding its trailing `\n`.
+pub fn Buffer.line_end_byte(b: Buffer, line: u64) -> ByteOffset fails { BufferError } {
+    let lines = b.line_count()
+    if line >= lines {
+        fail BufferError.InvalidLine { line: line, line_count: lines }
+    }
+    if line + 1u64 == lines {
+        return ByteOffset { value: b.byte_len() }
+    }
+    ByteOffset { value: b.nth_lf_byte(line) }
+}
+
+/// Half-open byte range of `line` excluding its trailing `\n`.
+pub fn Buffer.line_byte_range(b: Buffer, line: u64) -> ByteRange fails { BufferError } {
+    let start = b.line_start_byte(line)?
+    let end = b.line_end_byte(line)?
+    ByteRange { start: start, end: end }
+}
+
+/// Half-open byte range of `line` including its trailing `\n` when present.
+pub fn Buffer.line_full_byte_range(b: Buffer, line: u64) -> ByteRange fails { BufferError } {
+    let lines = b.line_count()
+    if line >= lines {
+        fail BufferError.InvalidLine { line: line, line_count: lines }
+    }
+    let start = b.line_start_byte(line)?
+    let end_val = if line + 1u64 == lines { b.byte_len() } else { b.nth_lf_byte(line) + 1u64 }
+    ByteRange { start: start, end: ByteOffset { value: end_val } }
+}
+
+/// Read the text of 0-based `line` without its trailing `\n`.
+pub fn Buffer.line_text(b: Buffer, line: u64) -> str fails { BufferError } {
+    let r = b.line_byte_range(line)?
+    b.slice(r.start.value, r.end.value)?
+}
+
+/// Convert a UTF-8 byte offset into a 0-based logical `(line, col_bytes)`.
+pub fn Buffer.byte_to_line_col(b: Buffer, offset: ByteOffset) -> LineCol fails { BufferError } {
+    let pos = offset.value
+    b.validate_char_boundary(pos)?
+    let total = b.byte_len()
+    if total == 0u64 {
+        return LineCol { line: 0u64, col_bytes: 0u64 }
+    }
+    if pos == total {
+        let last_line = b.line_count() - 1u64
+        let start = b.line_start_byte(last_line)?
+        return LineCol { line: last_line, col_bytes: pos - start.value }
+    }
+    let cur = b.root
+    let rem = pos
+    let lfs_before = 0u64
+    while cur != NONE {
+        let i = cur.to_u64()
+        let l = b.nodes[i].left
+        let l_bytes = node_bytes(b.nodes, l)
+        let l_lfs = node_lfs(b.nodes, l)
+        if rem < l_bytes {
+            cur = l
+        } else if rem < l_bytes + b.nodes[i].piece.len {
+            let p = b.nodes[i].piece
+            let rel = rem - l_bytes
+            let chunk_pos = p.start + rel
+            let lf_idx = lower_bound_u64(
+                b.chunks[p.chunk_id.to_u64()].lf_offsets,
+                p.lf_start,
+                p.lf_start + p.lf_count,
+                chunk_pos,
+            )
+            let local_before = lf_idx - p.lf_start
+            let line = lfs_before + l_lfs + local_before
+            let col = if local_before > 0u64 {
+                let prev_lf = b.chunks[p.chunk_id.to_u64()].lf_offsets[lf_idx - 1u64]
+                chunk_pos - (prev_lf + 1u64)
+            } else {
+                let start = b.line_start_byte(line)?
+                pos - start.value
+            }
+            return LineCol { line: line, col_bytes: col }
+        } else {
+            rem -= l_bytes + b.nodes[i].piece.len
+            lfs_before += l_lfs + b.nodes[i].piece.lf_count
+            cur = b.nodes[i].right
+        }
+    }
+    fail BufferError.TreeCorrupted { code: 2u64 }
+}
+
+/// Convert a 0-based logical `(line, col_bytes)` into a document UTF-8 byte offset.
+pub fn Buffer.line_col_to_byte(b: Buffer, pos: LineCol) -> ByteOffset fails { BufferError } {
+    let r = b.line_byte_range(pos.line)?
+    if pos.col_bytes > r.len() {
+        fail BufferError.OutOfBounds { offset: r.start.value + pos.col_bytes, len: r.end.value }
+    }
+    let abs = r.start.value + pos.col_bytes
+    b.validate_char_boundary(abs)?
+    ByteOffset { value: abs }
+}
+
+/// Convert a document UTF-8 byte offset into a `(line, col_utf16)` position for Win32/DirectWrite.
+pub fn Buffer.byte_to_utf16_pos(b: Buffer, offset: ByteOffset) -> Utf16Pos fails { BufferError } {
+    let lc = b.byte_to_line_col(offset)?
+    let line_str = b.line_text(lc.line)?
+    let u16_col = utf8_byte_to_utf16(line_str, lc.col_bytes)?
+    Utf16Pos { line: lc.line, col_utf16: u16_col.value }
+}
+
+/// Convert a `(line, col_utf16)` position from Win32/DirectWrite into a document UTF-8 byte offset.
+pub fn Buffer.utf16_pos_to_byte(b: Buffer, pos: Utf16Pos) -> ByteOffset fails { BufferError } {
+    let r = b.line_byte_range(pos.line)?
+    let line_str = b.slice(r.start.value, r.end.value)?
+    let col_b = utf16_to_utf8_byte(line_str, Utf16Offset { value: pos.col_utf16 })?
+    ByteOffset { value: r.start.value + col_b.value }
+}
+
+/// Convert a single logical line (without trailing `\n`) to UTF-16 code units.
+pub fn Buffer.line_to_utf16(b: Buffer, line: u64) -> Vec<u16> fails { BufferError } {
+    let s = b.line_text(line)?
+    slice_to_utf16(s)
+}
+
+// ---------------------------------------------------------------------------
+// Structural validation (checks every tree, piece, UTF-8, and line invariant)
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+struct ValidationStats {
+    visited: u64
+    bytes: u64
+    lfs: u64
+    height: u8
+}
+
+fn Buffer.validate_subtree(b: Buffer, idx: u32, mut seen: Vec<bool>) -> ValidationStats fails { BufferError } {
+    if idx == NONE {
+        return ValidationStats { visited: 0u64, bytes: 0u64, lfs: 0u64, height: 0u8 }
+    }
+    let i = idx.to_u64()
+    if i >= b.nodes.len() { fail BufferError.TreeCorrupted { code: 10u64 } }
+    if seen[i] { fail BufferError.TreeCorrupted { code: 11u64 } }
+    seen[i] = true
+
+    let n = b.nodes[i]
+    let p = n.piece
+    if p.len == 0u64 { fail BufferError.TreeCorrupted { code: 12u64 } }
+    let ci = p.chunk_id.to_u64()
+    if ci >= b.chunks.len() { fail BufferError.TreeCorrupted { code: 13u64 } }
+    let chunk_len = b.chunks[ci].data.len()
+    if p.start + p.len > chunk_len { fail BufferError.TreeCorrupted { code: 14u64 } }
+    {
+        let raw: [u8] = b.chunks[ci].data
+        if !is_utf8_boundary_bytes(raw, p.start) || !is_utf8_boundary_bytes(raw, p.start + p.len) {
+            fail BufferError.TreeCorrupted { code: 15u64 }
+        }
+        // Verify chunk newline index matches actual '\n' bytes in this piece.
+        let lf_end = p.lf_start + p.lf_count
+        if lf_end > b.chunks[ci].lf_offsets.len() {
+            fail BufferError.TreeCorrupted { code: 16u64 }
+        }
+        let expected_start = lower_bound_u64(b.chunks[ci].lf_offsets, 0u64, b.chunks[ci].lf_offsets.len(), p.start)
+        let expected_end = lower_bound_u64(b.chunks[ci].lf_offsets, 0u64, b.chunks[ci].lf_offsets.len(), p.start + p.len)
+        if expected_start != p.lf_start || expected_end != lf_end {
+            fail BufferError.TreeCorrupted { code: 17u64 }
+        }
+        for k in p.lf_start..lf_end {
+            let pos = b.chunks[ci].lf_offsets[k]
+            if pos < p.start || pos >= p.start + p.len || raw[pos] != 10u8 {
+                fail BufferError.TreeCorrupted { code: 18u64 }
+            }
+        }
+    }
+
+    let ls = b.validate_subtree(n.left, mut seen)?
+    let rs = b.validate_subtree(n.right, mut seen)?
+
+    // Check AVL balance factor |h(L) - h(R)| <= 1 and exact height.
+    if ls.height > rs.height + 1u8 || rs.height > ls.height + 1u8 {
+        fail BufferError.TreeCorrupted { code: 20u64 }
+    }
+    let expected_h = (if ls.height >= rs.height { ls.height } else { rs.height }) + 1u8
+    if n.height != expected_h {
+        fail BufferError.TreeCorrupted { code: 21u64 }
+    }
+
+    let total_bytes = ls.bytes + p.len + rs.bytes
+    let total_lfs = ls.lfs + p.lf_count + rs.lfs
+    if n.subtree_bytes != total_bytes {
+        fail BufferError.TreeCorrupted { code: 22u64 }
+    }
+    if n.subtree_lfs != total_lfs {
+        fail BufferError.TreeCorrupted { code: 23u64 }
+    }
+
+    ValidationStats {
+        visited: ls.visited + 1u64 + rs.visited,
+        bytes: total_bytes,
+        lfs: total_lfs,
+        height: expected_h,
+    }
+}
+
+/// Verify all piece-tree invariants: AVL balance, subtree byte/LF sums,
+/// chunk bounds, UTF-8 boundaries, newline index accuracy, and arena counts.
+pub fn Buffer.validate(b: Buffer) fails { BufferError } {
+    // Validate each chunk's newline table is strictly ascending and exact.
+    for ci in 0u64..b.chunks.len() {
+        let raw: [u8] = b.chunks[ci].data
+        let lfs = b.chunks[ci].lf_offsets
+        let prev = 0u64
+        for k in 0u64..lfs.len() {
+            let pos = lfs[k]
+            if pos >= raw.len() || raw[pos] != 10u8 {
+                fail BufferError.TreeCorrupted { code: 30u64 }
+            }
+            if k > 0u64 && pos <= prev {
+                fail BufferError.TreeCorrupted { code: 31u64 }
+            }
+            prev = pos
+        }
+        // Verify no '\n' was missed in the chunk.
+        let actual_lfs = 0u64
+        let scan = 0u64
+        while scan < raw.len() {
+            let found = std.bytes.find_byte(raw, scan, raw.len(), 10u8)
+            if found == raw.len() { break }
+            actual_lfs += 1u64
+            scan = found + 1u64
+        }
+        if actual_lfs != lfs.len() {
+            fail BufferError.TreeCorrupted { code: 34u64 }
+        }
+    }
+    let seen = Vec.filled<bool>(b.nodes.len(), false)
+    let stats = b.validate_subtree(b.root, mut seen)?
+    if stats.visited != b.live_nodes {
+        fail BufferError.TreeCorrupted { code: 32u64 }
+    }
+    for fidx in b.free_list {
+        let fi = fidx.to_u64()
+        if fi >= b.nodes.len() || seen[fi] {
+            fail BufferError.TreeCorrupted { code: 35u64 }
+        }
+        seen[fi] = true
+    }
+    if stats.visited + b.free_list.len() != b.nodes.len() {
+        fail BufferError.TreeCorrupted { code: 33u64 }
+    }
+}
