@@ -8,7 +8,6 @@ extern service Desktop {
     fn fresh_id() -> u64 = "np_fresh_id"
     fn spawn(id: u64) -> i32 = "np_spawn"
     fn tab_path(index: u64, path: [u16]) = "np_tab_path"
-    fn preview(enabled: i32, text: [u16], spans: [u64], raw: [u16]) = "np_preview"
     fn fullpath(text: [u16], mut buf: [u16]) -> u64 = "np_fullpath"
     fn start(hidden: i32) -> i32 = "np_start"
     fn finish() = "np_finish"
@@ -166,7 +165,7 @@ fn persist(s: Session, path: str) -> bool needs { Desktop, std.sys.Fs } {
 }
 
 pub fn main() {
-    provide { std.sys.Host, Desktop, Legacy, Trackers } {
+    provide { std.sys.Host, Desktop, Legacy } {
         let root = std.sys.Env.var("LOCALAPPDATA") ?? "."
         let dir = std.path.join(root, "NotepadBlood")
         let id = Desktop.slot()
@@ -196,6 +195,3 @@ pub fn main() {
         }
     }
 }
-
-
-

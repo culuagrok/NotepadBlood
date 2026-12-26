@@ -479,37 +479,6 @@ static void search_draw(SearchPicker *p, DRAWITEMSTRUCT *d) {
     }
 }
 
-static void search_lines(SearchPicker *p, HWND edit, int cmd) {
-    WCHAR *src = search_text(edit);
-    if (!src) return;
-    int line = 1, marker = 0, fence = 0;
-    WCHAR title[768];
-    for (WCHAR *s = src; *s && p->used < (int)ARRAYSIZE(p->choices); line++) {
-        WCHAR *end = s + wcscspn(s, L"\r\n");
-        WCHAR *next = end + (*end != 0);
-        if (*end == '\r' && *next == '\n') next++;
-        *end = 0;
-        if (p->mode == 107) {
-            WCHAR *start = s;
-            while (*start == ' ' && start-s < 3) start++;
-            if (*start == '~' || *start == 96) {
-                int width = 1;
-                while (start[width] == *start) width++;
-                if (!fence && width >= 3) { marker = *start; fence = width; }
-                else if (*start == marker && width >= fence) fence = 0;
-            }
-            int level = 0;
-            while (start[level] == '#') level++;
-            if (!fence && level >= 1 && level <= 6 && (start[level] == ' ' || start[level] == '\t')) {
-                swprintf(title, ARRAYSIZE(title), L"%5d   %*ls%.500ls", line, 2*level, L"", start+level+1);
-                search_add(p, title, cmd, edit, (LONG)(s-src), (LONG)(s-src));
-            }
-        }
-        s = next;
-    }
-    free(src);
-}
-
 static void search_refresh(SearchPicker *p) {
     HWND dlg=GetParent(p->input);
     KillTimer(dlg,1);
@@ -524,7 +493,6 @@ static void search_refresh(SearchPicker *p) {
             if (search_recent[i]) search_menu(p,menu_bar,L"",search_recent[i]);
         search_menu(p,menu_bar,L"",0);
     }
-    else if (p->mode == 107) search_lines(p,editor,0);
     else if ((p->mode==108 || p->mode==111) && *p->filter &&
         !pattern_open(&p->pattern,p->filter,IsDlgButtonChecked(dlg,23),
             (IsDlgButtonChecked(dlg,24)?FR_MATCHCASE:0)|(IsDlgButtonChecked(dlg,25)?FR_WHOLEWORD:0))) {
@@ -592,7 +560,7 @@ static INT_PTR CALLBACK search_dialog(HWND dlg, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_INITDIALOG) {
         p = (SearchPicker *)l;
         SetWindowLongPtrW(dlg,DWLP_USER,l);
-        const WCHAR *names[] = {L"Go to line",L"Quick Open - tabs",L"Command palette",L"Markdown outline",L"Search all tabs"};
+        const WCHAR *names[] = {L"Go to line",L"Quick Open - tabs",L"Command palette",NULL,L"Search all tabs"};
         SetWindowTextW(dlg,p->mode==111?L"Search folder and subfolders":names[p->mode-104]);
         int line = p->mode == 104, plain = p->mode >= 105 && p->mode <= 107;
         p->input = search_control(dlg,L"EDIT",L"",20,WS_BORDER|ES_AUTOHSCROLL|(line?ES_NUMBER:0),7,7,306,15);
@@ -712,7 +680,7 @@ static INT_PTR CALLBACK search_dialog(HWND dlg, UINT m, WPARAM w, LPARAM l) {
 
 static int search_command(int cmd) {
     if (cmd < 100 || cmd > 116) return 0;
-    if (!editor) return 1;
+    if (!editor || cmd==107) return 1;
     if (cmd==109 || cmd>=112) multi_command(cmd);
     else if (cmd==110) { search_regex=1; search_open(1); }
     else if (cmd < 102) search_open(cmd == 101);

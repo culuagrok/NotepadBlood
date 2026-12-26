@@ -25,7 +25,6 @@ fn secondary(s: Session, cmd: i32) -> Session {
                           sticky: cmd == 15 || cmd == 16, pinned: cmd == 15 || cmd == 16 }
     if cmd == 16 || cmd == 17 {
         child.tabs.push(s.tabs[s.active].clone())
-        child.preview = s.preview
     }
     child
 }

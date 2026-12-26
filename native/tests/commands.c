@@ -80,7 +80,7 @@ int main(void) {
     CHECK(pending==28);
     int height=chrome_top();
     dispatch_command(133);
-    CHECK(chrome_top()==height+px(26) && chrome_item(ChromeBar+7) && chrome_mnemonic(L'o')==4);
+    CHECK(chrome_top()==height+px(26) && chrome_item(ChromeBar+5) && chrome_mnemonic(L'o')==4);
     dispatch_command(133);
     CHECK(chrome_top()==height && !chrome_item(ChromeBar));
     np_finish();

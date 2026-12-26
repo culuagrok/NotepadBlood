@@ -11,14 +11,9 @@
 #include <stdlib.h>
 #include <wchar.h>
 
-static HWND frame, tabs, editor, preview, *edits;
+static HWND frame, tabs, editor, *edits;
 static HMENU menu_bar;
 static WINDOWPLACEMENT normal_position;
-void preview_finish(void);
-void web_bounds(HWND pane);
-void web_render(HWND host,const WCHAR *text,COLORREF bg,COLORREF fg,int zoom);
-void web_finish(void);
-static void tracker_finish(void);
 static void search_arrived(void);
 static int count;
 
@@ -49,7 +44,6 @@ static void item(HMENU m, int id, const WCHAR *s) {
 #include "encodings.h"
 #include "preferences.h"
 #include "updates.h"
-#include "background.h"
 #include "chrome.h"
 static HMENU build_menu(void) {
     // Never attached to the window: the Menu button and the painted bar open its parts.
@@ -100,20 +94,17 @@ static HMENU build_menu(void) {
     item(m,0,NULL);
     item(m,105,L"&Quick open...\tCtrl+P");
     item(m,106,L"&Command palette...\tCtrl+Shift+P");
-    item(m,107,L"Markdown &outline...\tCtrl+Shift+O");
     m = submenu(bar,L"&View");
     HMENU t = submenu(m,L"T&heme");
     item(t,36,L"System");
     const WCHAR *names[] = { L"Light", L"Dark", L"Paper", L"Mint", L"Gray", L"Midnight", L"Coffee" };
     for (int i=0; i<7; i++) item(t,20+i,names[i]);
     item(m,133,L"Menu &bar");
-    item(m,132,L"Background image...");
     item(m,27,L"Toggle light / dark\tCtrl+Shift+D");
     item(m,28,L"&Word wrap\tAlt+Z");
     item(m,29,L"Always on &top\tCtrl+Alt+T");
     item(m,33,L"&Paper mode\tCtrl+Alt+P");
     item(m,34,L"&Sticky note\tCtrl+Alt+N");
-    item(m,35,L"&Markdown preview\tCtrl+Shift+V");
     item(m,0,NULL);
     item(m,30,L"Zoom &in\tCtrl++");
     item(m,31,L"Zoom &out\tCtrl+-");
@@ -141,16 +132,6 @@ static HMENU build_menu(void) {
     item(m,45,L"Trim trailing spaces");
     item(m,46,L"Base64 encode");
     item(m,47,L"Base64 decode");
-    m = submenu(bar,L"&Insert");
-    item(m,50,L"Task list");
-    item(m,51,L"Kanban board");
-    item(m,52,L"Account tracker");
-    item(m,53,L"Subscription tracker");
-    item(m,153,L"Peak hours");
-    m = submenu(bar,L"&Trackers");
-    item(m,150,L"Manage trackers...");
-    item(m,151,L"Due calendar...");
-    item(m,152,L"Reminders...");
     m = submenu(bar,L"&Help");
     item(m,18,L"Check for updates...");
     item(m,19,L"Update settings...");
@@ -282,12 +263,12 @@ static void paint_frame(void) {
 static void layout(void) {
     RECT r;
     GetClientRect(frame,&r);
-    int sticky = flags&8, split = preview && !sticky;
+    int sticky = flags&8;
     RECT room = chrome_strip();
-    chrome.pad = sticky || background_active() ? 0 : px(8);
+    chrome.pad = sticky ? 0 : px(8);
     int h = chrome_top()+chrome.pad, bar = find_height(r.right);
     int height = max(0,r.bottom-h-bar-chrome_bottom());
-    int width = split ? r.right/2 : r.right;
+    int width = r.right;
     ShowWindow(tabs,sticky ? SW_HIDE : SW_SHOWNA);
     if (!sticky) {
         int space = room.right-room.left, used = 0;
@@ -301,13 +282,7 @@ static void layout(void) {
     }
     chrome_status();
     if (editor) MoveWindow(editor,0,h,width,height,TRUE);
-    if (preview) {
-        if (split) MoveWindow(preview,width+1,h,max(0,r.right-width-1),height,TRUE);
-        ShowWindow(preview,split ? SW_SHOWNA : SW_HIDE);
-        web_bounds(split ? preview : NULL);
-    }
     if (bar) MoveWindow(search_window,0,h+height,r.right,bar,TRUE);
-    CheckMenuItem(menu_bar,35,preview ? MF_CHECKED : MF_UNCHECKED);
     InvalidateRect(frame,NULL,FALSE);
 }
 
@@ -375,7 +350,6 @@ void np_style(uint64_t t, uint64_t z, uint64_t options) {
     CheckMenuRadioItem(m,chosen_theme,chosen_theme,chosen_theme,MF_BYCOMMAND);
     if (restyle) {
         look_app(frame);
-        if (preview) look_control(preview);
         if (chrome.tips) look_control(chrome.tips);
         if (search_window) RedrawWindow(search_window,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
     }
@@ -418,13 +392,10 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         if (find_active(hwnd)) InvalidateRect(hwnd,NULL,FALSE);
         LRESULT result=DefSubclassProc(hwnd,msg,wp,lp);
         syntax_paint(hwnd);
-        background_paint(hwnd);
         find_paint(hwnd,prefs_colors(colors()));
         multi_paint(hwnd);
         return result;
     }
-    if (hwnd==editor && background_active() && (msg==WM_VSCROLL || msg==WM_HSCROLL ||
-        msg==WM_MOUSEWHEEL || msg==WM_KEYDOWN)) InvalidateRect(hwnd,NULL,FALSE);
     if (msg == WM_DROPFILES) return SendMessageW(frame,msg,wp,lp);
     if (msg == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)) {
         pending = GET_WHEEL_DELTA_WPARAM(wp)>0 ? 30 : 31;
@@ -684,7 +655,7 @@ int np_choose(int save) {
     if (hidden) return 0;
     chosen[0] = 0;
     OPENFILENAMEW file = { .lStructSize=sizeof file, .hwndOwner=frame,
-        .lpstrFilter=L"All files\0*.*\0Text documents\0*.txt\0Markdown\0*.md\0",
+        .lpstrFilter=L"All files\0*.*\0Text documents\0*.txt\0",
         .lpstrFile=chosen, .nMaxFile=ARRAYSIZE(chosen),
         .Flags=OFN_EXPLORER|OFN_NOCHANGEDIR|OFN_PATHMUSTEXIST|OFN_HIDEREADONLY|
                (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST) };
@@ -705,7 +676,6 @@ static void recent_load(void) {
 
 static void dispatch_command(int cmd) {
     if (cmd==27) cmd = look_dark() ? 20 : 21;
-    if (cmd==132) { background_dialog(); layout(); return; }
     if (cmd==133) {
         chrome.bar = !chrome.bar;
         CheckMenuItem(menu_bar,133,chrome.bar ? MF_CHECKED : MF_UNCHECKED);
@@ -719,7 +689,7 @@ static void dispatch_command(int cmd) {
         if (search_recent_changed) recent_save();
         return;
     }
-    HWND target = find_focus() ? find_focus() : preview && GetFocus()==preview ? preview : editor;
+    HWND target = find_focus() ? find_focus() : editor;
     if (cmd >= 70 && cmd <= 75) {
         static const UINT msgs[] = { EM_UNDO,EM_REDO,WM_CUT,WM_COPY,WM_PASTE,WM_CLEAR };
         SendMessageW(target,msgs[cmd-70],0,0);
@@ -741,7 +711,6 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_SETTINGCHANGE:
         if (theme_choice==7 && lp && !wcscmp((const WCHAR*)lp,L"ImmersiveColorSet") && theme!=look_system_dark()) {
             np_style(7,zoom,flags);
-            if (preview && pending<0) pending=92;
         }
         break;
     case WM_SETCURSOR:
@@ -760,9 +729,6 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (p.y >= 0 && p.y < px(32) && !note_action(p)) return HTCAPTION;
         }
         break;
-    case WM_NCRBUTTONUP:
-        if ((flags&8) && wp==HTCAPTION) { background_dialog(); return 0; }
-        break;
     case WM_NCLBUTTONDBLCLK:
         if ((flags&8) && wp == HTCAPTION) { pending=34; return 0; }
         break;
@@ -777,9 +743,7 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (HIWORD(wp)==EN_CHANGE) search_changed(editor);
             if (HIWORD(wp)==EN_CHANGE && !suppress_change) {
                 syntax_changed(editor);
-                if (background_active()) InvalidateRect(editor,NULL,FALSE);
                 changed=1;
-                if (preview) SetTimer(frame,2,200,NULL);
             }
         } else if (!lp) dispatch_command(LOWORD(wp));
         return 0;
@@ -792,12 +756,7 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_APP+218: updates_ready(); return 0;
     case WM_TIMER:
-        if (wp==3 && pending<0) pending=154;
         if (wp==1 && pending<0) pending=91;
-        if (wp==2) {
-            KillTimer(hwnd,2);
-            if (preview && pending<0) pending=92;
-        }
         return 0;
     case WM_DROPFILES:
         if (drop) DragFinish(drop);
@@ -860,11 +819,6 @@ int np_next(void) {
 void np_finish(void) {
     multi_clear();
     if (search_window) DestroyWindow(search_window);
-    web_finish();
-    tracker_finish();
-    background_finish();
-    preview_finish();
-    preview = NULL;
     if (drop) DragFinish(drop);
     drop = NULL;
     for (int i=0; i<count; i++) clear_path(edits[i]);
@@ -929,7 +883,6 @@ int np_start(int hide) {
     menu_bar = build_menu();
     preferences_init();
     recent_load();
-    background_init();
     chrome.bar = *pref_file && GetPrivateProfileIntW(L"Window",L"MenuBar",0,pref_file);
     CheckMenuItem(menu_bar,133,chrome.bar ? MF_CHECKED : MF_UNCHECKED);
     chrome.icon = LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,px(16),px(16),0);
@@ -943,7 +896,6 @@ int np_start(int hide) {
         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     SendMessageW(tabs,WM_SETFONT,(WPARAM)ui_font,FALSE);
     layout();
-    if (!hidden) SetTimer(frame,3,60000,NULL);
     if (!hidden && !SetTimer(frame,1,3000,NULL)) goto fail;
     updates_start();
     return 1;
@@ -952,6 +904,3 @@ fail:
     np_finish();
     return 0;
 }
-
-#include "preview.h"
-#include "trackers.h"

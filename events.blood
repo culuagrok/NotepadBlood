@@ -1,6 +1,6 @@
 namespace notepad
 
-fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, Legacy, Trackers } {
+fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, Legacy } {
     let history = Vec.new<Document>()
     // Set the initial font and wrap mode before putting text into RichEdit.
     appearance(s)
@@ -17,7 +17,6 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
         open_path(mut s, file)
     }
     if s.tabs.is_empty() && !append_tab(mut s, Document {}) { return }
-    if s.preview { show_preview(s.tabs[s.active].text, !s.sticky) }
     let pending = true
     let modified = false
     loop {
@@ -38,11 +37,6 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
         if modified {
             if !capture(mut s) { continue }
             modified = false
-        }
-        if cmd == 154 { tracker_command(s, cmd); continue }
-        if cmd == 92 {
-            if s.preview && !s.sticky { show_preview(s.tabs[i].text, true) }
-            continue
         }
         if cmd == 91 || cmd == 0 {
             let ok = persist(s, path)
@@ -128,10 +122,7 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
         else if cmd == 32 { s.zoom = 100 }
         else if cmd == 33 { s.paper = !s.paper }
         else if cmd == 34 { s.sticky = !s.sticky }
-        else if cmd == 35 { s.preview = !s.preview }
         else if cmd == 36 { s.theme = 7 }
-        else if cmd >= 150 && cmd <= 152 { tracker_command(s, cmd) }
-        else if cmd == 153 { Desktop.insert(wide(template(cmd))) }
         else if cmd >= 200 && cmd <= 219 {
             s.tabs[i].encoding = legacy_name(cmd)
             s.tabs[i].dirty = true
@@ -154,8 +145,6 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
                 if output is .Ok(result) { Desktop.insert(wide(result)) }
                 else { warn("The selection cannot be converted to text.") }
             }
-        } else if cmd >= 50 && cmd <= 53 {
-            Desktop.insert(wide(template(cmd)))
         } else if cmd >= 60 && cmd <= 66 {
             if cmd <= 62 {
                 s.tabs[i].eol = match cmd { 60 => "CRLF", 61 => "LF", _ => "CR" }
@@ -165,7 +154,6 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
             s.tabs[i].dirty = true
         }
         if cmd >= 20 && cmd <= 36 { appearance(s) }
-        if s.preview || cmd == 35 { show_preview(s.tabs[s.active].text, s.preview && !s.sticky) }
         label(s)
     }
 }

@@ -4,7 +4,7 @@
 // frame itself. One list of items drives painting, hit tests and tooltips.
 enum { ChromeRule=-1, ChromeText, ChromeIcon, ChromeMenu, ChromeAdd, ChromeFind, ChromeMinimize, ChromeMaximize,
        ChromeClose, ChromeWrap, ChromeEncoding, ChromeEol, ChromeZoom, ChromeBar };
-enum { ChromeMenus=8 };
+enum { ChromeMenus=6 };
 typedef struct { int id; RECT r; WCHAR label[64]; } ChromeItem;
 static struct {
     ChromeItem items[ChromeBar+ChromeMenus+8];
