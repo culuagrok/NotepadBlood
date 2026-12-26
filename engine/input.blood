@@ -90,6 +90,7 @@ pub fn Editor.cut_text(mut e: Editor) -> Option<str> fails { EditError } {
 /// Paste clipboard text: if multiple cursors are active and the clipboard has the exact same
 /// number of lines as cursors, distribute one line per cursor; otherwise insert full text at all cursors.
 pub fn Editor.paste_text(mut e: Editor, text: str) fails { EditError } {
+    if text.is_empty() { return }
     if e.is_composing() { e.ime_cancel()? }
     let norm = normalize_lf(text.clone())
     let n_sels = e.selections().len()

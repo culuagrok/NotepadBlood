@@ -136,6 +136,7 @@ typedef struct CachedLayout {
 } CachedLayout;
 
 typedef struct ActiveLine {
+    uint64_t base_u16;
     uint64_t line_index;
     wchar_t *text;
     uint32_t text_len;
@@ -216,6 +217,7 @@ struct NpViewport {
     NpInputCallback input_cb;
     void *input_user;
     NpInputEvent input_q[VP_INPUT_QUEUE_CAP];
+    const wchar_t *last_input_text;
     uint32_t input_head;
     uint32_t input_count;
 
@@ -249,15 +251,21 @@ struct NpViewport {
     int engine_hosted;
     int needs_sync;
     float pending_wheel_dip;
+    float pending_horizontal;
+    uint64_t ready_revision, painted_revision, paint_count, scroll_paints;
+    uint64_t painted_top, painted_base;
+    float painted_y;
 };
 
 static void vp_emit_input(NpViewport *vp, const NpInputEvent *ev) {
     if (!vp || !ev) return;
     if (vp->input_cb) {
         vp->input_cb(vp->input_user, ev);
+        free((void *)ev->extended_text);
         return;
     }
     if (vp->input_count == VP_INPUT_QUEUE_CAP) {
+        free((void *)vp->input_q[vp->input_head].extended_text);
         vp->input_head = (vp->input_head + 1) % VP_INPUT_QUEUE_CAP;
         vp->input_count--;
     }
@@ -265,6 +273,22 @@ static void vp_emit_input(NpViewport *vp, const NpInputEvent *ev) {
     vp->input_q[slot] = *ev;
     vp->input_count++;
     if (vp->hwnd) PostMessageW(vp->hwnd, WM_NULL, 0, 0);
+}
+
+static bool vp_read_composition(HIMC imc, DWORD kind, NpInputEvent *ev) {
+    LONG bytes = ImmGetCompositionStringW(imc, kind, NULL, 0);
+    if (bytes < 0 || bytes % sizeof(wchar_t)) return false;
+    if (!bytes) return true;
+    uint32_t units = (uint32_t)bytes / sizeof(wchar_t);
+    wchar_t *dst = units < ARRAYSIZE(ev->text) ? ev->text : (wchar_t *)malloc(bytes);
+    if (!dst) return false;
+    if (ImmGetCompositionStringW(imc, kind, dst, bytes) != bytes) {
+        if (dst != ev->text) free(dst);
+        return false;
+    }
+    if (dst != ev->text) ev->extended_text = dst;
+    ev->text_len = units;
+    return true;
 }
 
 static uint32_t vp_current_modifiers(void) {
@@ -541,6 +565,9 @@ static int find_or_create_layout(NpViewport *vp, uint64_t revision, const NpLine
     if (vp->cache[victim].layout) {
         vp->cache[victim].layout->Release();
     }
+    // Drawing effects belong to the old layout, even when the next line has identical spans.
+    vp->cache[victim].brush_rt = NULL;
+    vp->cache[victim].brush_style_hash = 0;
     vp->cache[victim].key = key;
     vp->cache[victim].layout = layout;
     vp->cache[victim].height_dip = h;
@@ -590,13 +617,15 @@ static void relayout_active_lines(NpViewport *vp) {
 static void clamp_scroll(NpViewport *vp) {
     if (vp->scroll_y_dip < 0.0f) vp->scroll_y_dip = 0.0f;
     float max_y = vp->content_height_dip - vp_height_dip(vp);
+    // The host supplies the logical top line plus a displacement within it.
+    if (vp->engine_hosted && vp->active_count) max_y = vp->active[0].height_dip;
     if (max_y < 0.0f) max_y = 0.0f;
     if (vp->scroll_y_dip > max_y) vp->scroll_y_dip = max_y;
 
     if (vp->word_wrap || vp->scroll_x_dip < 0.0f) {
         vp->scroll_x_dip = 0.0f;
     } else {
-        float max_x = vp->max_line_width_dip - vp_width_dip(vp);
+        float max_x = vp->max_line_width_dip + np_vp_gutter_width_dip(vp) - vp_width_dip(vp);
         if (max_x < 0.0f) max_x = 0.0f;
         if (vp->scroll_x_dip > max_x) vp->scroll_x_dip = max_x;
     }
@@ -692,6 +721,8 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
             }
         }
 
+        if (gutter_w > 0.0f)
+            rt->PushAxisAlignedClip(D2D1::RectF(gutter_w, 0, view_w, view_h), D2D1_ANTIALIAS_MODE_ALIASED);
         // 0c. Bracket-match and search-match highlight boxes behind text.
         for (uint32_t h = 0; h < al->highlight_count; ++h) {
             uint32_t h_start = al->highlights[h].start_u16;
@@ -824,6 +855,7 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
                 rt->FillRectangle(cr, bs->caret);
             }
         }
+        if (gutter_w > 0.0f) rt->PopAxisAlignedClip();
     }
 }
 
@@ -940,6 +972,15 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     }
     case WM_ERASEBKGND:
         return 1;
+    case NP_OBSERVE_FRAME:
+        if (!vp) return 0;
+        switch (wp) {
+        case NP_EDIT_REVISION: return (LRESULT)vp->ready_revision;
+        case NP_PAINT_REVISION: return (LRESULT)vp->painted_revision;
+        case NP_SCROLL_PAINT: return (LRESULT)vp->scroll_paints;
+        case NP_PAINT_COUNT: return (LRESULT)vp->paint_count;
+        }
+        return 0;
     case WM_GETDLGCODE:
         return DLGC_WANTALLKEYS | DLGC_WANTCHARS | DLGC_WANTARROWS | DLGC_WANTTAB;
     case WM_GETOBJECT:
@@ -1093,31 +1134,21 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     vp_emit_input(vp, &ev);
                 }
                 if (lp & GCS_RESULTSTR) {
-                    LONG bytes = ImmGetCompositionStringW(himc, GCS_RESULTSTR, NULL, 0);
-                    NpInputEvent ev;
-                    memset(&ev, 0, sizeof(ev));
+                    NpInputEvent ev = {};
                     ev.kind = NP_IN_IME_COMMIT;
-                    if (bytes > 0) {
-                        uint32_t units = (uint32_t)(bytes / (LONG)sizeof(wchar_t));
-                        if (units >= 255) units = 255;
-                        ImmGetCompositionStringW(himc, GCS_RESULTSTR, ev.text, units * (LONG)sizeof(wchar_t));
-                        ev.text[units] = 0;
-                        ev.text_len = units;
+                    if (!vp_read_composition(himc, GCS_RESULTSTR, &ev)) {
+                        ImmReleaseContext(hwnd, himc);
+                        return 0;
                     }
                     vp->ime_composing = 0;
                     vp_emit_input(vp, &ev);
                 }
                 if (lp & GCS_COMPSTR) {
-                    LONG bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, NULL, 0);
-                    NpInputEvent ev;
-                    memset(&ev, 0, sizeof(ev));
+                    NpInputEvent ev = {};
                     ev.kind = NP_IN_IME_UPDATE;
-                    if (bytes > 0) {
-                        uint32_t units = (uint32_t)(bytes / (LONG)sizeof(wchar_t));
-                        if (units >= 255) units = 255;
-                        ImmGetCompositionStringW(himc, GCS_COMPSTR, ev.text, units * (LONG)sizeof(wchar_t));
-                        ev.text[units] = 0;
-                        ev.text_len = units;
+                    if (!vp_read_composition(himc, GCS_COMPSTR, &ev)) {
+                        ImmReleaseContext(hwnd, himc);
+                        return 0;
                     }
                     LONG cur = ImmGetCompositionStringW(himc, GCS_CURSORPOS, NULL, 0);
                     ev.cursor_u16 = cur >= 0 ? (uint32_t)cur : ev.text_len;
@@ -1200,6 +1231,12 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (vp && !vp->word_wrap) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             float step = (float)delta / (float)WHEEL_DELTA * vp->base_char_width_dip * 6.0f;
+            if (vp->engine_hosted) {
+                vp->pending_horizontal += step;
+                vp->needs_sync = 1;
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+                return 0;
+            }
             vp->scroll_x_dip += step;
             clamp_scroll(vp);
             InvalidateRect(hwnd, NULL, FALSE);
@@ -1217,8 +1254,18 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_PAINT: {
         PAINTSTRUCT ps;
         BeginPaint(hwnd, &ps);
-        if (vp) np_vp_render_hwnd(vp);
+        int drawn = vp && np_vp_render_hwnd(vp);
         EndPaint(hwnd, &ps);
+        if (drawn && vp->active_count) {
+            const ActiveLine &top = vp->active[0];
+            if (vp->painted_top != top.line_index || vp->painted_y != vp->scroll_y_dip ||
+                vp->painted_base != top.base_u16) ++vp->scroll_paints;
+            vp->painted_top = top.line_index;
+            vp->painted_base = top.base_u16;
+            vp->painted_y = vp->scroll_y_dip;
+            vp->painted_revision = vp->ready_revision;
+            ++vp->paint_count;
+        }
         return 0;
     }
     case WM_NCDESTROY:
@@ -1281,7 +1328,7 @@ void np_vp_destroy(NpViewport *vp) {
     vp->acc_text = NULL;
     free_active_lines(vp);
     clear_layout_cache(vp);
-    clear_layout_cache(vp);
+    np_vp_clear_input(vp);
     discard_hwnd_target(vp);
     release_brushes(&vp->dc_brushes);
     if (vp->dc_rt) { vp->dc_rt->Release(); vp->dc_rt = NULL; }
@@ -1570,7 +1617,7 @@ int np_vp_hit_test(NpViewport *vp, float x_dip, float y_dip, NpHitTest *out) {
     layout->HitTestTextPosition(col, FALSE, &cx, &cy, &cm);
 
     out->line_index = target->line_index;
-    out->col_u16 = col;
+    out->col_u16 = (uint32_t)(target->base_u16 + col);
     out->visual_row = visual_row_for_position(layout, col);
     out->caret_x_dip = origin_x + cx;
     out->caret_y_dip = draw_y + cy;
@@ -1588,6 +1635,8 @@ int np_vp_caret_rect(NpViewport *vp, uint64_t line_index, uint32_t col_u16, NpCa
     IDWriteTextLayout *layout = vp->cache[al->cache_slot].layout;
     if (!layout) return 0;
 
+    if (col_u16 < al->base_u16) return 0;
+    col_u16 -= (uint32_t)al->base_u16;
     if (col_u16 > al->text_len) col_u16 = al->text_len;
     FLOAT cx = 0.0f, cy = 0.0f;
     DWRITE_HIT_TEST_METRICS cm;
@@ -1608,7 +1657,12 @@ uint32_t np_vp_selection_rects(NpViewport *vp, uint64_t line_index, uint32_t sta
                                uint32_t len_u16, NpRectF *out, uint32_t max_rects) {
     if (!vp || len_u16 == 0) return 0;
     const ActiveLine *al = find_active_line(vp, line_index);
-    if (!al || start_u16 >= al->text_len) return 0;
+    if (!al || (uint64_t)start_u16 + len_u16 <= al->base_u16) return 0;
+    if (start_u16 < al->base_u16) {
+        len_u16 -= (uint32_t)al->base_u16 - start_u16;
+        start_u16 = 0;
+    } else start_u16 -= (uint32_t)al->base_u16;
+    if (start_u16 >= al->text_len) return 0;
     IDWriteTextLayout *layout = vp->cache[al->cache_slot].layout;
     if (!layout) return 0;
 
@@ -1777,6 +1831,7 @@ int32_t np_vp_push_line(uint64_t handle, uint32_t slot_idx, uint64_t line_index,
 int32_t np_vp_end_frame(uint64_t handle) {
     NpViewport *vp = (NpViewport *)(uintptr_t)handle;
     if (!vp) return 0;
+    vp->ready_revision = vp->revision;
     recompute_line_positions(vp);
     clamp_scroll(vp);
     if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
@@ -1806,6 +1861,38 @@ int32_t np_vp_hit_point(uint64_t handle, float x_dip, float y_dip,
     out_f32[1] = ht.caret_y_dip;
     out_f32[2] = ht.caret_height_dip;
     return 1;
+}
+
+void np_vp_line_origin(uint64_t handle, uint32_t slot, uint64_t base) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (vp && slot < vp->active_count) vp->active[slot].base_u16 = base;
+}
+
+float np_vp_take_horizontal(uint64_t handle) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (!vp) return 0;
+    float step = vp->pending_horizontal;
+    vp->pending_horizontal = 0;
+    return step;
+}
+
+void np_vp_adjust_scroll(uint64_t handle, int32_t reveal, uint64_t line, uint32_t col,
+                         float *out, size_t count) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (!vp || !out || count < 4) return;
+    float w = vp_width_dip(vp), h = vp_height_dip(vp);
+    NpCaretRect cr;
+    if (reveal && np_vp_caret_rect(vp, line, col, &cr)) {
+        float left = np_vp_gutter_width_dip(vp) + vp->padding_x_dip;
+        float dx = cr.x_dip < left ? cr.x_dip - left : fmaxf(0, cr.x_dip + vp->padding_x_dip - w);
+        float dy = cr.y_dip < vp->padding_y_dip ? cr.y_dip - vp->padding_y_dip :
+                   fmaxf(0, cr.y_dip + cr.height_dip + vp->padding_y_dip - h);
+        np_vp_set_scroll(vp, vp->scroll_y_dip + dy, vp->scroll_x_dip + dx);
+    }
+    out[0] = vp->scroll_y_dip;
+    out[1] = vp->scroll_x_dip;
+    out[2] = vp->active_count ? vp->active[0].height_dip : 0;
+    out[3] = fmaxf(0, vp->max_line_width_dip + np_vp_gutter_width_dip(vp) - w);
 }
 
 int32_t np_vp_query_caret(uint64_t handle, uint64_t line_index, uint32_t col_u16,
@@ -2155,18 +2242,20 @@ public:
         if (vp_->acc_read_only) return E_ACCESSDENIED;
         NpInputEvent ev;
         memset(&ev, 0, sizeof(ev));
-        ev.kind = NP_IN_SELECT_ALL;
+        if (!val) return E_INVALIDARG;
+        if (vp_->input_count == VP_INPUT_QUEUE_CAP) return HRESULT_FROM_WIN32(ERROR_BUSY);
+        size_t len = wcslen(val);
+        if (len >= INT_MAX || (len && !WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS,
+                val, (int)len, NULL, 0, NULL, NULL))) return E_INVALIDARG;
+        // Queue one replacement, including the empty string. Never select the
+        // document before the entire value has been validated and copied.
+        ev.kind = NP_IN_SET_VALUE;
+        ev.text_len = (uint32_t)len;
+        if (len >= ARRAYSIZE(ev.text)) {
+            ev.extended_text = _wcsdup(val);
+            if (!ev.extended_text) return E_OUTOFMEMORY;
+        } else memcpy(ev.text, val, (len + 1) * sizeof(wchar_t));
         vp_emit_input(vp_, &ev);
-        if (val && *val) {
-            memset(&ev, 0, sizeof(ev));
-            ev.kind = NP_IN_TEXT;
-            size_t len = wcslen(val);
-            if (len >= 255) len = 255;
-            memcpy(ev.text, val, len * sizeof(wchar_t));
-            ev.text[len] = 0;
-            ev.text_len = (uint32_t)len;
-            vp_emit_input(vp_, &ev);
-        }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE get_Value(BSTR *ret) override {
@@ -2265,6 +2354,10 @@ static IRawElementProviderSimple *vp_ensure_uia(NpViewport *vp) {
     if (!vp) return NULL;
     if (!vp->uia) {
         vp->uia = new VpUiaProvider(vp);
+        if (vp->engine_hosted) {
+            vp->needs_sync = 1;
+            PostMessageW(vp->hwnd, WM_NULL, 0, 0);
+        }
     }
     return static_cast<IRawElementProviderSimple *>(vp->uia);
 }
@@ -2291,7 +2384,9 @@ int np_vp_has_input(const NpViewport *vp) {
 
 int np_vp_poll_input(NpViewport *vp, NpInputEvent *out) {
     if (!vp || !out || vp->input_count == 0) return 0;
+    free((void *)vp->last_input_text);
     *out = vp->input_q[vp->input_head];
+    vp->last_input_text = out->extended_text;
     vp->input_head = (vp->input_head + 1) % VP_INPUT_QUEUE_CAP;
     vp->input_count--;
     return 1;
@@ -2299,6 +2394,10 @@ int np_vp_poll_input(NpViewport *vp, NpInputEvent *out) {
 
 void np_vp_clear_input(NpViewport *vp) {
     if (!vp) return;
+    free((void *)vp->last_input_text);
+    vp->last_input_text = NULL;
+    for (uint32_t i = 0; i < vp->input_count; ++i)
+        free((void *)vp->input_q[(vp->input_head + i) % VP_INPUT_QUEUE_CAP].extended_text);
     vp->input_head = 0;
     vp->input_count = 0;
 }
@@ -2306,6 +2405,13 @@ void np_vp_clear_input(NpViewport *vp) {
 void np_vp_set_composition(NpViewport *vp, uint64_t line_index, uint32_t start_u16, uint32_t len_u16) {
     if (!vp) return;
     vp->comp_line_index = line_index;
+    const ActiveLine *al = find_active_line(vp, line_index);
+    if (al && al->base_u16) {
+        uint64_t end = (uint64_t)start_u16 + len_u16;
+        if (end <= al->base_u16) len_u16 = 0;
+        else if (start_u16 < al->base_u16) len_u16 = (uint32_t)(end - al->base_u16);
+        start_u16 = start_u16 < al->base_u16 ? 0 : start_u16 - (uint32_t)al->base_u16;
+    }
     vp->comp_start_u16 = start_u16;
     vp->comp_len_u16 = len_u16;
     if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
@@ -2413,6 +2519,8 @@ int32_t np_vp_poll_event_ffi(uint64_t handle, uint64_t *out_u64, size_t u64_len,
     NpViewport *vp = (NpViewport *)(uintptr_t)handle;
     if (!vp || !out_u64 || u64_len < 7) return 0;
     NpInputEvent ev;
+    if (vp->input_count && vp->input_q[vp->input_head].text_len > text_cap)
+        return -(int32_t)vp->input_q[vp->input_head].text_len;
     if (!np_vp_poll_input(vp, &ev)) return 0;
     out_u64[0] = ev.kind;
     out_u64[1] = ev.motion;
@@ -2424,7 +2532,7 @@ int32_t np_vp_poll_event_ffi(uint64_t handle, uint64_t *out_u64, size_t u64_len,
     uint32_t n = ev.text_len;
     if (out_text && text_cap > 0) {
         uint32_t copy_n = n < (uint32_t)text_cap ? n : (uint32_t)text_cap;
-        if (copy_n > 0) memcpy(out_text, ev.text, copy_n * sizeof(uint16_t));
+        if (copy_n > 0) memcpy(out_text, ev.extended_text ? ev.extended_text : ev.text, copy_n * sizeof(uint16_t));
     }
     return (int32_t)(n + 1); // >= 1 indicates an event was returned; text len = ret - 1
 }

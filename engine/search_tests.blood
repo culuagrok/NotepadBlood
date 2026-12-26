@@ -111,3 +111,17 @@ test "streaming search finds matches across 64 KiB window boundaries" {
     assert found[0u64].start == 65530u64
     assert b.slice(found[0u64].start, found[0u64].end)? == "NEEDLE_Hội_📝"
 }
+
+test "whole word requires complete graphemes and navigation streams dense matches" {
+    let ed = Editor.from_str("é e")
+    let ww = SearchOptions { whole_word: true }
+    assert ed.replace_all("e", "b", ww)? == 1u64
+    assert ed.text() == "é b"
+    let b = Buffer.from_str(std.text.repeat("x", 160000u64))
+    let opts = SearchOptions.default()
+    let (count, current) = search_counts(b, "x", opts, Selection.new(2u64, 3u64))?
+    assert count == 100001u64 && current == 3u64
+    assert find_next_match(b, "x", 159999u64, opts)? == .Some(SearchMatch { start: 159999u64, end: 160000u64 })
+    assert find_prev_match(b, "x", 0u64, opts)? == .Some(SearchMatch { start: 159999u64, end: 160000u64 })
+    assert find_prev_match(b, "x", 2u64, opts)? == .Some(SearchMatch { start: 1u64, end: 2u64 })
+}

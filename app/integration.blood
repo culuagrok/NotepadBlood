@@ -220,3 +220,99 @@ test "Blood-engine hidden host window runs tabs, editing, undo/redo, and DirectW
         assert es.tabs[0u64].ed.text() == "Hội An 📝\nsecond"
     }
 }
+
+test "checkpoint and save exclude uncommitted composition over a draft" {
+    provide { std.sys.MemFs, native.Legacy, native.ViewportHost } {
+        let s = Session {}
+        s.tabs.push(Document { text: "my draft", dirty: true })
+        let es = engine_session_from_restored(move s)
+        es.tabs[0].ed.set_selections(engine.SelectionSet.single(engine.Selection.new(3u64, 8u64)))?
+        let _ = engine_apply_command(mut es, .ImeStart)
+        let _ = engine_apply_command(mut es, .ImeUpdate { text: "X", cursor_rel_bytes: 1u64 })
+        checkpoint_engine(es, "session.json")?
+        assert restore("session.json")?.tabs[0].text == "my draft"
+        store_engine_tab(mut es.tabs[0], "draft.txt")?
+        assert std.sys.Fs.read_text("draft.txt")? == "my draft"
+        assert es.tabs[0].ed.text() == "my X"
+        let _ = engine_apply_command(mut es, .ImeCommit { text: "note" })
+        assert es.tabs[0].dirty
+        assert engine_apply_command(mut es, .Undo)
+        assert !es.tabs[0].dirty && es.tabs[0].ed.text() == "my draft"
+        assert engine_apply_command(mut es, .Redo)
+        assert es.tabs[0].dirty
+    }
+}
+
+test "undo preserves restored drafts and pending file format changes" {
+    provide { native.ViewportHost } {
+        let s = Session {}
+        s.tabs.push(Document { text: "draft", dirty: true })
+        let es = engine_session_from_restored(move s)
+        assert engine_apply_command(mut es, .InsertText { text: "x" })
+        assert engine_apply_command(mut es, .Undo)
+        assert es.tabs[0].dirty
+        assert engine_apply_command(mut es, .SelectAll)
+        assert !engine_apply_command(mut es, .Paste { text: "" })
+        assert es.tabs[0].ed.selected_text()? == "draft"
+        // A missing host cannot accept a cut. Preserve the selection and draft.
+        assert !engine_apply_command(mut es, .Cut)
+        assert es.tabs[0].ed.selected_text()? == "draft"
+    }
+}
+
+test "viewport reveals navigation targets and measures wrapped lines" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        let es = engine_session_from_restored(Session {})
+        engine_appearance(es)
+        assert engine_append_tab(mut es, Document { text: std.text.repeat("test\n", 1000u64) })
+        assert engine_apply_command(mut es, .Move { motion: .DocEnd, extend: false })
+        engine_sync_viewport(mut es)
+        let vis = es.tabs[0].vp.visible_lines(es.tabs[0].ed.buffer())
+        assert vis.end_line == 1001u64
+        let _ = es.tabs[0].ed.go_to_line(10u64)?
+        engine_sync_viewport(mut es)
+        assert es.tabs[0].vp.scroll_state().top_line == 9u64
+        engine_pan(mut es.tabs[0], 200.0, 0.0)
+        engine_refresh(mut es, false)
+        assert es.tabs[0].vp.scroll_state().top_line > 9u64
+        assert engine_append_tab(mut es, Document { text: std.text.repeat("long text ", 2000u64) })
+        assert es.tabs[1].top_height > 100.0
+        assert es.tabs[1].vp.cached_count() > 0u64
+        engine_pan(mut es.tabs[1], 1000000.0, 0.0)
+        engine_refresh(mut es, false)
+        engine_pan(mut es.tabs[1], 100.0, 0.0)
+        engine_refresh(mut es, false)
+        assert es.tabs[1].top_window is .Some(win) && win.start.value > 0u64
+        assert engine_apply_command(mut es, .Move { motion: .DocEnd, extend: false })
+        engine_sync_viewport(mut es)
+        let h = native.ViewportHost.active_handle()
+        let xy = Vec.filled<f32>(3u64, 0.0f32)
+        let rows = Vec.filled<u32>(1u64, 0u32)
+        assert native.ViewportHost.query_caret(h, 0u64, 20000u32, mut xy, mut rows) == 1
+        assert xy[1] >= 0.0f32 && xy[1].to_f64() < es.tabs[1].vp.config().height_dip()
+        es.wrap = false
+        engine_appearance(es)
+        engine_sync_viewport(mut es)
+        assert native.ViewportHost.query_caret(h, 0u64, 20000u32, mut xy, mut rows) == 1
+        assert xy[0] >= 0.0f32 && xy[0].to_f64() < es.tabs[1].vp.config().width_dip()
+    }
+}
+
+test "Alt Shift mouse drag keeps a grapheme column anchor" {
+    provide { native.ViewportHost } {
+        let s = Session {}
+        s.tabs.push(Document { text: "📝ab\nébc\nxcd" })
+        let es = engine_session_from_restored(move s)
+        assert engine_pointer(mut es, engine.Utf16Pos.new(0u64, 2u64), 5u64, 1u64, false)
+        assert engine_pointer(mut es, engine.Utf16Pos.new(1u64, 3u64), 5u64, 0u64, true)
+        assert es.tabs[0].ed.selected_text()? == "ab\nbc"
+        assert engine_pointer(mut es, engine.Utf16Pos.new(2u64, 2u64), 0u64, 0u64, true)
+        assert es.tabs[0].ed.selected_text()? == "a\nb\nc"
+        assert engine_apply_command(mut es, .InsertText { text: "!" })
+        assert es.tabs[0].ed.text() == "📝!b\né!c\nx!d"
+        assert engine_apply_command(mut es, .Undo)
+        assert !es.tabs[0].dirty
+    }
+}

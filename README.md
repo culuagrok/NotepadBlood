@@ -6,7 +6,7 @@ A portable text and code editor for **Windows x64**. Edit code with syntax highl
 
 > **Need live Markdown preview, task lists with reminders, Kanban boards or sticky notes?** Use [NotepadGo](https://github.com/culuagrok/NotepadGo). It also runs on macOS and Linux. Notepad Blood opens Markdown files as plain text.
 
-![Four cursors select the export keyword in a TypeScript file in Notepad Blood](docs/editor.png)
+![Blood rendering TypeScript with DirectWrite syntax colors and line numbers](docs/editor-engine.png)
 
 ## Get started
 
@@ -28,15 +28,11 @@ The executable is unsigned, so Windows SmartScreen may show a warning. To verify
 
 Syntax highlighting follows the file extension. Use **File → Preferences** to change the font or turn highlighting off.
 
-## Blood editor engine (opt-in)
+## Blood editor engine
 
-An experimental, portable Blood editor engine (piece-tree buffer, DirectWrite/Direct2D viewport, pre-draw syntax colors, line numbers, bracket matching, and incremental highlighting for Blood, TypeScript, JavaScript, Python, Go, Rust, JSON and SQL) is built into the same executable under 1 MiB.
+`NotepadBlood.exe` starts with Blood by default. It uses a piece-tree buffer and DirectWrite/Direct2D for text, syntax colors, line numbers and bracket matching.
 
-- Launch with `NotepadBlood.exe --engine` (or set `NOTEPAD_BLOOD_ENGINE=blood`).
-- Uses an isolated profile at `%LOCALAPPDATA%\NotepadBlood-Engine` by default so your RichEdit session stays untouched.
-- Switch back at any time with `NotepadBlood.exe --richedit` (the default). See the [migration and rollback guide](docs/guide.md#blood-editor-engine-opt-in) and [paired benchmarks](docs/benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results).
-
-![Blood editor engine rendering TypeScript with DirectWrite syntax colors and line numbers](docs/editor-engine.png)
+To use RichEdit, close the running window and launch `NotepadBlood.exe --richedit`. Both backends share the same tabs and drafts. See the [engine and profile guide](docs/guide.md#blood-editor-engine) and [paired benchmarks](docs/benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results).
 
 ## Sessions and upgrades
 

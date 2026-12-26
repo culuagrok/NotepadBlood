@@ -145,3 +145,16 @@ test "Viewport visible window, scrolling, wrapping, zoom, and line preparation" 
     assert payload.carets_u16.len() == 1u64
     assert payload.carets_u16[0u64] == 12u32
 }
+
+test "long lines window around the caret with relative UTF-16 spans" {
+    let ed = Editor.from_str(std.text.repeat("📝", 3000u64))
+    ed.set_selections(SelectionSet.single(Selection.new(11996u64, 12000u64)))?
+    let vp = Viewport.default()
+    let spans = [StyleSpan.new(11996u64, 12000u64, .Keyword)]
+    let p = vp.prepare_line(ed.buffer(), 0u64, spans, .Some(ed.selections()))?
+    assert p.rendered.end.value == 12000u64
+    assert p.rendered.len() <= MAX_RENDER_LINE_BYTES
+    assert p.base_u16 + p.carets_u16[0].to_u64() == 6000u64
+    assert p.selection_spans[0].len_u16 == 2u32
+    assert p.style_spans[0].start_u16 == p.selection_spans[0].start_u16
+}

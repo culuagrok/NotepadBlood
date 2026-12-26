@@ -346,8 +346,19 @@ static LRESULT CALLBACK tab_arrows(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, UI
     return 0;
 }
 
+static uint64_t rich_revision, rich_painted_revision, rich_paint_count, rich_scroll_paints;
+static LRESULT rich_painted_top;
 static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                    UINT_PTR id, DWORD_PTR data) {
+    if (hwnd == editor && msg == NP_OBSERVE_FRAME) {
+        switch (wp) {
+        case NP_EDIT_REVISION: return (LRESULT)rich_revision;
+        case NP_PAINT_REVISION: return (LRESULT)rich_painted_revision;
+        case NP_SCROLL_PAINT: return (LRESULT)rich_scroll_paints;
+        case NP_PAINT_COUNT: return (LRESULT)rich_paint_count;
+        }
+        return 0;
+    }
     if (hwnd != tabs && multi_message(hwnd,msg,wp,lp)) return 0;
     if (hwnd==editor && msg==WM_PAINT) {
         // The overlays below assume every pixel is freshly drawn text.
@@ -356,6 +367,11 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         syntax_paint(hwnd);
         find_paint(hwnd,colors());
         multi_paint(hwnd);
+        LRESULT top = SendMessageW(hwnd,EM_GETFIRSTVISIBLELINE,0,0);
+        if (top != rich_painted_top) ++rich_scroll_paints;
+        rich_painted_top = top;
+        rich_painted_revision = rich_revision;
+        ++rich_paint_count;
         return result;
     }
     if (msg == WM_DROPFILES) return SendMessageW(frame,msg,wp,lp);
@@ -683,6 +699,7 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if ((HWND)lp == editor && lp) {
             if (HIWORD(wp)==EN_CHANGE) find_changed();
             if (HIWORD(wp)==EN_CHANGE && !suppress_change) {
+                ++rich_revision;
                 syntax_changed(editor);
                 changed=1;
             }

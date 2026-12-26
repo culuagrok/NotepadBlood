@@ -40,6 +40,7 @@ static void forward_files(HWND previous) {
     int argc=0;
     WCHAR **args=CommandLineToArgvW(GetCommandLineW(),&argc);
     for (int i=1; args && i<argc; i++) {
+        if (!wcscmp(args[i],L"--engine") || !wcscmp(args[i],L"--richedit")) continue;
         DWORD n=GetFullPathNameW(args[i],ARRAYSIZE(chosen),chosen,NULL);
         COPYDATASTRUCT data={1,(n+1)*sizeof(WCHAR),chosen};
         DWORD_PTR accepted=0;

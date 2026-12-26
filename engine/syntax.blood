@@ -75,6 +75,7 @@ pub struct SyntaxCache {
     priv lang: Language
     priv enabled: bool
     priv revision: u64
+    priv line_count: u64 = 0u64
     priv states: Vec<LexState> // incoming state for line i (states[0] == .Normal)
     priv dirty_from: u64       // earliest line whose outgoing state may differ
     priv min_rescan_end: u64   // must scan at least through this line before early-converging
@@ -164,6 +165,13 @@ pub fn SyntaxCache.advance_budget(mut sc: SyntaxCache, b: Buffer, target_line: u
     if sc.states.is_empty() {
         sc.states.push(.Normal)
         sc.dirty_from = 0u64
+    }
+    // A newline insertion/deletion shifts the suffix to different line numbers.
+    // Only incoming states through the first changed line can still be reused.
+    if sc.line_count != total_lines {
+        let keep = sc.dirty_from + 1u64
+        if sc.states.len() > keep { sc.states.truncate(keep) }
+        sc.line_count = total_lines
     }
     if sc.states.len() > total_lines {
         sc.states.truncate(total_lines)

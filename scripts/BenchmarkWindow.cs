@@ -26,6 +26,10 @@ public static class BenchmarkWindow {
         var start = new ProcessStartInfo(exe) {
             UseShellExecute = false, WorkingDirectory = dir
         };
+        start.Environment.Remove("NOTEPAD_BLOOD_PROFILE");
+        // This historical edit probe targets RichEdit in both builds.
+        if (editProbe) start.Environment["NOTEPAD_BLOOD_ENGINE"] = "richedit";
+        else start.Environment.Remove("NOTEPAD_BLOOD_ENGINE");
         start.Environment["APPDATA"] = dir;
         start.Environment["LOCALAPPDATA"] = dir;
         if (file.Length != 0) start.ArgumentList.Add(file);

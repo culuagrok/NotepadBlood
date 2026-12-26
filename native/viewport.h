@@ -78,6 +78,11 @@ typedef struct NpRectF {
 
 typedef struct NpViewport NpViewport;
 
+// Synchronous benchmark observations on the editor HWND. Values change only
+// after a frame was prepared or a successful WM_PAINT has completed.
+#define NP_OBSERVE_FRAME (WM_APP + 0x231)
+enum { NP_EDIT_REVISION, NP_PAINT_REVISION, NP_SCROLL_PAINT, NP_PAINT_COUNT };
+
 // Lifecycle
 NpViewport *np_vp_create(int software_only);
 void np_vp_destroy(NpViewport *vp);
@@ -138,7 +143,8 @@ enum NpInputKind {
     NP_IN_IME_START      = 18,
     NP_IN_IME_UPDATE     = 19,
     NP_IN_IME_COMMIT     = 20,
-    NP_IN_IME_CANCEL     = 21
+    NP_IN_IME_CANCEL     = 21,
+    NP_IN_SET_VALUE      = 22
 };
 
 enum NpMotionKind {
@@ -172,6 +178,8 @@ typedef struct NpInputEvent {
     uint32_t cursor_u16;
     uint32_t text_len;
     wchar_t text[256];
+    // Borrowed until the next poll/clear or until the callback returns.
+    const wchar_t *extended_text;
 } NpInputEvent;
 
 typedef void (*NpInputCallback)(void *user, const NpInputEvent *ev);

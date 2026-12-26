@@ -28,7 +28,7 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First, [switch]$Crash, [sw
     $options = @{
         FilePath = $exe
         WorkingDirectory = $folder
-        Environment = @{ LOCALAPPDATA = $folder }
+        Environment = @{ LOCALAPPDATA = $folder; NOTEPAD_BLOOD_PROFILE = $null; NOTEPAD_BLOOD_ENGINE = 'richedit' }
         WindowStyle = 'Hidden'
         PassThru = $true
     }
@@ -44,7 +44,7 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First, [switch]$Crash, [sw
         if (!$process.MainWindowHandle -or !$process.MainWindowTitle.EndsWith('Notepad Blood')) { throw 'Editor did not initialize.' }
         if ($Forward) {
             [IO.File]::WriteAllText("$folder\sample.ts", "const value = 42;")
-            $options.ArgumentList = 'sample.ts'
+            $options.ArgumentList = '--richedit sample.ts'
             $sender = Start-Process @options
             try {
                 if (!$sender.WaitForExit(8000) -or $sender.ExitCode) { throw 'Second launch did not forward its file.' }

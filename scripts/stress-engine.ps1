@@ -103,7 +103,7 @@ try {
     $sess = Get-Content -Raw (Join-Path $dirTabs 'NotepadBlood-Engine\session.json') | ConvertFrom-Json
     if (@($sess.tabs).Count -ne 20) { throw "Expected 20 tabs in session, got $(@($sess.tabs).Count)" }
     $rows += [pscustomobject]@{
-        workload = '20-tabs-mixed-script'; ready_ms = [math]::Round($ready20, 1); first_paint_ms = [math]::Round($ready20, 1)
+        workload = '20-tabs-mixed-script'; ready_ms = [math]::Round($ready20, 1); first_paint_ms = $null
         working_mib = [math]::Round($ws20, 1); peak_working_mib = [math]::Round($peak20, 1)
         close_ms = [math]::Round($close20, 1); key_p95_ms = 0; scroll_fps = 0
     }

@@ -49,7 +49,7 @@ function New-VersionResource([version]$Version) {
     $values = [ordered]@{
         CompanyName='culuagrok'; FileDescription='Notepad Blood'; FileVersion="$Version"; InternalName='NotepadBlood'
         LegalCopyright='Copyright (c) 2026 culuagrok. MIT License.'; OriginalFilename='NotepadBlood.exe'
-        ProductName='Notepad Blood'; ProductVersion="$Version"
+        ProductName='Notepad Blood'; ProductVersion="$Version-beta"
     }
     $strings = foreach ($name in $values.Keys) {
         , (New-VersionNode $name ([Text.Encoding]::Unicode.GetBytes($values[$name]+[char]0)) 1 @())

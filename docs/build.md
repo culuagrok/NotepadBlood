@@ -26,13 +26,13 @@ PowerShell 7.4 or later can run the native control tests, isolated smoke tests f
 .\scripts\verify-release.ps1
 ~~~
 
-The smoke tests create disposable profiles inside `build`. Add `-Capture` to `smoke.ps1` to save the editor window to `build/smoke.png`. Run `blood bench engine` for piece-tree microbenchmarks, `.\scripts\benchmark-engine.ps1` for paired RichEdit vs Blood-engine runs, and `.\scripts\stress-engine.ps1` for 500 MiB / minified / 20-tab stress checks. Keep live session files out of logs.
+The smoke tests create disposable profiles inside `build`. The clipboard adapter test uses Win32 global memory and a process-local clipboard fixture so it can simulate contention without changing the interactive clipboard. Set `NP_TEST_SYSTEM_CLIPBOARD=1` only when testing on a disposable desktop where the test may overwrite the system clipboard. Add `-Capture` to `smoke.ps1` to save the editor window to `build/smoke.png`. Run `blood bench engine` for piece-tree microbenchmarks, `.\scripts\benchmark-engine.ps1` for paired RichEdit vs Blood-engine runs, and `.\scripts\stress-engine.ps1` for 500 MiB / minified / 20-tab stress checks. Keep live session files out of logs.
 
 ## Code map
 
 - `workspace.blood` groups the portable `engine/` library, the `native/` FFI host package, and the `app/` package.
 - `engine/` holds the platform-independent Blood editor engine library (`caps: []`, no Win32 or filesystem dependencies): piece tree, line index, cursor/graphemes, selections, transactions/history, streaming search, incremental syntax highlighters, code editing, and viewport state.
-- `app/main.blood`, `app/events.blood` and `app/engine_host.blood` handle startup, backend selection (`--engine` / `--richedit`), saving and command dispatch.
+- `app/main.blood`, `app/events.blood` and `app/engine_host.blood` handle startup, backend selection (Blood by default, `--richedit` for fallback), saving and command dispatch.
 - `app/document.blood` and `app/legacy.blood` preserve encoding and line endings with SIMD-guided normalization.
 - `app/session.blood` handles recovery. `app/import.blood` reads NotepadGo backups.
 - `native/windows.c` hosts Win32 chrome, menus, dialogs and RichEdit. `native/viewport.cpp` implements the DirectWrite/Direct2D viewport, IMM32 IME, clipboard and UI Automation provider.

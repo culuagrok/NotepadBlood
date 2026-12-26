@@ -1,6 +1,6 @@
 # Building the editor engine in Blood
 
-**Status — Phases 0–10 complete on `engine/blood-core` (opt-in `--engine`; RichEdit remains the default pending promotion).** The [current editor](guide.md) defaults to RichEdit while the new Blood engine is available via `--engine` / `NOTEPAD_BLOOD_ENGINE=blood` in the same under-1 MiB executable. See [paired Phase 9 benchmarks](benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results).
+**Status — Phases 0–10 complete.** The [editor](guide.md) uses Blood by default and includes a RichEdit fallback via `--richedit`. See the [paired Phase 9 benchmarks](benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results).
 
 ## Why build an engine?
 
@@ -127,5 +127,5 @@ Keep the [existing benchmark method](benchmark-method.md) for direct comparisons
 
 - Run `blood check` and `blood test` after edits. Use `blood bench` for buffer operations and `blood profile` to locate allocations and copies. Follow the [Windows build guide](build.md) for native tests and smoke checks.
 - Exercise 1, 10, 100 and 500 MiB inputs, minified single-line files, mixed scripts, many tabs and repeated edits. Keep generated fixtures outside Blood source discovery.
-- Keep v0.2.x available for maintenance. Offer an opt-in v0.3.0 alpha for the prototype and a beta once editing and recovery work end to end. Switch the default in v0.3.0 only after release checks pass. If a blocker remains, keep RichEdit as the default.
+- The v0.3.0 beta starts with Blood. Verify the default viewport, the RichEdit fallback and draft recovery in both directions on the packaged build.
 - Consider folding, indentation guides, a minimap, symbol navigation, completion and optional language-server integration for v0.4.x and later. Reserve v1.0 for a stable editor with documented performance and recovery behavior.

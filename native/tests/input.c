@@ -1,7 +1,7 @@
 // Native Phase 4 input verification:
 // keyboard navigation, WM_CHAR Vietnamese & surrogate-pair assembly, WM_UNICHAR,
 // mouse click/drag/double-click/triple-click hit testing, IME lifecycle & underline rendering,
-// Win32 Unicode clipboard round trip, and Windows UI Automation screen-reader access.
+// Windows UI Automation screen-reader access.
 #define UNICODE
 #define _UNICODE
 #define WIN32_LEAN_AND_MEAN
@@ -174,6 +174,19 @@ static void verify_uia_screen_reader_access(NpViewport *vp, HWND hwnd) {
     SysFreeString(got_val);
     BOOL ro = TRUE;
     assert(SUCCEEDED(vp_pat->lpVtbl->get_IsReadOnly(vp_pat, &ro)) && !ro);
+    np_vp_clear_input(vp);
+    wchar_t val[301];
+    wmemset(val, L'z', 300);
+    val[254] = 0xD83D;
+    val[255] = 0xDCDD;
+    val[300] = 0;
+    assert(SUCCEEDED(vp_pat->lpVtbl->SetValue(vp_pat, val)));
+    NpInputEvent ev;
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_SET_VALUE);
+    assert(ev.text_len == 300 && ev.extended_text && !wmemcmp(ev.extended_text, val, 300));
+    assert(SUCCEEDED(vp_pat->lpVtbl->SetValue(vp_pat, L"")));
+    assert(np_vp_poll_input(vp, &ev) && ev.kind == NP_IN_SET_VALUE && ev.text_len == 0);
+    assert(!np_vp_has_input(vp));
     vp_pat->lpVtbl->Release(vp_pat);
     val_unk->lpVtbl->Release(val_unk);
 
@@ -217,6 +230,13 @@ static void verify_uia_screen_reader_access(NpViewport *vp, HWND hwnd) {
     assert(SUCCEEDED(sel_range->lpVtbl->GetBoundingRectangles(sel_range, &rects)) && rects);
     SafeArrayDestroy(rects);
 
+    // A previously acquired range must not retain text after switching to a
+    // document whose full UIA snapshot is unavailable.
+    np_vp_set_accessible_state(vp, L"Large.txt", NULL, 0, 0, 0, 1);
+    BSTR cleared = NULL;
+    assert(SUCCEEDED(sel_range->lpVtbl->GetText(sel_range, -1, &cleared)));
+    assert(SysStringLen(cleared) == 0);
+    SysFreeString(cleared);
     sel_range->lpVtbl->Release(sel_range);
     sel_unk->lpVtbl->Release(sel_unk);
     SafeArrayDestroy(sel_sa);
@@ -251,12 +271,13 @@ int main(void) {
     verify_keyboard_and_unicode_char_input(vp, child);
     verify_mouse_clicks_and_drag(vp, child);
     verify_ime_lifecycle_and_underline(vp, child);
-    verify_clipboard_unicode(child);
+    // Explicit opt-in only. This smoke check replaces the system clipboard.
+    if (GetEnvironmentVariableW(L"NP_TEST_SYSTEM_CLIPBOARD", NULL, 0)) verify_clipboard_unicode(child);
     verify_uia_screen_reader_access(vp, child);
 
     np_vp_destroy(vp);
     DestroyWindow(parent);
     CoUninitialize();
-    puts("Phase 4 input, Vietnamese/surrogate WM_CHAR, mouse, IME, clipboard and UIA accessibility passed");
+    puts("Phase 4 input, Vietnamese/surrogate WM_CHAR, mouse, IME and UIA accessibility passed");
     return 0;
 }

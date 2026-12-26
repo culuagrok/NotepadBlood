@@ -1,0 +1,18 @@
+{
+  "date": "2026-12-26T19:28:17.5573165+07:00",
+  "rounds": 0,
+  "os": "Microsoft Windows NT 10.0.26100.0",
+  "cpu": "AMD Ryzen 7 4800H with Radeon Graphics",
+  "logical_cpus": 16,
+  "exe": {
+    "size": 1021440,
+    "sha256": "8C4D032F404ED4F4BF60738FFFD5D165B9C260E5C3D5A478326B46AC2FE84071"
+  },
+  "files": {
+    "1MiB": {
+      "size": 1048576,
+      "sha256": "C91A99D797CAFAD66B89817B4A62E7DD7AB4D170879DBE0AEBC0D196F40292C7"
+    }
+  },
+  "probe": true
+}

@@ -43,7 +43,7 @@ One window holds all tabs. Launching the app with more file paths opens those fi
 
 ## Syntax highlighting
 
-**File → Preferences** sets the font, size and syntax highlighting. Highlighting follows the file extension, including Blood, C, Python, Go, JavaScript, TypeScript, JSON and SQL. It reads the visible area with a short lookback, so long multiline constructs can lose context. Colors do not change the file or undo history. **View → Theme** follows Windows by default and also offers Light and Dark.
+**File → Preferences** sets the font, size and syntax highlighting. Blood tracks multiline syntax across lines using the file extension. The RichEdit fallback also supports C and uses a short lookback, so long multiline constructs can lose context. Colors do not change the file or undo history. **View → Theme** follows Windows by default and also offers Light and Dark.
 
 ## Search and multiple cursors
 
@@ -57,15 +57,26 @@ Counts stop at 100,000 matches and then show a plus sign.
 
 Alt+click adds or removes carets. Alt+Shift+drag makes a column. Type, delete, cut, copy or paste across the selections. A paste with one line per selection distributes the lines. Press Esc to return to one caret. Undo reverts a combined edit in one step.
 
-## Blood editor engine (opt-in)
+## Blood editor engine
 
-The single `NotepadBlood.exe` binary includes both the default RichEdit backend and the new Blood editor engine (`engine/` + DirectWrite/Direct2D viewport).
+Launch `NotepadBlood.exe` normally to use Blood. For the RichEdit fallback, close the running window and launch `NotepadBlood.exe --richedit`. If the app is already running, another launch forwards files to that window.
 
-- **Enable**: start with `NotepadBlood.exe --engine` or set `NOTEPAD_BLOOD_ENGINE=blood`.
-- **Fallback / rollback**: omit `--engine`, pass `--richedit`, or clear `NOTEPAD_BLOOD_ENGINE`.
-- **Profile isolation**: the Blood engine stores its checkpoint in `%LOCALAPPDATA%\NotepadBlood-Engine\session.json` (override with `NOTEPAD_BLOOD_PROFILE`). Both backends read and write the exact same `session.json` schema, so copying `session.json` between `%LOCALAPPDATA%\NotepadBlood` and `%LOCALAPPDATA%\NotepadBlood-Engine` migrates or rolls back open tabs and unsaved drafts losslessly.
-- **What is new in `--engine`**:
+Set `NOTEPAD_BLOOD_ENGINE=richedit` to prefer RichEdit or `NOTEPAD_BLOOD_ENGINE=blood` to prefer Blood. The flags `--engine` and `--richedit` override the environment.
+
+Both backends use `%LOCALAPPDATA%\NotepadBlood\session.json`, so upgrading from RichEdit preserves tabs and drafts. To reopen the isolated profile from an earlier engine preview, close the app and run these commands in PowerShell. They select the preview folder for this shell and leave the standard session untouched.
+
+~~~powershell
+$env:NOTEPAD_BLOOD_PROFILE = Join-Path $env:LOCALAPPDATA 'NotepadBlood-Engine'
+.\NotepadBlood.exe
+~~~
+
+Close the app and clear the override with `$env:NOTEPAD_BLOOD_PROFILE = $null` to return to the standard session.
+
+### Blood features and limits
+
   - Piece-tree text buffer (opens 100 MiB files in ~267 ms and 500 MiB files in ~1.5 s with local edits under 1 µs).
   - Pre-draw DirectWrite syntax brushes (crisp ClearType colors without post-paint recoloring) with incremental line-state caching across multiline comments and strings for Blood, TypeScript, JavaScript, Python, Go, Rust, JSON and SQL.
   - Line-number gutter, current-line highlight, matching bracket boxes, auto-indent, block indent/outdent (`Tab` / `Shift+Tab`), multi-cursor editing, and streaming literal search/replace with single-step undo of Replace All.
-  - Full IMM32 input method composition (Vietnamese, CJK), grapheme-aware emoji deletion, and Windows UI Automation screen-reader support.
+  - IMM32 input method composition (Vietnamese, CJK) and grapheme-aware emoji deletion. Saves and recovery checkpoints include only committed text.
+  - Windows UI Automation exposes full text and selection for documents up to 256 KiB of UTF-8. Larger documents expose the current title and an empty, read-only text snapshot.
+  - Long lines render in windows of about 8 KiB. Keyboard navigation and search move the window to the caret. Syntax colors are limited to the first 16 KiB and at most 256 spans per rendered window.

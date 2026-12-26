@@ -402,7 +402,25 @@ static void verify_gutter_current_line_brackets_and_wrapped_carets(void) {
     np_vp_destroy(vp);
 }
 
+static void verify_evicted_layout_reapplies_colors(void) {
+    NpViewport *vp = np_vp_create(1);
+    assert(vp);
+    np_vp_set_style(vp, L"Consolas", 12.0f, 100, 96, 1, 0);
+    np_vp_set_viewport_size(vp, 180, 60);
+    NpStyleSpan span = { 0, 5, NP_STYLE_KEYWORD };
+    NpLineInput line = { 0, L"const", 5, &span, 1, NULL, 0, -1 };
+    uint32_t before[180*60], after[180*60];
+    for (int i = 0; i <= 256; ++i) {
+        line.line_index = i;
+        assert(np_vp_set_lines(vp, 1, &line, 1));
+        if (i == 0 || i == 256) assert(np_vp_render_to_dib(vp, i == 0 ? before : after, 180, 60));
+    }
+    assert(!memcmp(before, after, sizeof(before)));
+    np_vp_destroy(vp);
+}
+
 int main(void) {
+    verify_evicted_layout_reapplies_colors();
     verify_themes_colors_and_dpi();
     verify_empty_lines_and_auto_rewrap();
     verify_wrap_zoom_scroll_and_cache();

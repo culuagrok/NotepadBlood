@@ -1,20 +1,27 @@
 # Release notes
 
-## Unreleased (0.3.0-beta — `engine/blood-core`)
+## Unreleased (0.3.0-beta)
 
-Adds the portable Blood editor engine and DirectWrite/Direct2D Windows viewport behind an opt-in `--engine` flag (`NOTEPAD_BLOOD_ENGINE=blood`). RichEdit remains the default backend while the new engine completes field testing.
+Blood is now the default editor, with a DirectWrite/Direct2D viewport. Launch `NotepadBlood.exe --richedit` to use the fallback.
 
-- **Single portable executable under 1 MiB** (`979.5 KiB`, `0` bundled DLLs): ZIP layout remains `NotepadBlood.exe` + `LICENSE` with matching `SHA256SUMS`.
+- **Single portable executable under 1 MiB** (`0` bundled DLLs): ZIP layout remains `NotepadBlood.exe` + `LICENSE` with matching `SHA256SUMS`.
 - **Piece-tree buffer & editing engine (`engine/`, zero platform dependencies)**: AVL piece tree with SIMD line-break indexing, O(1) dead-chunk reclamation, UAX #29 grapheme navigation, atomic multi-cursor transactions, memory-bounded undo/redo, streaming 64 KiB-window literal search/replace, and incremental line-state highlighting for Blood, TypeScript, JavaScript, Python, Go, Rust, JSON and SQL.
 - **DirectWrite / Direct2D viewport (`native/viewport.cpp`)**: pre-draw syntax brushes with crisp ClearType text in Light and Dark themes across 96–192 DPI, line-number gutter, current-line highlight, bracket boxes, match highlights, IMM32 IME composition, and Windows UI Automation (`IRawElementProviderSimple`, `IValueProvider`, `ITextProvider`, `ITextRangeProvider`).
 - **Measured performance vs RichEdit** (see [Phase 9 paired benchmarks](docs/benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results)):
   - 1 MiB startup: **78.6 ms** (vs 380.0 ms, 4.8× faster); 10 MiB: **88.9 ms** (vs 2.85 s, 32×); 100 MiB: **267.1 ms** (vs 30.91 s, 116×, 139.4 vs 338.2 MiB working set); 500 MiB: **1.49 s**.
-  - 1 MiB TypeScript editing: character handling p95 **0.96 ms** (vs 4.93 ms), input-to-paint p95 **4.66 ms** (vs 31.27 ms), recovery pause **4.00 ms** (vs 12.17 ms), idle CPU **0 ms**, scrolling **363 FPS**.
-  - Known trade-off: blank working set is **30.4 MiB** (vs 19.1 MiB for RichEdit) due to Direct2D/DirectWrite/DXGI initialization; RichEdit stays default until promoted.
+  - Typing and scrolling probes now wait for a changed document revision or scroll position and a completed paint. See the updated measurements in the benchmark report.
+  - Known trade-off: blank working set is **30.4 MiB** (vs 19.1 MiB for RichEdit) due to Direct2D/DirectWrite/DXGI initialization.
 
-### Trying `--engine` and rolling back
+### Editor fixes
 
-Run `NotepadBlood.exe --engine` (or set `NOTEPAD_BLOOD_ENGINE=blood`). Drafts save to an isolated profile at `%LOCALAPPDATA%\NotepadBlood-Engine\session.json` using the exact same schema as `%LOCALAPPDATA%\NotepadBlood\session.json`. To roll back to RichEdit, launch `NotepadBlood.exe` normally (or with `--richedit`); copy `session.json` between the two profile folders if you want to carry unsaved drafts across.
+- Saving and recovery preserve selected text during IME composition. Failed clipboard operations leave the selection intact. Undo restores the saved state while keeping recovered drafts and pending file format changes dirty.
+- Navigation reveals the caret across wrapped rows and long lines. Alt+Shift+drag selects grapheme columns. Whole-word replacement respects combining marks. Find Next and Previous use bounded memory.
+- Syntax highlighting discards shifted line states after newline edits and reapplies colors after layout eviction.
+- UI Automation handles long and empty replacements and clears the shared snapshot when switching to a large file. Release and smoke tests isolate custom profiles.
+
+### Switching backends
+
+Close the running window before switching. Both backends share the standard `%LOCALAPPDATA%\NotepadBlood\session.json` and preserve drafts when switching. Earlier preview profiles remain separate. See [engine and profile settings](docs/guide.md#blood-editor-engine).
 
 ## 0.2.0
 

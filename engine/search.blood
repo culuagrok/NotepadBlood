@@ -48,7 +48,8 @@ priv fn is_word_scalar_before(b: Buffer, offset: u64) -> bool {
 
 /// True when `[start, end)` sits on Unicode word boundaries on both ends.
 pub fn is_whole_word_match(b: Buffer, start: u64, end: u64) -> bool {
-    !is_word_scalar_before(b, start) && !is_word_scalar_at(b, end)
+    is_grapheme_boundary(b, start) && is_grapheme_boundary(b, end) &&
+        !is_word_scalar_before(b, start) && !is_word_scalar_at(b, end)
 }
 
 priv fn ascii_lower_byte(c: u8) -> u8 {
@@ -99,16 +100,26 @@ priv fn is_all_ascii(s: str) -> bool {
     std.bytes.find_non_ascii(raw, 0u64, raw.len()) == raw.len()
 }
 
+@derive(Copy)
+priv enum SearchMode { All, First, Last, Count { selected: SearchMatch } }
+
+priv struct ScanResult {
+    hits: Vec<SearchMatch> = []
+    count: u64 = 0u64
+    current: u64 = 0u64
+}
+
 /// Find all non-overlapping literal matches in `[range_start, range_end)` by streaming
 /// overlapping 64 KiB windows across piece boundaries (never materializing huge documents).
-pub fn find_all_in_range(
+priv fn scan_matches(
+    mode: SearchMode,
     b: Buffer,
     range_start: u64,
     range_end: u64,
     needle: str,
     opts: SearchOptions,
-) -> Vec<SearchMatch> fails { BufferError } {
-    let out = Vec.new<SearchMatch>()
+) -> ScanResult fails { BufferError } {
+    let out = ScanResult {}
     let total = b.byte_len()
     if range_start > range_end || range_end > total {
         fail BufferError.InvalidRange { start: range_start, end: range_end, len: total }
@@ -165,7 +176,16 @@ pub fn find_all_in_range(
                 let abs_start = cursor + i
                 let abs_end = cursor + end_rel
                 if !opts.whole_word || is_whole_word_match(b, abs_start, abs_end) {
-                    out.push(SearchMatch { start: abs_start, end: abs_end })
+                    let hit = SearchMatch { start: abs_start, end: abs_end }
+                    if mode is .Count { selected } {
+                        out.count += 1u64
+                        if out.count > 100000u64 { return out }
+                        if selected == hit { out.current = out.count }
+                    } else {
+                        if mode is .Last && !out.hits.is_empty() { out.hits[0u64] = hit }
+                        else { out.hits.push(hit) }
+                        if mode is .First { return out }
+                    }
                     i = end_rel
                     if win_end < range_end && i >= scan_limit {
                         next_cursor = cursor + i
@@ -200,6 +220,18 @@ pub fn find_all_in_range(
     out
 }
 
+/// Return the displayed count and 1-based selected match without storing hit ranges.
+/// A count of 100001 indicates that the display limit was exceeded.
+pub fn search_counts(b: Buffer, needle: str, opts: SearchOptions, sel: Selection) -> (u64, u64) fails { BufferError } {
+    let selected = SearchMatch { start: sel.start(), end: sel.end() }
+    let result = scan_matches(.Count { selected: selected }, b, 0u64, b.byte_len(), needle, opts)?
+    (result.count, result.current)
+}
+
+pub fn find_all_in_range(b: Buffer, range_start: u64, range_end: u64, needle: str, opts: SearchOptions) -> Vec<SearchMatch> fails { BufferError } {
+    scan_matches(.All, b, range_start, range_end, needle, opts)?.hits
+}
+
 /// Find all non-overlapping literal matches in the entire buffer.
 pub fn find_all(b: Buffer, needle: str, opts: SearchOptions) -> Vec<SearchMatch> fails { BufferError } {
     find_all_in_range(b, 0u64, b.byte_len(), needle, opts)?
@@ -216,12 +248,12 @@ pub fn find_next_match(b: Buffer, needle: str, from_offset: u64, opts: SearchOpt
     let total = b.byte_len()
     let clamped = if from_offset > total { total } else { from_offset }
     let start = snap_to_grapheme_boundary(b, clamped)
-    let after = find_all_in_range(b, start, total, needle, opts)?
+    let after = scan_matches(.First, b, start, total, needle, opts)?.hits
     if !after.is_empty() {
         return .Some(after[0u64])
     }
     if opts.wrap_around && start > 0u64 {
-        let before = find_all_in_range(b, 0u64, total, needle, opts)?
+        let before = scan_matches(.First, b, 0u64, total, needle, opts)?.hits
         if !before.is_empty() {
             return .Some(before[0u64])
         }
@@ -233,17 +265,12 @@ pub fn find_next_match(b: Buffer, needle: str, from_offset: u64, opts: SearchOpt
 pub fn find_prev_match(b: Buffer, needle: str, before_offset: u64, opts: SearchOptions) -> Option<SearchMatch> fails { BufferError } {
     let total = b.byte_len()
     let clamped = if before_offset > total { total } else { before_offset }
-    let all = find_all_in_range(b, 0u64, total, needle, opts)?
-    if all.is_empty() { return .None }
-    let i = all.len()
-    while i > 0u64 {
-        i -= 1u64
-        if all[i].end <= clamped {
-            return .Some(all[i])
-        }
-    }
-    if opts.wrap_around {
-        return .Some(all[all.len() - 1u64])
+    let stop = floor_boundary_in_buffer(b, clamped)
+    let before = scan_matches(.Last, b, 0u64, stop, needle, opts)?.hits
+    if !before.is_empty() { return .Some(before[0u64]) }
+    if opts.wrap_around && stop < total {
+        let all = scan_matches(.Last, b, 0u64, total, needle, opts)?.hits
+        if !all.is_empty() { return .Some(all[0u64]) }
     }
     .None
 }

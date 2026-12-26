@@ -1,8 +1,8 @@
 ﻿#requires -Version 7.4
 # Phase 5 cross-backend smoke test:
-# 1. Runs NotepadBlood.exe in Blood-engine mode (--engine), edits/saves Unicode LF, creates an unsaved draft,
+# 1. Runs NotepadBlood.exe with the default Blood engine, edits/saves Unicode LF, creates an unsaved draft,
 #    switches to Dark theme, waits for the 3s timed checkpoint, and force-kills the process.
-# 2. Reopens the exact recovered profile with the default RichEdit fallback build and verifies identical recovery.
+# 2. Reopens the exact recovered profile with the explicit RichEdit fallback and verifies identical recovery.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'build\NotepadBlood.exe'
@@ -24,11 +24,8 @@ public static class SmokeWindow {
 "@
 }
 function Invoke-Backend([int[]]$Commands, [string]$ArgList, [switch]$UseEngine, [switch]$Crash) {
-    $envMap = @{ LOCALAPPDATA = $folder }
-    if ($UseEngine) {
-        $envMap['NOTEPAD_BLOOD_ENGINE'] = 'blood'
-        $envMap['NOTEPAD_BLOOD_PROFILE'] = $profileDir
-    }
+    $envMap = @{ LOCALAPPDATA = $folder; NOTEPAD_BLOOD_PROFILE = $null; NOTEPAD_BLOOD_ENGINE = $null }
+    if (!$UseEngine) { $ArgList = "--richedit $ArgList" }
     $options = @{
         FilePath = $exe
         WorkingDirectory = $folder
@@ -77,7 +74,7 @@ $first = Invoke-Backend -UseEngine -Crash -ArgList '"Hội An.md"' -Commands 61,
 if ([IO.File]::ReadAllText($file) -cne "# engine smoke test 📝`n") { throw 'Engine Unicode LF save failed.' }
 if ($first.tabs.Count -ne 2 -or !$first.tabs[1].dirty -or !$first.tabs[1].text) { throw 'Engine draft checkpoint failed.' }
 
-# Step 2: Reopen recovered session in the default RichEdit fallback build!
+# Step 2: Reopen recovered session in the explicit RichEdit fallback!
 $second = Invoke-Backend -Commands 8,10
 if ($second.active -ne 0 -or $second.theme -ne 1 -or $second.tabs[1].text -cne $first.tabs[1].text) {
     throw 'Fallback RichEdit build did not recover Blood-engine draft cleanly.'

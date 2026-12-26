@@ -48,6 +48,7 @@ try {
     if ($pkg -notmatch 'version:\s*"(\d+\.\d+\.\d+)"') { throw 'No version in app/package.blood' }
     $expectedVer = $Matches[1]
     $actualVer = (Get-Item $exe).VersionInfo.FileVersion
+    if ((Get-Item $exe).VersionInfo.ProductVersion -ne "$expectedVer-beta") { throw 'Expected beta product version' }
     if ($actualVer -ne $expectedVer) { throw "Version mismatch: EXE=$actualVer, package=$expectedVer" }
 
     if (!('ReleaseWin' -as [type])) {
@@ -58,16 +59,20 @@ public static class ReleaseWin {
     [DllImport("user32", SetLastError=true)] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32", SetLastError=true)] public static extern bool PrintWindow(IntPtr hwnd, IntPtr dc, uint flags);
     [DllImport("user32", SetLastError=true)] public static extern bool GetWindowRect(IntPtr hwnd, [Out] int[] rect);
-    [DllImport("user32", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, string n);
+    [DllImport("user32", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindowEx(IntPtr p, IntPtr a, string c, IntPtr n);
     [DllImport("user32")] public static extern IntPtr SendMessageTimeoutW(IntPtr h, uint m, IntPtr w, IntPtr l, uint f, uint t, out IntPtr r);
 }
 "@
     }
 
-    function Run-Extracted([string[]]$ArgList, [int[]]$Commands, [switch]$Capture) {
+    function Run-Extracted([string[]]$ArgList, [int[]]$Commands, [switch]$Capture,
+                           [string]$ExpectedControl = 'NotepadBlood.Viewport', [string]$BackendEnv) {
         $psi = [Diagnostics.ProcessStartInfo]::new($exe)
         $psi.UseShellExecute = $false
         $psi.WorkingDirectory = $work
+        $psi.Environment.Remove('NOTEPAD_BLOOD_PROFILE') | Out-Null
+        $psi.Environment.Remove('NOTEPAD_BLOOD_ENGINE') | Out-Null
+        if ($BackendEnv) { $psi.Environment['NOTEPAD_BLOOD_ENGINE'] = $BackendEnv }
         $psi.Environment['APPDATA'] = $profile
         $psi.Environment['LOCALAPPDATA'] = $profile
         foreach ($a in $ArgList) { $psi.ArgumentList.Add($a) }
@@ -80,6 +85,8 @@ public static class ReleaseWin {
                 if ($proc.MainWindowHandle -ne 0 -and $proc.MainWindowTitle.EndsWith('Notepad Blood')) { break }
             }
             if ($proc.MainWindowHandle -eq 0) { throw 'Window failed to appear' }
+            $control = [ReleaseWin]::FindWindowEx($proc.MainWindowHandle, [IntPtr]::Zero, $ExpectedControl, [IntPtr]::Zero)
+            if ($control -eq [IntPtr]::Zero) { throw "Expected editor control $ExpectedControl" }
             foreach ($cmd in $Commands) {
                 [ReleaseWin]::PostMessage($proc.MainWindowHandle, 0x111, [IntPtr]$cmd, [IntPtr]::Zero) | Out-Null
                 Start-Sleep -Milliseconds 180
@@ -130,38 +137,36 @@ public static class ReleaseWin {
     [IO.File]::WriteAllText($sample, $tsSource, [Text.UTF8Encoding]::new($false))
 
     if ($CaptureScreenshot) {
-        # Open in Dark theme with multi-cursor on 'export' (select word via Alt+F3 after moving to line 2)
-        Run-Extracted -ArgList @('--engine', $sample) -Commands @(21) -Capture
+        # Capture the default editor in Dark theme.
+        Run-Extracted -ArgList @($sample) -Commands @(21) -Capture
     }
 
-    # Create a clean engine session with file tab + dirty untitled draft
-    Remove-Item -Recurse -Force -ErrorAction SilentlyContinue (Join-Path $profile 'NotepadBlood-Engine')
-    Run-Extracted -ArgList @('--engine', $sample) -Commands @(1, 77)
-    $engSessPath = Join-Path $profile 'NotepadBlood-Engine\session.json'
-    $engSess = Get-Content -Raw $engSessPath | ConvertFrom-Json
+    # No switches or environment overrides. Check the actual window class
+    # as well as the shared session path, since both backends use this schema.
+    Run-Extracted -ArgList @($sample) -Commands @(1, 77)
+    $sessionPath = Join-Path $profile 'NotepadBlood\session.json'
+    $engSess = Get-Content -Raw $sessionPath | ConvertFrom-Json
     if (@($engSess.tabs).Count -ne 2 -or !$engSess.tabs[1].dirty -or !$engSess.tabs[1].text) {
-        throw 'Clean-profile Blood engine session check failed.'
+        throw 'Clean-profile default engine session check failed.'
     }
 
-    # 3. Rollback rehearsal: copy Blood engine session.json into RichEdit profile and reopen with --richedit
-    $richDir = Join-Path $profile 'NotepadBlood'
-    New-Item -ItemType Directory -Path $richDir -Force | Out-Null
-    Copy-Item -LiteralPath $engSessPath -Destination (Join-Path $richDir 'session.json') -Force
-    Run-Extracted -ArgList @('--richedit') -Commands @(77)
-    $richSess = Get-Content -Raw (Join-Path $richDir 'session.json') | ConvertFrom-Json
-    if (@($richSess.tabs).Count -ne 2 -or !$richSess.tabs[1].dirty -or !$richSess.tabs[1].text.StartsWith($engSess.tabs[1].text)) {
-        throw 'Rollback to RichEdit did not preserve Blood engine draft.'
+    # Reopen the draft with the fallback, then launch with no arguments.
+    Run-Extracted -ArgList @('--richedit') -BackendEnv blood -ExpectedControl 'RICHEDIT50W' -Commands @(77)
+    $richSess = Get-Content -Raw $sessionPath | ConvertFrom-Json
+    if (@($richSess.tabs).Count -ne 2 -or !$richSess.tabs[1].dirty -or
+        $richSess.tabs[1].text.Length -le $engSess.tabs[1].text.Length -or
+        !$richSess.tabs[1].text.Contains($engSess.tabs[1].text)) {
+        throw 'RichEdit did not preserve and edit the Blood draft.'
     }
-
-    # 4. Forward migration back to Blood engine: reopen RichEdit session in --engine
-    Copy-Item -LiteralPath (Join-Path $richDir 'session.json') -Destination $engSessPath -Force
-    Run-Extracted -ArgList @('--engine') -Commands @()
-    $roundTripSess = Get-Content -Raw $engSessPath | ConvertFrom-Json
+    Run-Extracted -ArgList @() -Commands @()
+    $roundTripSess = Get-Content -Raw $sessionPath | ConvertFrom-Json
     if (@($roundTripSess.tabs).Count -ne 2 -or $roundTripSess.tabs[1].text -cne $richSess.tabs[1].text) {
-        throw 'Round-trip migration back to Blood engine failed.'
+        throw 'Default Blood engine did not restore the RichEdit draft.'
     }
+    Run-Extracted -ArgList @() -BackendEnv richedit -ExpectedControl 'RICHEDIT50W' -Commands @()
+    Run-Extracted -ArgList @('--engine') -BackendEnv richedit -Commands @()
 
-    Write-Host ("Verified portable ZIP ({0:N0} B, EXE {1:N2} KiB, v{2}, GUI, 0 DLLs), clean-profile Blood engine, and bidirectional RichEdit rollback." -f (Get-Item $zip).Length, ($exeSize / 1024.0), $actualVer)
+    Write-Host ("Verified portable ZIP ({0:N0} B, EXE {1:N2} KiB, v{2}, GUI, 0 DLLs), Blood by default, backend overrides and shared draft recovery." -f (Get-Item $zip).Length, ($exeSize / 1024.0), $actualVer)
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $work
 }

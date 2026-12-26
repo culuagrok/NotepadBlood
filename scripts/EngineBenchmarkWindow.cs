@@ -9,13 +9,6 @@ using System.Threading;
 // BenchmarkWindow.cs, plus first-paint, input-to-paint, recovery pause, and scroll FPS.
 public static class EngineBenchmarkWindow {
     delegate bool WindowCallback(IntPtr window, IntPtr param);
-    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
-    [StructLayout(LayoutKind.Sequential)] struct BITMAPINFOHEADER {
-        public uint biSize; public int biWidth, biHeight; public ushort biPlanes, biBitCount;
-        public uint biCompression, biSizeImage; public int biXPelsPerMeter, biYPelsPerMeter;
-        public uint biClrUsed, biClrImportant;
-    }
-
     [DllImport("user32.dll")] static extern bool EnumWindows(WindowCallback cb, IntPtr data);
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
@@ -23,16 +16,6 @@ public static class EngineBenchmarkWindow {
     [DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr window, uint msg, IntPtr wp, IntPtr lp, uint flags, uint ms, out IntPtr result);
     [DllImport("user32.dll")] static extern bool PostMessageW(IntPtr window, uint msg, IntPtr wp, IntPtr lp);
     [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern IntPtr FindWindowEx(IntPtr parent, IntPtr after, string cls, string name);
-    [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr hwnd, out RECT r);
-    [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hwnd);
-    [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
-    [DllImport("user32.dll")] static extern bool UpdateWindow(IntPtr hwnd);
-    [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr hwnd, IntPtr hdcBlt, uint nFlags);
-    [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
-    [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
-    [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BITMAPINFOHEADER bmi, uint usage, out IntPtr bits, IntPtr section, uint offset);
-    [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr obj);
-    [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr obj);
     [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
     [DllImport("winmm.dll")] static extern uint timeEndPeriod(uint ms);
 
@@ -44,44 +27,25 @@ public static class EngineBenchmarkWindow {
         public double recovery_pause_ms, scroll_fps;
     }
 
-    static bool HasPaintedContent(IntPtr edit) {
-        if (!GetClientRect(edit, out RECT rc)) return false;
-        int w = Math.Min(Math.Max(rc.Right - rc.Left, 0), 400);
-        int h = Math.Min(Math.Max(rc.Bottom - rc.Top, 0), 200);
-        if (w < 16 || h < 16) return false;
-        IntPtr sdc = GetDC(IntPtr.Zero);
-        IntPtr mdc = CreateCompatibleDC(sdc);
-        var bmi = new BITMAPINFOHEADER {
-            biSize = (uint)Marshal.SizeOf<BITMAPINFOHEADER>(),
-            biWidth = w, biHeight = -h, biPlanes = 1, biBitCount = 32
-        };
-        IntPtr bmp = CreateDIBSection(sdc, ref bmi, 0, out IntPtr bits, IntPtr.Zero, 0);
-        bool painted = false;
-        if (mdc != IntPtr.Zero && bmp != IntPtr.Zero && bits != IntPtr.Zero) {
-            IntPtr old = SelectObject(mdc, bmp);
-            // Try PW_CLIENTONLY | PW_RENDERFULLCONTENT first (works on both RichEdit and D2D),
-            // then fall back to WM_PRINTCLIENT.
-            bool ok = PrintWindow(edit, mdc, 3) ||
-                      (SendMessageTimeoutW(edit, 0x0318, mdc, (IntPtr)4, 2, 1000, out _) != IntPtr.Zero);
-            if (ok) {
-                int count = w * h;
-                int[] px = new int[count];
-                Marshal.Copy(bits, px, 0, count);
-                int bg = px[0] & 0xFFFFFF;
-                int diff = 0;
-                for (int i = 1; i < count; i += 3) {
-                    if ((px[i] & 0xFFFFFF) != bg) {
-                        diff++;
-                        if (diff >= 20) { painted = true; break; }
-                    }
-                }
-            }
-            SelectObject(mdc, old);
+    // Match NP_OBSERVE_FRAME in viewport.h. No synthetic painting or WM_NULL
+    // fence: a revision is acknowledged only by the editor's own message loop.
+    const uint ObserveFrame = 0x8231;
+    const int Edited = 0, Painted = 1, Scrolled = 2, PaintCount = 3;
+
+    static long Observe(IntPtr edit, int what) {
+        if (SendMessageTimeoutW(edit, ObserveFrame, (IntPtr)what, IntPtr.Zero, 2, 5000, out var value) == IntPtr.Zero)
+            throw new Exception("Frame observation timed out");
+        return value.ToInt64();
+    }
+
+    static long AwaitAdvance(IntPtr edit, int what, long previous) {
+        var watch = Stopwatch.StartNew();
+        while (true) {
+            long value = Observe(edit, what);
+            if (value > previous) return value;
+            if (watch.ElapsedMilliseconds >= 5000) throw new Exception("No progress for frame counter " + what);
+            Thread.Sleep(1);
         }
-        if (bmp != IntPtr.Zero) DeleteObject(bmp);
-        if (mdc != IntPtr.Zero) DeleteDC(mdc);
-        ReleaseDC(IntPtr.Zero, sdc);
-        return painted;
     }
 
     public static Sample Measure(string exe, string dir, string file, string title, bool useEngine, bool editProbe = false) {
@@ -95,6 +59,7 @@ public static class EngineBenchmarkWindow {
             start.Environment["NOTEPAD_BLOOD_PROFILE"] = System.IO.Path.Combine(dir, "NotepadBlood-Engine");
             start.ArgumentList.Add("--engine");
         } else {
+            start.ArgumentList.Add("--richedit");
             start.Environment.Remove("NOTEPAD_BLOOD_ENGINE");
             start.Environment.Remove("NOTEPAD_BLOOD_PROFILE");
         }
@@ -129,18 +94,9 @@ public static class EngineBenchmarkWindow {
 
             string editClass = useEngine ? "NotepadBlood.Viewport" : "RICHEDIT50W";
             var edit = FindWindowEx(main, IntPtr.Zero, editClass, null);
-            if (edit != IntPtr.Zero && file.Length > 0) {
-                // Probe first painted text (capped at 5s after readiness).
-                var paintLimit = clock.ElapsedMilliseconds + 5000;
-                while (!HasPaintedContent(edit) && clock.ElapsedMilliseconds < paintLimit) {
-                    UpdateWindow(edit);
-                    SendMessageTimeoutW(main, 0, IntPtr.Zero, IntPtr.Zero, 2, 200, out _);
-                    Thread.Sleep(2);
-                }
-                sample.first_paint_ms = clock.Elapsed.TotalMilliseconds;
-            } else {
-                sample.first_paint_ms = sample.ready_ms;
-            }
+            if (edit == IntPtr.Zero) throw new Exception("Missing editor " + editClass);
+            AwaitAdvance(edit, PaintCount, 0);
+            sample.first_paint_ms = clock.Elapsed.TotalMilliseconds;
 
             Thread.Sleep(1000);
             p.Refresh();
@@ -157,20 +113,14 @@ public static class EngineBenchmarkWindow {
 
                 var keys = new double[160];
                 var paints = new double[160];
+                long revision = Observe(edit, Edited);
                 for (int i = 0; i < keys.Length; ++i) {
                     clock.Restart();
                     if (SendMessageTimeoutW(edit, 0x102, (IntPtr)'x', (IntPtr)1, 2, 5000, out _) == IntPtr.Zero)
                         throw new Exception("Typing timed out");
-                    // For Blood engine, drain the queued event by probing WM_NULL on main frame
-                    // so we measure actual engine mutation + viewport sync (not just queue push).
-                    if (useEngine) {
-                        if (SendMessageTimeoutW(main, 0, IntPtr.Zero, IntPtr.Zero, 2, 5000, out _) == IntPtr.Zero)
-                            throw new Exception("Engine drain timed out");
-                    }
+                    revision = AwaitAdvance(edit, Edited, revision);
                     keys[i] = clock.Elapsed.TotalMilliseconds;
-                    // Force paint (WM_PAINT via RedrawWindow/UpdateWindow) to measure input-to-paint latency.
-                    UpdateWindow(edit);
-                    SendMessageTimeoutW(edit, 0, IntPtr.Zero, IntPtr.Zero, 2, 5000, out _);
+                    AwaitAdvance(edit, Painted, revision - 1);
                     paints[i] = clock.Elapsed.TotalMilliseconds;
                     if (i == 0) sample.first_edit_ms = paints[0];
                     Thread.Sleep(25);
@@ -199,14 +149,13 @@ public static class EngineBenchmarkWindow {
 
                 // Measure sustained mouse-wheel scrolling frame rate (60 scroll steps + paint).
                 const int scrollFrames = 60;
+                long scrollCount = Observe(edit, Scrolled);
                 clock.Restart();
                 for (int f = 0; f < scrollFrames; ++f) {
                     IntPtr wp = (IntPtr)((unchecked((short)-120)) << 16);
-                    SendMessageTimeoutW(edit, 0x020A, wp, IntPtr.Zero, 2, 5000, out _);
-                    if (useEngine) {
-                        SendMessageTimeoutW(main, 0, IntPtr.Zero, IntPtr.Zero, 2, 5000, out _);
-                    }
-                    UpdateWindow(edit);
+                    if (SendMessageTimeoutW(edit, 0x020A, wp, IntPtr.Zero, 2, 5000, out _) == IntPtr.Zero)
+                        throw new Exception("Wheel delivery timed out");
+                    scrollCount = AwaitAdvance(edit, Scrolled, scrollCount);
                 }
                 double scrollSec = clock.Elapsed.TotalSeconds;
                 sample.scroll_fps = scrollSec > 0 ? scrollFrames / scrollSec : 0;

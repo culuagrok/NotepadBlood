@@ -84,6 +84,8 @@ pub fn VisibleLineRange.first_y_dip(r: VisibleLineRange) -> f64 {
 pub struct VisibleLinePayload {
     pub key: LayoutKey
     pub line: u64
+    pub rendered: ByteRange
+    pub base_u16: u64
     pub text_utf16: Vec<u16>
     pub style_spans: Vec<Utf16StyleSpan>
     pub selection_spans: Vec<Utf16SelectionSpan>
@@ -95,6 +97,7 @@ pub struct Viewport {
     priv cfg: ViewportConfig
     priv scroll: ScrollState
     priv cache: LayoutCache
+    priv pan: Option<ByteOffset> = .None
 }
 
 pub fn Viewport.new(cfg: ViewportConfig) -> Viewport {
@@ -281,6 +284,16 @@ pub fn Viewport.scroll_to_line(mut vp: Viewport, b: Buffer, line: u64) {
     vp.scroll.sub_line_millidip = 0u64
 }
 
+/// Keep the actual DirectWrite displacement after native clamping.
+pub fn Viewport.set_offsets(mut vp: Viewport, y: f64, x: f64) {
+    vp.scroll.sub_line_millidip = if y > 0.0 { (y * 1000.0 + 0.5).to_u64() } else { 0u64 }
+    vp.scroll.scroll_x_millidip = if !vp.cfg.wrap && x > 0.0 { (x * 1000.0 + 0.5).to_u64() } else { 0u64 }
+}
+
+pub fn Viewport.pan_to(mut vp: Viewport, start: Option<ByteOffset>) {
+    vp.pan = start
+}
+
 /// Compute the minimal range of logical lines intersecting the viewport height.
 /// Runs in O(visible_lines) — independent of total document size.
 pub fn Viewport.visible_lines(vp: Viewport, b: Buffer) -> VisibleLineRange {
@@ -326,17 +339,25 @@ pub fn Viewport.prepare_line(
     let line_start = r.start.value
     let line_end = r.end.value
     let capped = (line_end - line_start) > MAX_RENDER_LINE_BYTES
-    let render_end = if capped {
-        let e = line_start + MAX_RENDER_LINE_BYTES
-        while e > line_start && !b.is_char_boundary(e) {
-            e -= 1u64
+    // Shape a bounded window around the active caret. Manual scrolling may
+    // temporarily choose another window without moving the selection.
+    let start = line_start
+    if capped {
+        if vp.pan is .Some(at) && at.value >= line_start && at.value < line_end {
+            start = at.value
+        } else if sels is .Some(set) {
+            let head = set.primary().head
+            if head > line_start + MAX_RENDER_LINE_BYTES && head <= line_end {
+                start = std.num.min(head - MAX_RENDER_LINE_BYTES / 2u64, line_end - MAX_RENDER_LINE_BYTES)
+            }
         }
-        e
-    } else {
-        line_end
+        while start > line_start && !b.is_char_boundary(start) { start -= 1u64 }
     }
+    let render_end = std.num.min(line_end, start + MAX_RENDER_LINE_BYTES)
+    while render_end < line_end && !b.is_char_boundary(render_end) { render_end += 1u64 }
+    let base = if start == line_start { 0u64 } else { b.byte_to_utf16_pos(ByteOffset.new(start))?.col_utf16 }
     let text_u16 = if capped {
-        let seg = b.slice(line_start, render_end)?
+        let seg = b.slice(start, render_end)?
         std.utf16.utf8_to_utf16(seg)
     } else {
         b.line_to_utf16(line)?
@@ -348,12 +369,10 @@ pub fn Viewport.prepare_line(
         let clipped = Vec.with_capacity<Utf16StyleSpan>(cap_n)
         for sp in raw_style_u16 {
             if clipped.len() >= MAX_RENDER_STYLE_SPANS { break }
-            if sp.start_u16 < max_u16 {
-                let avail = max_u16 - sp.start_u16
-                let l = if sp.len_u16 > avail { avail } else { sp.len_u16 }
-                if l > 0u32 {
-                    clipped.push(Utf16StyleSpan { start_u16: sp.start_u16, len_u16: l, kind: sp.kind })
-                }
+            let lo = std.num.max(base, sp.start_u16.to_u64())
+            let hi = std.num.min(base + max_u16.to_u64(), sp.start_u16.to_u64() + sp.len_u16.to_u64())
+            if hi > lo {
+                clipped.push(Utf16StyleSpan { start_u16: (lo - base).to_u32(), len_u16: (hi - lo).to_u32(), kind: sp.kind })
             }
         }
         clipped
@@ -367,20 +386,20 @@ pub fn Viewport.prepare_line(
         let raw_sels = set.selections()
         for i in 0u64..raw_sels.len() {
             let sel = raw_sels[i]
-            if sel.head >= line_start && sel.head <= render_end {
+            if sel.head >= start && sel.head <= render_end {
                 let u16p = b.byte_to_utf16_pos(ByteOffset.new(sel.head))?
-                let c = u16p.col_utf16.to_u32()
+                let c = (u16p.col_utf16 - base).to_u32()
                 carets.push(if c > max_u16 { max_u16 } else { c })
             }
             let s0 = sel.start()
             let s1 = sel.end()
-            if s1 > line_start && s0 < render_end {
-                let clamp_s = if s0 < line_start { line_start } else { s0 }
+            if s1 > start && s0 < render_end {
+                let clamp_s = if s0 < start { start } else { s0 }
                 let clamp_e = if s1 > render_end { render_end } else { s1 }
                 let u0 = b.byte_to_utf16_pos(ByteOffset.new(clamp_s))?
                 let u1 = b.byte_to_utf16_pos(ByteOffset.new(clamp_e))?
                 if u1.col_utf16 > u0.col_utf16 {
-                    let st = u0.col_utf16.to_u32()
+                    let st = (u0.col_utf16 - base).to_u32()
                     let ln = (u1.col_utf16 - u0.col_utf16).to_u32()
                     if st < max_u16 {
                         let avail = max_u16 - st
@@ -397,6 +416,8 @@ pub fn Viewport.prepare_line(
     VisibleLinePayload {
         key: vp.layout_key(b.revision(), line),
         line: line,
+        rendered: ByteRange.new(start, render_end),
+        base_u16: base,
         text_utf16: text_u16,
         style_spans: style_u16,
         selection_spans: sel_u16,

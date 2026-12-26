@@ -535,6 +535,17 @@ pub fn Editor.buffer(e: Editor) -> view Buffer { e.buf }
 pub fn Editor.selections(e: Editor) -> view SelectionSet { e.sels }
 pub fn Editor.primary_selection(e: Editor) -> Selection { e.sels.primary() }
 pub fn Editor.text(e: Editor) -> str { e.buf.to_str() }
+/// Exclude transient IME preedit text from file saves and recovery.
+pub fn Editor.committed_text(e: Editor) -> str {
+    let text = e.text()
+    if e.comp is .Some(c) {
+        let stable = text[0u64..c.start].clone()
+        stable.push(c.replaced_text)
+        stable.push(text[c.start + c.len..text.len()])
+        return stable
+    }
+    move text
+}
 pub fn Editor.byte_len(e: Editor) -> u64 { e.buf.byte_len() }
 pub fn Editor.line_count(e: Editor) -> u64 { e.buf.line_count() }
 pub fn Editor.revision(e: Editor) -> u64 { e.buf.revision() }

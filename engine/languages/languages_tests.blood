@@ -175,3 +175,17 @@ test "syntax highlighting respects enabled toggle, budgeted work, and long-line 
     assert sc2.dirty_from() == 50u64
     assert sc2.advance_budget(b2, 1500u64, 2000u64)?
 }
+
+test "syntax jump after insertion and removal above a block comment" {
+    let b = Buffer.from_str("a\nb\nc\n/*\nconst test = 5\n*/\nend\n")
+    let sc = SyntaxCache.new(.TypeScript)
+    let _ = sc.line_spans(b, 7u64)?
+    b.insert(0u64, "x\n")?
+    sc.invalidate(0u64, 1u64)
+    let expected = full_scan(b, .TypeScript)?
+    assert sc.line_spans(b, 6u64)? == expected[6u64]
+    b.delete(0u64, 2u64)?
+    sc.invalidate(0u64, 0u64)
+    let restored = full_scan(b, .TypeScript)?
+    assert sc.line_spans(b, 6u64)? == restored[6u64]
+}

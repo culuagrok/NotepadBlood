@@ -23,7 +23,7 @@ $stamp = '20261226-102715' # replace with the repeated run's timestamp
 
 ## Compare RichEdit and the Blood engine
 
-Build `build\NotepadBlood.exe` in release mode and run the paired engine benchmark harness (`scripts\benchmark-engine.ps1`), which alternates the default RichEdit backend and `--engine` (using an isolated `NotepadBlood-Engine` profile) under the same external observation:
+Build `build\NotepadBlood.exe` in release mode and run the paired engine benchmark harness (`scripts\benchmark-engine.ps1`), which alternates `--richedit` and `--engine` (using an isolated `NotepadBlood-Engine` profile) under the same external observation:
 
 ~~~powershell
 .\scripts\build.ps1
@@ -34,7 +34,11 @@ Build `build\NotepadBlood.exe` in release mode and run the paired engine benchma
 .\scripts\stress-engine.ps1
 ~~~
 
-`EngineBenchmarkWindow.cs` preserves the exact `WM_NULL` readiness, 1-second memory, CPU, and `WM_CLOSE` probes from `BenchmarkWindow.cs`, and adds external measurements for first painted text (`PrintWindow` / `WM_PRINTCLIENT` non-background check), first successful edit, synchronous character handling + input-to-paint latency (`UpdateWindow`), longest UI-thread pause during the 3-second recovery checkpoint, and 60-frame wheel scrolling throughput. `scripts\stress-engine.ps1` generates 500 MiB, 10 MiB minified single-line, and 20-tab mixed-script fixtures under `build\benchmark\` (outside Blood source discovery) and removes them after measuring.
+`EngineBenchmarkWindow.cs` keeps the window readiness, memory, CPU and close probes. Both editors expose counters through `NP_OBSERVE_FRAME`. First paint waits for a completed editor paint. Each character sample waits for a new revision and then a completed paint of that revision. The scroll probe sends 60 wheel messages one at a time and waits for a paint with a changed scroll position after each. A missing acknowledgement fails the run after five seconds.
+
+The harness polls at 1 ms intervals. Timings include that overhead and measure application painting through the end of `WM_PAINT`. The display compositor and monitor refresh are outside this measurement. The recovery probe reports the largest observed response time to `WM_NULL` over a 3.8-second window following typing. That interval can include other UI work.
+
+`scripts\stress-engine.ps1` generates 500 MiB, 10 MiB minified single-line, and 20-tab mixed-script fixtures under `build\benchmark\` (outside Blood source discovery) and removes them after measuring.
 
 ## Compare two Blood builds
 
@@ -46,7 +50,7 @@ Build the earlier revision in a separate checkout and copy its release executabl
 .\scripts\benchmark.ps1 -Baseline build\Baseline.exe -EditProbe
 ~~~
 
-The repeated run supports the same summary script. Stress runs one pair each for 10, 50 and 100 MiB, with the baseline first. The edit probe opens a 1 MiB file with a TypeScript extension to enable highlighting, samples process CPU time over four idle seconds, then sends 160 individual WM_CHAR messages with a 25 ms pause after each. It measures how long the UI thread takes to accept each character, including stalls during checkpoints. It excludes the time until the change appears on screen. The script checks that the draft contains all typed characters after shutdown and that the original file hash is unchanged.
+The repeated run supports the same summary script. Stress runs one pair each for 10, 50 and 100 MiB, with the baseline first. This historical edit probe selects RichEdit in both builds and opens a 1 MiB file with a TypeScript extension to enable highlighting, samples process CPU time over four idle seconds, then sends 160 individual WM_CHAR messages with a 25 ms pause after each. It measures how long the UI thread takes to accept each character, including stalls during checkpoints. It excludes the time until the change appears on screen. The script checks that the draft contains all typed characters after shutdown and that the original file hash is unchanged.
 
 ## How to interpret the results
 

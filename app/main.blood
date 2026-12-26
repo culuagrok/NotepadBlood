@@ -131,7 +131,7 @@ fn persist(s: Session, path: str) -> bool needs { native.Desktop, std.sys.Fs } {
 pub fn main() {
     provide { std.sys.Host, native.Desktop, native.ViewportHost, native.Legacy } {
         let raw_args = std.os.args()
-        let use_engine = (std.sys.Env.var("NOTEPAD_BLOOD_ENGINE") ?? "") == "blood"
+        let use_engine = std.text.lower(std.sys.Env.var("NOTEPAD_BLOOD_ENGINE") ?? "") != "richedit"
         let files = Vec.new<str>()
         for a in raw_args {
             if a == "--engine" { use_engine = true }
@@ -141,10 +141,9 @@ pub fn main() {
 
         let root = std.sys.Env.var("LOCALAPPDATA") ?? "."
         let profile_override = std.sys.Env.var("NOTEPAD_BLOOD_PROFILE") ?? ""
+        // Both backends read the established session, including pre-upgrade drafts.
         let dir = if !profile_override.is_empty() {
             profile_override
-        } else if use_engine {
-            std.path.join(root, "NotepadBlood-Engine")
         } else {
             std.path.join(root, "NotepadBlood")
         }
