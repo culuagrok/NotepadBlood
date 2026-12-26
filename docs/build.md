@@ -17,21 +17,23 @@ The two release assets are `build/NotepadBlood-win-x64.zip` and `build/SHA256SUM
 
 ## Verification
 
-PowerShell 7.4 or later can run the native control tests and isolated tests for Unicode saving, timed recovery after a forced exit, relaunch and forwarding files to the running editor.
+PowerShell 7.4 or later can run the native control tests, isolated smoke tests for both RichEdit and the Blood engine, paired benchmarks, and portable-ZIP release verification:
 
 ~~~powershell
 .\scripts\test-native.ps1
 .\scripts\smoke.ps1
+.\scripts\smoke-engine.ps1
+.\scripts\verify-release.ps1
 ~~~
 
-The smoke test creates a disposable profile inside `build`. Add `-Capture` to save the editor window to `build/smoke.png`. Keep live session files out of logs.
+The smoke tests create disposable profiles inside `build`. Add `-Capture` to `smoke.ps1` to save the editor window to `build/smoke.png`. Run `blood bench engine` for piece-tree microbenchmarks, `.\scripts\benchmark-engine.ps1` for paired RichEdit vs Blood-engine runs, and `.\scripts\stress-engine.ps1` for 500 MiB / minified / 20-tab stress checks. Keep live session files out of logs.
 
 ## Code map
 
-- `workspace.blood` groups the portable `engine/` library and the `app/` package.
-- `engine/` holds the platform-independent Blood editor engine library (no Win32 or filesystem dependencies).
-- `app/main.blood` and `app/events.blood` handle application startup, saving and command dispatch.
-- `app/document.blood` and `app/legacy.blood` preserve encoding and line endings.
+- `workspace.blood` groups the portable `engine/` library, the `native/` FFI host package, and the `app/` package.
+- `engine/` holds the platform-independent Blood editor engine library (`caps: []`, no Win32 or filesystem dependencies): piece tree, line index, cursor/graphemes, selections, transactions/history, streaming search, incremental syntax highlighters, code editing, and viewport state.
+- `app/main.blood`, `app/events.blood` and `app/engine_host.blood` handle startup, backend selection (`--engine` / `--richedit`), saving and command dispatch.
+- `app/document.blood` and `app/legacy.blood` preserve encoding and line endings with SIMD-guided normalization.
 - `app/session.blood` handles recovery. `app/import.blood` reads NotepadGo backups.
-- `native/windows.c` hosts Win32 and RichEdit. The headers in `native` implement the window, preferences, search, syntax highlighting and multi-cursor editing.
+- `native/windows.c` hosts Win32 chrome, menus, dialogs and RichEdit. `native/viewport.cpp` implements the DirectWrite/Direct2D viewport, IMM32 IME, clipboard and UI Automation provider.
 - Tests live beside the Blood code, in `app/integration.blood` and under `native/tests`.

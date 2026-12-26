@@ -1,6 +1,6 @@
 # Building the editor engine in Blood
 
-**Status — proposed for v0.3.0.** The [current editor](guide.md) uses RichEdit. Start with an independent Blood library in this repository. The first milestone is a tested text buffer that runs without a window. Keep RichEdit as the default while the new engine proves itself.
+**Status — Phases 0–10 complete on `engine/blood-core` (opt-in `--engine`; RichEdit remains the default pending promotion).** The [current editor](guide.md) defaults to RichEdit while the new Blood engine is available via `--engine` / `NOTEPAD_BLOOD_ENGINE=blood` in the same under-1 MiB executable. See [paired Phase 9 benchmarks](benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results).
 
 ## Why build an engine?
 

@@ -213,11 +213,12 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
     }
     let _ = native.ViewportHost.end_frame(h)
 
-    // Update IME composition underline and active caret position.
+    // Update IME composition underline, active caret position, and status bar cursor readout.
     let prim = es.tabs[i].ed.primary_selection()
     let caret_pos: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(prim.head))
     if caret_pos is .Some(cp) {
         native.ViewportHost.set_caret(h, cp.line, cp.col_utf16.to_u32())
+        native.ViewportHost.status_cursor(cp.line + 1u64, cp.col_utf16 + 1u64, es.tabs[i].ed.selections().len())
     }
     match es.tabs[i].ed.composition_range() {
         .Some(cr) => {
@@ -262,7 +263,9 @@ fn engine_append_tab(mut es: EngineSession, move doc: Document) -> bool needs { 
     }
     let i = es.tabs.len()
     let _ = native.Desktop.load(i, wide(""))
-    es.tabs.push(engine_tab_from_doc(move doc))
+    let tab = engine_tab_from_doc(move doc)
+    tab.syntax.set_enabled(native.ViewportHost.prefs_highlight() != 0)
+    es.tabs.push(move tab)
     engine_activate(mut es, i)
     true
 }
@@ -554,7 +557,9 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
     let history = Vec.new<Document>()
     engine_appearance(es)
     let selected = es.active
+    let hl_on = native.ViewportHost.prefs_highlight() != 0
     for i in 0u64..es.tabs.len() {
+        es.tabs[i].syntax.set_enabled(hl_on)
         if native.Desktop.reserve() == 0 {
             warn("Could not restore all tabs. The session file was left unchanged.")
             return
@@ -770,6 +775,12 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
         }
         else if cmd == 127 {
             es.search_query = ""
+        }
+        else if cmd == 131 {
+            let hl_on = native.ViewportHost.prefs_highlight() != 0
+            for j in 0u64..es.tabs.len() {
+                es.tabs[j].syntax.set_enabled(hl_on)
+            }
         }
         else if cmd == 109 { let _ = try es.tabs[i].ed.select_next_occurrence() }
         else if cmd == 112 { let _ = try es.tabs[i].ed.select_all_occurrences() }

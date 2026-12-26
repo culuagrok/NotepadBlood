@@ -178,5 +178,13 @@ static void preferences_dialog(void) {
         !pref_number(L"Highlight",draft.highlight))
         pref_warning(frame,L"Settings applied, but preferences.ini could not be saved.");
     prefs=draft;
-    for (int i=0;i<count;++i) if (edits[i]) apply_style(edits[i],1);
+#ifdef NP_HAS_VIEWPORT_ENGINE
+    if (engine_mode && engine_vp) {
+        np_vp_set_style(engine_vp,prefs.face,(float)prefs.points,(uint32_t)zoom,(uint32_t)dpi,theme,flags&1);
+        pending=131;
+    } else
+#endif
+    {
+        for (int i=0;i<count;++i) if (edits[i]) apply_style(edits[i],1);
+    }
 }

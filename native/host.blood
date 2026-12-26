@@ -59,4 +59,6 @@ pub extern service ViewportHost {
     fn search_status(text: [u16]) = "np_search_status"
     fn take_wheel(handle: u64) -> f32 = "np_vp_take_wheel_ffi"
     fn uia_active(handle: u64) -> i32 = "np_vp_uia_active_ffi"
+    fn status_cursor(line1: u64, col1: u64, cursors: u64) = "np_vp_status_cursor"
+    fn prefs_highlight() -> i32 = "np_prefs_highlight"
 }

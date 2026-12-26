@@ -80,13 +80,18 @@ static void chrome_status(void) {
         right -= w+px(4);
     }
     if (editor) {
-        CHARRANGE sel;
-        SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&sel);
-        int line = (int)SendMessageW(editor,EM_EXLINEFROMCHAR,0,sel.cpMin);
-        int start = (int)SendMessageW(editor,EM_LINEINDEX,line,0);
         WCHAR text[3][64];
-        if (multi_count() > 1) swprintf_s(text[0],64,L"%d cursors",multi_count());
-        else swprintf_s(text[0],64,L"Ln %d, Col %ld",line+1,sel.cpMin-start+1);
+        if (engine_mode) {
+            if (engine_status_cursors > 1) swprintf_s(text[0],64,L"%llu cursors",(unsigned long long)engine_status_cursors);
+            else swprintf_s(text[0],64,L"Ln %llu, Col %llu",(unsigned long long)engine_status_line,(unsigned long long)engine_status_col);
+        } else {
+            CHARRANGE sel;
+            SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&sel);
+            int line = (int)SendMessageW(editor,EM_EXLINEFROMCHAR,0,sel.cpMin);
+            int start = (int)SendMessageW(editor,EM_LINEINDEX,line,0);
+            if (multi_count() > 1) swprintf_s(text[0],64,L"%d cursors",multi_count());
+            else swprintf_s(text[0],64,L"Ln %d, Col %ld",line+1,sel.cpMin-start+1);
+        }
         swprintf_s(text[1],64,L"%d / %d tabs",TabCtrl_GetCurSel(tabs)+1,count);
         wcscpy_s(text[2],64,flags&1 ? L"Wrap" : L"No wrap");
         for (int i=0; i<3; i++) {

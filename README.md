@@ -28,10 +28,20 @@ The executable is unsigned, so Windows SmartScreen may show a warning. To verify
 
 Syntax highlighting follows the file extension. Use **File → Preferences** to change the font or turn highlighting off.
 
+## Blood editor engine (opt-in)
+
+An experimental, portable Blood editor engine (piece-tree buffer, DirectWrite/Direct2D viewport, pre-draw syntax colors, line numbers, bracket matching, and incremental highlighting for Blood, TypeScript, JavaScript, Python, Go, Rust, JSON and SQL) is built into the same executable under 1 MiB.
+
+- Launch with `NotepadBlood.exe --engine` (or set `NOTEPAD_BLOOD_ENGINE=blood`).
+- Uses an isolated profile at `%LOCALAPPDATA%\NotepadBlood-Engine` by default so your RichEdit session stays untouched.
+- Switch back at any time with `NotepadBlood.exe --richedit` (the default). See the [migration and rollback guide](docs/guide.md#blood-editor-engine-opt-in) and [paired benchmarks](docs/benchmark.md#blood-editor-engine-vs-richedit-phase-9-paired-results).
+
+![Blood editor engine rendering TypeScript with DirectWrite syntax colors and line numbers](docs/editor-engine.png)
+
 ## Sessions and upgrades
 
 Before upgrading, close the old version and back up `%LOCALAPPDATA%\NotepadBlood`. Blood restores drafts from older windows and sticky notes as tabs. The recovery file `session.json` contains your drafts in plain text.
 
 To bring over notes from NotepadGo, choose **File → Import NotepadGo session**. See the [import guide](docs/guide.md#bring-over-existing-notes) for details.
 
-Built with Blood, Win32 and RichEdit. [Build from source](docs/build.md) · [Editor engine roadmap](docs/engine-plan.md) · [MIT License](LICENSE)
+Built with Blood, Win32, DirectWrite/Direct2D and RichEdit. [Build from source](docs/build.md) · [Editor engine roadmap](docs/engine-plan.md) · [MIT License](LICENSE)

@@ -29,7 +29,9 @@ static UINT drop_index;
 static const WCHAR frame_class[] = L"NotepadBlood.Frame";
 
 #include "viewport.h"
+#define NP_HAS_VIEWPORT_ENGINE 1
 static NpViewport *engine_vp;
+static uint64_t engine_status_line = 1, engine_status_col = 1, engine_status_cursors = 1;
 uint64_t np_vp_active(void) { return (uint64_t)(uintptr_t)engine_vp; }
 
 #include "workspace.h"
@@ -63,6 +65,20 @@ void np_search_status(const WCHAR *text, size_t len) {
     SetDlgItemTextW(search_window, FindStatus, tmp);
 }
 
+static void refresh_status(void);
+
+void np_vp_status_cursor(uint64_t line1, uint64_t col1, uint64_t cursors) {
+    uint64_t l = line1 > 0 ? line1 : 1;
+    uint64_t c = col1 > 0 ? col1 : 1;
+    uint64_t n = cursors > 0 ? cursors : 1;
+    if (engine_status_line != l || engine_status_col != c || engine_status_cursors != n) {
+        engine_status_line = l;
+        engine_status_col = c;
+        engine_status_cursors = n;
+        if (frame) refresh_status();
+    }
+}
+
 static HMENU submenu(HMENU parent, const WCHAR *label) {
     HMENU menu = CreatePopupMenu();
     AppendMenuW(parent, MF_POPUP, (UINT_PTR)menu, label);
@@ -73,6 +89,9 @@ static void item(HMENU m, int id, const WCHAR *s) {
 }
 #include "encodings.h"
 #include "preferences.h"
+int32_t np_prefs_highlight(void) {
+    return prefs.highlight ? 1 : 0;
+}
 #include "chrome.h"
 static HMENU build_menu(void) {
     // Never attached to the window: the Menu button and the painted bar open its parts.
