@@ -177,6 +177,7 @@ typedef struct NpInputEvent {
 typedef void (*NpInputCallback)(void *user, const NpInputEvent *ev);
 
 void np_vp_set_input_callback(NpViewport *vp, NpInputCallback cb, void *user);
+int np_vp_has_input(const NpViewport *vp);
 int np_vp_poll_input(NpViewport *vp, NpInputEvent *out);
 void np_vp_clear_input(NpViewport *vp);
 

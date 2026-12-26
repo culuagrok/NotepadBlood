@@ -43,4 +43,13 @@ pub extern service ViewportHost {
     fn query_caret(handle: u64, line_index: u64, col_u16: u32, mut out_f32: [f32], mut out_row: [u32]) -> i32 = "np_vp_query_caret"
     fn query_line(handle: u64, line_index: u64, mut out_rows: [u32], mut out_h: [f32]) -> i32 = "np_vp_query_line"
     fn query_stats(handle: u64, mut out_u64: [u64]) = "np_vp_query_stats"
+    fn active_handle() -> u64 = "np_vp_active"
+    fn poll_event(handle: u64, mut out_u64: [u64], mut out_text: [u16]) -> i32 = "np_vp_poll_event_ffi"
+    fn set_composition(handle: u64, line_index: u64, start_u16: u32, len_u16: u32) = "np_vp_set_composition_ffi"
+    fn set_caret(handle: u64, line_index: u64, col_u16: u32) = "np_vp_set_caret_ffi"
+    fn set_accessible(handle: u64, name: [u16], text: [u16], sel_start: u32, sel_end: u32, read_only: i32) = "np_vp_set_acc_ffi"
+    fn viewport_size(handle: u64, mut out_u32: [u32]) = "np_vp_size_ffi"
+    fn clip_set(handle: u64, text: [u16]) -> i32 = "np_vp_clip_set_ffi"
+    fn clip_get(handle: u64, mut buf: [u16]) -> u32 = "np_vp_clip_get_ffi"
+    fn datetime_text(mut buf: [u16]) -> u32 = "np_vp_datetime_ffi"
 }

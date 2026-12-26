@@ -96,3 +96,123 @@ test "restored tabs defer native loading and preserve drafts" {
         assert fetch(0)? == "new draft 📝"
     }
 }
+
+test "Blood-engine tabs round-trip encodings, line endings, conflicts, and cross-backend recovery" {
+    provide { std.sys.Host, native.Legacy } {
+        let tmp = std.r#test.TempDir.with_prefix("notepad-engine-p5")?
+        defer tmp.close_quiet()
+
+        // 1. Round-trip Unicode encodings & all 3 line endings through EngineTab.
+        let idx = 0u64
+        for enc in ["UTF-8", "UTF-8 BOM", "UTF-16 LE", "UTF-16 BE"] {
+            for eol in ["CRLF", "LF", "CR"] {
+                let p = tmp.join("u-$idx.txt")?
+                let tab = engine_tab_from_doc(Document {
+                    text: "Hội An 📝\n中文\n",
+                    encoding: enc.clone(),
+                    eol: eol.clone(),
+                    dirty: true,
+                })
+                store_engine_tab(mut tab, p)?
+                assert !tab.dirty
+                let reloaded = read_file(p)?
+                assert reloaded.text == "Hội An 📝\n中文\n"
+                assert reloaded.encoding == enc && reloaded.eol == eol
+                assert reloaded.fingerprint == tab.fingerprint
+                idx += 1u64
+            }
+        }
+
+        // 2. Round-trip legacy encodings (Windows-1252, Windows-1251, Shift_JIS).
+        let sjis_path = tmp.join("jp.txt")?
+        let sjis_tab = engine_tab_from_doc(Document {
+            text: "日本語\n",
+            encoding: "Shift_JIS",
+            eol: "CRLF",
+            dirty: true,
+        })
+        store_engine_tab(mut sjis_tab, sjis_path)?
+        let sjis_loaded = read_legacy(sjis_path, "Shift_JIS")?
+        assert sjis_loaded.text == "日本語\n" && sjis_loaded.eol == "CRLF"
+
+        // 3. External disk modification is detected via fingerprint mismatch.
+        let conflict_path = tmp.join("conflict.txt")?
+        let ctab = engine_tab_from_doc(Document { text: "v1\n", dirty: true })
+        store_engine_tab(mut ctab, conflict_path)?
+        std.sys.write_text(conflict_path, "external change\r\n")?
+        let disk_raw = std.sys.Fs.read(conflict_path)?
+        assert std.hash.xxh64(disk_raw, 0) != ctab.fingerprint
+
+        // 4. Cross-backend crash recovery: checkpoint from EngineSession -> restore in RichEdit Session!
+        let sess_path = tmp.join("session.json")?
+        let clean_path = tmp.join("clean.txt")?
+        let clean_tab = engine_tab_from_doc(Document { text: "saved on disk\n", dirty: true })
+        store_engine_tab(mut clean_tab, clean_path)?
+
+        let draft_tab = engine_tab_from_doc(Document { text: "unsaved ", dirty: true, eol: "LF" })
+        let _ = draft_tab.ed.dispatch(.Move { motion: .DocEnd, extend: false })?
+        let _ = draft_tab.ed.dispatch(.InsertText { text: "Việt 📝\nline 2" })?
+        draft_tab.dirty = true
+
+        let es = EngineSession {
+            tabs: [move clean_tab, move draft_tab],
+            active: 1u64,
+            theme: 1u64,
+            zoom: 120u64,
+            wrap: false,
+            pinned: false,
+            recovered: [],
+        }
+        checkpoint_engine(es, sess_path)?
+
+        // Update clean file on disk; fallback restore must refresh clean tab and keep dirty draft.
+        std.sys.write_text(clean_path, "refreshed on disk\r\n")?
+        let fallback = restore(sess_path)?
+        assert fallback.tabs.len() == 2u64
+        assert fallback.active == 1u64
+        assert fallback.theme == 1u64
+        assert fallback.zoom == 120u64
+        assert !fallback.wrap
+        assert !fallback.tabs[0u64].dirty && fallback.tabs[0u64].text == "refreshed on disk\n"
+        assert fallback.tabs[1u64].dirty && fallback.tabs[1u64].text == "unsaved Việt 📝\nline 2"
+        assert fallback.tabs[1u64].eol == "LF"
+    }
+}
+
+test "Blood-engine hidden host window runs tabs, editing, undo/redo, and DirectWrite sync" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        assert native.ViewportHost.active_handle() != 0u64
+
+        let es = EngineSession {
+            tabs: [],
+            active: 0u64,
+            theme: 0u64,
+            zoom: 100u64,
+            wrap: true,
+            pinned: false,
+            recovered: [],
+        }
+        engine_appearance(es)
+        assert engine_append_tab(mut es, Document { text: "Hội An 📝\nsecond" })
+        assert engine_append_tab(mut es, Document { text: "tab two" })
+        assert es.active == 1u64
+
+        assert engine_apply_command(mut es, .Move { motion: .DocEnd, extend: false })
+        assert engine_apply_command(mut es, .InsertText { text: " edited" })
+        assert es.tabs[1u64].dirty
+        assert es.tabs[1u64].ed.text() == "tab two edited"
+        assert engine_apply_command(mut es, .Undo)
+        assert es.tabs[1u64].ed.text() == "tab two"
+        assert engine_apply_command(mut es, .Redo)
+        assert es.tabs[1u64].ed.text() == "tab two edited"
+
+        es.theme = 1u64
+        es.wrap = false
+        es.zoom = 120u64
+        engine_appearance(es)
+        engine_activate(mut es, 0u64)
+        assert es.tabs[0u64].ed.text() == "Hội An 📝\nsecond"
+    }
+}

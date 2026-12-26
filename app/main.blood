@@ -129,11 +129,29 @@ fn persist(s: Session, path: str) -> bool needs { native.Desktop, std.sys.Fs } {
 }
 
 pub fn main() {
-    provide { std.sys.Host, native.Desktop, native.Legacy } {
+    provide { std.sys.Host, native.Desktop, native.ViewportHost, native.Legacy } {
+        let raw_args = std.os.args()
+        let use_engine = (std.sys.Env.var("NOTEPAD_BLOOD_ENGINE") ?? "") == "blood"
+        let files = Vec.new<str>()
+        for a in raw_args {
+            if a == "--engine" { use_engine = true }
+            else if a == "--richedit" { use_engine = false }
+            else { files.push(a.clone()) }
+        }
+
         let root = std.sys.Env.var("LOCALAPPDATA") ?? "."
-        let dir = std.path.join(root, "NotepadBlood")
+        let profile_override = std.sys.Env.var("NOTEPAD_BLOOD_PROFILE") ?? ""
+        let dir = if !profile_override.is_empty() {
+            profile_override
+        } else if use_engine {
+            std.path.join(root, "NotepadBlood-Engine")
+        } else {
+            std.path.join(root, "NotepadBlood")
+        }
         let path = std.path.join(dir, "session.json")
-        if native.Desktop.start(0) == 0 { return }
+
+        let start_mode = if use_engine { 2 } else { 0 }
+        if native.Desktop.start(start_mode) == 0 { return }
         defer native.Desktop.finish()
         if (try std.sys.Fs.make_dir_all(dir)).is_err() {
             warn("Cannot create session directory $dir")
@@ -143,7 +161,12 @@ pub fn main() {
         if move saved is .Some(state) {
             let s = move state
             recover_windows(mut s, dir)
-            run(mut s, path, std.os.args())
+            if use_engine {
+                let es = engine_session_from_restored(move s)
+                run_engine(mut es, path, files)
+            } else {
+                run(mut s, path, files)
+            }
         } else {
             warn("Cannot restore $path. Copy or rename it before restarting to protect your notes.")
         }

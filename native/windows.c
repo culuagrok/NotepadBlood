@@ -19,7 +19,7 @@ static HINSTANCE instance;
 static HMODULE rich;
 static HANDLE session_lock;
 static HFONT ui_font;
-static int hidden, pending, changed, suppress_change, dpi;
+static int hidden, engine_mode, pending, changed, suppress_change, dpi;
 static int zoom = 100, flags, theme, theme_choice;
 static int tab_hot = -1, tab_hot_close;
 static HWND last_focus;
@@ -27,6 +27,10 @@ static wchar_t chosen[32768];
 static HDROP drop;
 static UINT drop_index;
 static const WCHAR frame_class[] = L"NotepadBlood.Frame";
+
+#include "viewport.h"
+static NpViewport *engine_vp;
+uint64_t np_vp_active(void) { return (uint64_t)(uintptr_t)engine_vp; }
 
 #include "workspace.h"
 #include "search.h"
@@ -246,10 +250,14 @@ void np_style(uint64_t t, uint64_t z, uint64_t options) {
     theme_choice = (int)min(t,7);
     zoom = z >= 50 && z <= 300 ? (int)z : 100;
     flags = (int)options;
-    for (int i=0; i<count; i++) {
-        if (!edits[i]) continue;
-        if (restyle) apply_style(edits[i],0);
-        else SendMessageW(edits[i],EM_SETZOOM,zoom,100);
+    if (engine_mode && engine_vp) {
+        np_vp_set_style(engine_vp, prefs.face, (float)prefs.points, (uint32_t)zoom, (uint32_t)dpi, theme, flags & 1);
+    } else {
+        for (int i=0; i<count; i++) {
+            if (!edits[i]) continue;
+            if (restyle) apply_style(edits[i],0);
+            else SendMessageW(edits[i],EM_SETZOOM,zoom,100);
+        }
     }
     SetWindowPos(frame,flags&2 ? HWND_TOPMOST : HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     HMENU m = menu_bar;
@@ -443,9 +451,15 @@ int np_reserve(void) {
     return 1;
 }
 int np_ready(uint64_t index) {
+    if (engine_mode) return index<(uint64_t)count;
     return index<(uint64_t)count && edits[index]!=NULL;
 }
 int np_load(uint64_t index,const WCHAR *text,size_t len) {
+    if (engine_mode) {
+        if (index>=(uint64_t)count) return 0;
+        edits[index] = editor;
+        return 1;
+    }
     if (index>=(uint64_t)count || edits[index] || !len || len>INT_MAX) return 0;
     HWND h = CreateWindowExW(WS_EX_ACCEPTFILES,MSFTEDIT_CLASS,L"",
         WS_CHILD|WS_VSCROLL|WS_HSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_NOHIDESEL|ES_WANTRETURN,
@@ -472,6 +486,14 @@ int np_add(const WCHAR *text,size_t len) {
 }
 void np_select(uint64_t index) {
     if (!np_ready(index)) return;
+    if (engine_mode) {
+        TabCtrl_SetCurSel(tabs,(int)index);
+        layout();
+        if (editor) ShowWindow(editor,SW_SHOW);
+        if (!hidden && editor) SetFocus(editor);
+        InvalidateRect(tabs,NULL,FALSE);
+        return;
+    }
     if (editor && editor != edits[index]) ShowWindow(editor,SW_HIDE);
     if (editor != edits[index]) multi_clear();
     editor = edits[index];
@@ -490,8 +512,10 @@ void np_select(uint64_t index) {
 }
 void np_remove(uint64_t index) {
     if (index >= (uint64_t)count) return;
-    if (editor == edits[index]) { multi_clear(); editor = NULL; }
-    if (edits[index]) DestroyWindow(edits[index]);
+    if (!engine_mode) {
+        if (editor == edits[index]) { multi_clear(); editor = NULL; }
+        if (edits[index]) DestroyWindow(edits[index]);
+    }
     TabCtrl_DeleteItem(tabs,(int)index);
     count--;
     memmove(edits+index,edits+index+1,(count-index)*sizeof *edits);
@@ -500,7 +524,9 @@ void np_label(uint64_t index, const WCHAR *caption, size_t len, const WCHAR *inf
     if (index >= (uint64_t)count || !len || !n) return;
     TCITEMW ti = { .mask=TCIF_TEXT, .pszText=(WCHAR*)caption };
     TabCtrl_SetItem(tabs,(int)index,&ti);
-    if (!editor || edits[index] != editor) return;
+    if (engine_mode) {
+        if ((int)index != TabCtrl_GetCurSel(tabs)) return;
+    } else if (!editor || edits[index] != editor) return;
     WCHAR title[512];
     _snwprintf_s(title,ARRAYSIZE(title),_TRUNCATE,L"%ls  -  Notepad Blood",caption);
     SetWindowTextW(frame,title);
@@ -571,6 +597,10 @@ static void dispatch_command(int cmd) {
         return;
     }
     if (cmd==130) { preferences_dialog(); return; }
+    if (engine_mode) {
+        pending = cmd == 10 ? 0 : cmd;
+        return;
+    }
     if (cmd >= 100 && cmd <= 116) { search_command(cmd); return; }
     HWND target = find_focus() ? find_focus() : editor;
     if (cmd >= 70 && cmd <= 75) {
@@ -646,6 +676,7 @@ int np_next(void) {
     }
     MSG msg;
     for (;;) {
+        if (engine_mode && engine_vp && np_vp_has_input(engine_vp)) return 95;
         if (changed) { changed=0; return 90; }
         if (pending >= 0) {
             int cmd = pending;
@@ -689,6 +720,8 @@ void np_finish(void) {
     if (search_window) DestroyWindow(search_window);
     if (drop) DragFinish(drop);
     drop = NULL;
+    if (engine_vp) { np_vp_destroy(engine_vp); engine_vp = NULL; }
+    engine_mode = 0;
     if (frame) DestroyWindow(frame);
     if (menu_bar && IsMenu(menu_bar)) DestroyMenu(menu_bar);
     menu_bar = NULL;
@@ -708,7 +741,8 @@ void np_finish(void) {
     session_lock = NULL;
 }
 int np_start(int hide) {
-    hidden = hide;
+    engine_mode = (hide >= 2) ? 1 : 0;
+    hidden = (hide & 1) ? 1 : 0;
     instance = GetModuleHandleW(NULL);
     if (!hidden) {
         session_lock = CreateMutexW(NULL,FALSE,mutex_name);
@@ -731,11 +765,13 @@ int np_start(int hide) {
     HDC screen = GetDC(NULL);
     dpi = GetDeviceCaps(screen,LOGPIXELSX);
     ReleaseDC(NULL,screen);
-    rich = LoadLibraryExW(L"msftedit.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!engine_mode) {
+        rich = LoadLibraryExW(L"msftedit.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     INITCOMMONCONTROLSEX controls = {sizeof controls,ICC_TAB_CLASSES|ICC_BAR_CLASSES};
     // Version 5 controls, without our manifest, do not know this class.
     InitCommonControlsEx(&(INITCOMMONCONTROLSEX){sizeof controls,ICC_STANDARD_CLASSES});
-    if (!rich || !InitCommonControlsEx(&controls)) goto fail;
+    if ((!engine_mode && !rich) || !InitCommonControlsEx(&controls)) goto fail;
     WNDCLASSW wc = { .lpfnWndProc=frame_proc, .hInstance=instance, .lpszClassName=frame_class,
         .hCursor=LoadCursorW(NULL,IDC_ARROW),
         .hIcon=LoadImageW(instance,MAKEINTRESOURCEW(1),IMAGE_ICON,0,0,LR_DEFAULTSIZE|LR_SHARED) };
@@ -761,6 +797,13 @@ int np_start(int hide) {
     ui_font = CreateFontW(-px(14),0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     SendMessageW(tabs,WM_SETFONT,(WPARAM)ui_font,FALSE);
+    if (engine_mode) {
+        engine_vp = np_vp_create(hidden ? 1 : 0);
+        if (!engine_vp) goto fail;
+        editor = np_vp_create_window(engine_vp, frame, 0, 0, 1, 1);
+        if (!editor) goto fail;
+        np_vp_set_style(engine_vp, prefs.face, (float)prefs.points, (uint32_t)zoom, (uint32_t)dpi, theme, flags & 1);
+    }
     layout();
     return 1;
 fail:

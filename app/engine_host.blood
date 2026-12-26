@@ -1,0 +1,574 @@
+namespace notepad
+
+/// Single authoritative editable tab backed by `engine.Editor` and `engine.Viewport`.
+/// Document text lives ONLY in `ed` — never duplicated in RichEdit or a parallel string.
+struct EngineTab {
+    path: str
+    encoding: str
+    eol: str
+    fingerprint: u64
+    dirty: bool
+    ed: engine.Editor
+    vp: engine.Viewport
+}
+
+struct EngineSession {
+    tabs: Vec<EngineTab>
+    active: u64
+    theme: u64
+    zoom: u64
+    wrap: bool
+    pinned: bool
+    recovered: Vec<u64>
+}
+
+fn engine_tab_from_doc(move doc: Document) -> EngineTab {
+    let ed = engine.Editor.from_str(move doc.text)
+    if !doc.dirty { ed.mark_saved() }
+    EngineTab {
+        path: move doc.path,
+        encoding: move doc.encoding,
+        eol: move doc.eol,
+        fingerprint: doc.fingerprint,
+        dirty: doc.dirty,
+        ed: move ed,
+        vp: engine.Viewport.default(),
+    }
+}
+
+fn EngineTab.to_document(t: EngineTab, include_text: bool) -> Document {
+    Document {
+        path: t.path.clone(),
+        text: if include_text { t.ed.text() } else { "" },
+        dirty: t.dirty,
+        encoding: t.encoding.clone(),
+        eol: t.eol.clone(),
+        fingerprint: t.fingerprint,
+    }
+}
+
+fn engine_session_from_restored(move s: Session) -> EngineSession {
+    let tabs = Vec.with_capacity<EngineTab>(s.tabs.len())
+    for doc in move s.tabs {
+        tabs.push(engine_tab_from_doc(move doc))
+    }
+    EngineSession {
+        tabs: move tabs,
+        active: s.active,
+        theme: s.theme,
+        zoom: s.zoom,
+        wrap: s.wrap,
+        pinned: s.pinned,
+        recovered: move s.recovered,
+    }
+}
+
+fn EngineSession.find(es: EngineSession, path: str) -> Option<u64> {
+    let key = std.text.lower(path)
+    for i in 0u64..es.tabs.len() {
+        if std.text.lower(es.tabs[i].path) == key { return .Some(i) }
+    }
+    .None
+}
+
+/// Write the exact same `session.json` schema used by the RichEdit fallback build
+/// so drafts recovered after forced exit reopen identically in either backend.
+fn checkpoint_engine(es: EngineSession, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let saved = Session {
+        active: es.active,
+        theme: es.theme,
+        zoom: es.zoom,
+        wrap: es.wrap,
+        pinned: es.pinned,
+        recovered: es.recovered.clone(),
+    }
+    for i in 0u64..es.tabs.len() {
+        let dirty = es.tabs[i].dirty
+        saved.tabs.push(es.tabs[i].to_document(dirty))
+    }
+    std.sys.Fs.write_atomic(path, std.json.encode(saved))?
+}
+
+fn store_engine_tab(mut tab: EngineTab, path: str) needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed } {
+    let doc = tab.to_document(true)
+    let bytes = encoded(doc)?
+    std.sys.Fs.write_atomic(path, bytes)?
+    tab.path = path.clone()
+    tab.fingerprint = std.hash.xxh64(bytes, 0)
+    tab.dirty = false
+    tab.ed.mark_saved()
+}
+
+fn engine_label_tab(es: EngineSession, i: u64) needs { native.Desktop } {
+    let tab = es.tabs[i]
+    let name = if tab.path.is_empty() { "Untitled" } else { std.path.file_name_in(.Windows, tab.path) ?? tab.path.clone() }
+    let title = if tab.dirty { "*$name" } else { name.clone() }
+    let info = tab.encoding.clone()
+    info.push("\t")
+    info.push(tab.eol)
+    let zoom = es.zoom
+    info.push("\t$zoom%")
+    native.Desktop.label(i, wide(title), wide(info))
+}
+
+fn engine_appearance(es: EngineSession) needs { native.Desktop } {
+    let flags = if es.wrap { 1u64 } else { 0u64 }
+    if es.pinned { flags += 2u64 }
+    native.Desktop.style(es.theme, es.zoom, flags)
+}
+
+/// Sync the active tab's visible lines, composition underline, caret, and UIA state
+/// to the DirectWrite/Direct2D viewport host.
+fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
+    if es.tabs.is_empty() { return }
+    let h = native.ViewportHost.active_handle()
+    if h == 0u64 { return }
+
+    let sz = Vec.filled<u32>(3u64, 0u32)
+    native.ViewportHost.viewport_size(h, mut sz)
+    let w_px = if sz[0u64] > 0u32 { sz[0u64] } else { 800u32 }
+    let h_px = if sz[1u64] > 0u32 { sz[1u64] } else { 600u32 }
+    let dpi = if sz[2u64] >= 48u32 { sz[2u64] } else { 96u32 }
+
+    let i = es.active
+    es.tabs[i].vp.set_size(w_px, h_px, dpi)
+    es.tabs[i].vp.set_zoom(es.zoom.to_u32())
+    es.tabs[i].vp.set_wrap(es.wrap)
+    es.tabs[i].vp.set_theme(if es.theme == 1u64 { engine.ThemeKind.Dark } else { engine.ThemeKind.Light })
+
+    let vis = es.tabs[i].vp.visible_lines(es.tabs[i].ed.buffer())
+    let n_vis = if vis.end_line > vis.first_line { (vis.end_line - vis.first_line).to_u32() } else { 0u32 }
+    if native.ViewportHost.begin_frame(h, es.tabs[i].ed.revision(), n_vis) == 0 { return }
+
+    let empty_styles = Vec.new<engine.StyleSpan>()
+    let empty_u32 = Vec.new<u32>()
+    for slot in 0u32..n_vis {
+        let line_idx = vis.first_line + slot.to_u64()
+        let prep: Option<engine.VisibleLinePayload> = try es.tabs[i].vp.prepare_line(
+            es.tabs[i].ed.buffer(),
+            line_idx,
+            empty_styles.view_of(),
+            .Some(es.tabs[i].ed.selections()),
+        )
+        if move prep is .Some(p) {
+            let sel_pairs = Vec.with_capacity<u32>(p.selection_spans.len() * 2u64)
+            for sp in p.selection_spans {
+                sel_pairs.push(sp.start_u16)
+                sel_pairs.push(sp.len_u16)
+            }
+            let caret_u16 = if p.carets_u16.is_empty() { -1i32 } else { p.carets_u16[0u64].to_i32() }
+            let _ = native.ViewportHost.push_line(
+                h, slot, line_idx, p.text_utf16, empty_u32, sel_pairs, caret_u16,
+            )
+        }
+    }
+    let _ = native.ViewportHost.end_frame(h)
+
+    // Update IME composition underline and active caret position.
+    let prim = es.tabs[i].ed.primary_selection()
+    let caret_pos: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(prim.head))
+    if caret_pos is .Some(cp) {
+        native.ViewportHost.set_caret(h, cp.line, cp.col_utf16.to_u32())
+    }
+    match es.tabs[i].ed.composition_range() {
+        .Some(cr) => {
+            let s_pos: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(cr.start))
+            let e_pos: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(cr.end))
+            match (s_pos, e_pos) {
+                (.Some(sp), .Some(ep)) if sp.line == ep.line && ep.col_utf16 >= sp.col_utf16 => {
+                    native.ViewportHost.set_composition(h, sp.line, sp.col_utf16.to_u32(), (ep.col_utf16 - sp.col_utf16).to_u32())
+                }
+                _ => native.ViewportHost.set_composition(h, 0u64, 0u32, 0u32)
+            }
+        }
+        .None => native.ViewportHost.set_composition(h, 0u64, 0u32, 0u32)
+    }
+
+    // Update UI Automation accessible snapshot (bounded to avoid copying huge files on every keystroke).
+    if es.tabs[i].ed.byte_len() <= 262144u64 {
+        let snap: Option<engine.AccessibleSnapshot> = try es.tabs[i].ed.accessible_snapshot()
+        if move snap is .Some(acc) {
+            let title = if es.tabs[i].path.is_empty() {
+                "Untitled"
+            } else {
+                std.path.file_name_in(.Windows, es.tabs[i].path) ?? es.tabs[i].path.clone()
+            }
+            let name_u16 = std.utf16.utf8_to_utf16(title)
+            native.ViewportHost.set_accessible(h, name_u16, acc.text_utf16, acc.sel_start_u16, acc.sel_end_u16, 0)
+        }
+    }
+}
+
+fn engine_activate(mut es: EngineSession, i: u64) needs { native.Desktop, native.ViewportHost } {
+    es.active = i
+    native.Desktop.select(i)
+    engine_label_tab(es, i)
+    engine_sync_viewport(mut es)
+}
+
+fn engine_append_tab(mut es: EngineSession, move doc: Document) -> bool needs { native.Desktop, native.ViewportHost } {
+    if native.Desktop.reserve() == 0 {
+        warn("Could not create an editor for this document.")
+        return false
+    }
+    let i = es.tabs.len()
+    let _ = native.Desktop.load(i, wide(""))
+    es.tabs.push(engine_tab_from_doc(move doc))
+    engine_activate(mut es, i)
+    true
+}
+
+fn engine_open_path(mut es: EngineSession, file: str) needs { native.Desktop, native.ViewportHost, std.sys.Fs, native.Legacy } {
+    let buf = Vec.filled<u16>(32768u64, 0u16)
+    let n = native.Desktop.fullpath(wide(file), mut buf)
+    if n == 0u64 || n >= buf.len() {
+        warn("Cannot resolve this file path.")
+        return
+    }
+    let path = std.utf16.utf16_to_utf8_strict(buf[0u64..n]) ?? file.clone()
+    if es.find(path) is .Some(i) {
+        engine_activate(mut es, i)
+        return
+    }
+    let loaded: Option<Document> = try read_file(path)
+    if move loaded is .Some(doc) {
+        let _ = engine_append_tab(mut es, move doc)
+    } else {
+        warn("Cannot open $path\n\nCheck access and file type. Binary files and malformed Unicode are unsupported.")
+    }
+}
+
+fn engine_save(mut es: EngineSession, i: u64, save_as: bool) -> bool needs { native.Desktop, std.sys.Fs, native.Legacy } {
+    let path = es.tabs[i].path.clone()
+    if save_as || path.is_empty() {
+        if native.Desktop.choose(1) == 0 { return false }
+        path = fetch(2) ?? ""
+        if path.is_empty() { return false }
+        if es.find(path) is .Some(other) && other != i {
+            warn("That file is open in another tab.")
+            return false
+        }
+    }
+    if path == es.tabs[i].path {
+        let current = try std.sys.Fs.read(path)
+        let changed = match current {
+            .Ok(raw) => std.hash.xxh64(raw, 0) != es.tabs[i].fingerprint
+            .Err(_) => true
+        }
+        if changed && message(1, "$path changed on disk or is unavailable.\nOverwrite it with this tab? Choose No to keep both versions and use Save As.") != 6 {
+            return false
+        }
+    }
+    let written: Option<()> = try store_engine_tab(mut es.tabs[i], path)
+    if written.is_none() {
+        warn("Unable to save $path. Check file access or try UTF-8 if the encoding cannot represent this text.")
+        return false
+    }
+    true
+}
+
+fn engine_persist(es: EngineSession, path: str) -> bool needs { native.Desktop, std.sys.Fs } {
+    if (try checkpoint_engine(es, path)).is_ok() { return true }
+    warn("Could not back up the session to $path. Save your work before exiting.")
+    false
+}
+
+fn engine_close_active(mut es: EngineSession, mut history: Vec<Document>) {
+    let .Some(tab) = es.tabs.try_remove(es.active) else { return }
+    history.push(tab.to_document(true))
+    let bytes = 0u64
+    for closed in history { bytes += closed.text.len() }
+    while history.len() > 1u64 && (history.len() > 20u64 || bytes > 16777216u64) {
+        bytes -= history[0u64].text.len()
+        let _ = history.try_remove(0u64)
+    }
+    if es.active >= es.tabs.len() && es.active > 0u64 { es.active -= 1u64 }
+}
+
+fn engine_read_clipboard(h: u64) -> str needs { native.ViewportHost } {
+    let empty = Vec.new<u16>()
+    let need = native.ViewportHost.clip_get(h, mut empty)
+    if need == 0u32 { return "" }
+    let buf = Vec.filled<u16>(need.to_u64() + 1u64, 0u16)
+    let got = native.ViewportHost.clip_get(h, mut buf)
+    let count = if got.to_u64() < buf.len() { got.to_u64() } else { buf.len() - 1u64 }
+    std.utf16.utf16_to_utf8_strict(buf[0u64..count]) ?? ""
+}
+
+fn engine_write_clipboard(h: u64, text: str) needs { native.ViewportHost } {
+    let units = std.utf16.utf8_to_utf16(text)
+    let _ = native.ViewportHost.clip_set(h, units)
+}
+
+fn engine_apply_command(mut es: EngineSession, move cmd: engine.InputCommand) -> bool needs { native.ViewportHost } {
+    let i = es.active
+    let h = native.ViewportHost.active_handle()
+    let outcome: Option<engine.InputOutcome> = try es.tabs[i].ed.dispatch(move cmd)
+    if move outcome is .Some(out) {
+        if move out.clipboard_write is .Some(clip) && h != 0u64 {
+            engine_write_clipboard(h, clip)
+        }
+        if out.text_changed {
+            es.tabs[i].dirty = true
+        }
+        return out.text_changed || out.selection_changed
+    }
+    false
+}
+
+fn motion_from_code(code: u64) -> engine.CursorMotion {
+    match code {
+        0u64 => .Left
+        1u64 => .Right
+        2u64 => .WordLeft
+        3u64 => .WordRight
+        4u64 => .Up
+        5u64 => .Down
+        6u64 => .LineStartSmart
+        7u64 => .LineEnd
+        8u64 => .DocStart
+        9u64 => .DocEnd
+        10u64 => .PageUp { lines: 20u64 }
+        _ => .PageDown { lines: 20u64 }
+    }
+}
+
+/// Drain translated Win32 keyboard, mouse, and IME events from the active `NpViewport`.
+fn engine_drain_input(mut es: EngineSession) -> bool needs { native.ViewportHost } {
+    let h = native.ViewportHost.active_handle()
+    if h == 0u64 || es.tabs.is_empty() { return false }
+    let meta = Vec.filled<u64>(7u64, 0u64)
+    let tbuf = Vec.filled<u16>(256u64, 0u16)
+    let any_changed = false
+    loop {
+        let ret = native.ViewportHost.poll_event(h, mut meta, mut tbuf)
+        if ret <= 0 { break }
+        let kind = meta[0u64]
+        let motion = meta[1u64]
+        let mods = meta[2u64]
+        let clicks = meta[3u64]
+        let line_idx = meta[4u64]
+        let col_u16 = meta[5u64]
+        let cursor_u16 = meta[6u64]
+        let tlen = (ret - 1).to_u64()
+        let text = if tlen > 0u64 { std.utf16.utf16_to_utf8_strict(tbuf[0u64..tlen]) ?? "" } else { "" }
+
+        let changed = match kind {
+            1u64 => engine_apply_command(mut es, .Move { motion: motion_from_code(motion), extend: (mods & 1u64) != 0u64 })
+            2u64 => engine_apply_command(mut es, .InsertText { text: move text })
+            3u64 => engine_apply_command(mut es, .Backspace)
+            4u64 => engine_apply_command(mut es, .DeleteForward)
+            5u64 => engine_apply_command(mut es, .DeleteWordBackward)
+            6u64 => engine_apply_command(mut es, .DeleteWordForward)
+            7u64 => engine_apply_command(mut es, .InsertNewline)
+            8u64 => engine_apply_command(mut es, .InsertText { text: "\t" })
+            9u64 => engine_apply_command(mut es, .CollapseSelections)
+            10u64 => engine_apply_command(mut es, .Undo)
+            11u64 => engine_apply_command(mut es, .Redo)
+            12u64 => engine_apply_command(mut es, .Cut)
+            13u64 => engine_apply_command(mut es, .Copy)
+            14u64 => {
+                let clip = engine_read_clipboard(h)
+                engine_apply_command(mut es, .Paste { text: move clip })
+            }
+            15u64 => engine_apply_command(mut es, .SelectAll)
+            16u64 => {
+                let i = es.active
+                let bo: Option<engine.ByteOffset> = try es.tabs[i].ed.buffer().utf16_pos_to_byte(engine.Utf16Pos.new(line_idx, col_u16))
+                if bo is .Some(off) {
+                    if clicks >= 3u64 {
+                        engine_apply_command(mut es, .SelectLineAt { line: line_idx })
+                    } else if clicks == 2u64 {
+                        engine_apply_command(mut es, .SelectWordAt { offset: off.value })
+                    } else if (mods & 4u64) != 0u64 {
+                        engine_apply_command(mut es, .AddCaret { offset: off.value })
+                    } else if (mods & 1u64) != 0u64 {
+                        engine_apply_command(mut es, .ExtendTo { offset: off.value })
+                    } else {
+                        engine_apply_command(mut es, .SetCaret { offset: off.value })
+                    }
+                } else { false }
+            }
+            17u64 => {
+                let i = es.active
+                let bo: Option<engine.ByteOffset> = try es.tabs[i].ed.buffer().utf16_pos_to_byte(engine.Utf16Pos.new(line_idx, col_u16))
+                if bo is .Some(off) {
+                    engine_apply_command(mut es, .ExtendTo { offset: off.value })
+                } else { false }
+            }
+            18u64 => engine_apply_command(mut es, .ImeStart)
+            19u64 => {
+                let cur_b = (try engine.utf16_to_utf8_byte(text, engine.Utf16Offset.new(cursor_u16))).ok().map { move x => x.value } ?? text.len()
+                engine_apply_command(mut es, .ImeUpdate { text: move text, cursor_rel_bytes: cur_b })
+            }
+            20u64 => engine_apply_command(mut es, .ImeCommit { text: move text })
+            21u64 => engine_apply_command(mut es, .ImeCancel)
+            _ => false
+        }
+        if changed { any_changed = true }
+    }
+    any_changed
+}
+
+/// Main event loop for the Blood-engine backend, handling the exact same application commands
+/// as `app/events.blood` (RichEdit) with a single authoritative `engine.Editor` per tab.
+fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.Desktop, native.ViewportHost, std.sys.Fs, native.Legacy } {
+    let history = Vec.new<Document>()
+    engine_appearance(es)
+    let selected = es.active
+    for i in 0u64..es.tabs.len() {
+        if native.Desktop.reserve() == 0 {
+            warn("Could not restore all tabs. The session file was left unchanged.")
+            return
+        }
+        let _ = native.Desktop.load(i, wide(""))
+        engine_label_tab(es, i)
+    }
+    if !es.tabs.is_empty() {
+        engine_activate(mut es, selected)
+    }
+    for file in args {
+        engine_open_path(mut es, file)
+    }
+    if es.tabs.is_empty() && !engine_append_tab(mut es, Document {}) { return }
+    native.Desktop.schedule()
+    let pending = true
+
+    loop {
+        let cmd = native.Desktop.next()
+        let i = es.active
+        if cmd == 95 {
+            if engine_drain_input(mut es) {
+                if !pending { native.Desktop.schedule() }
+                pending = true
+                engine_label_tab(es, es.active)
+                engine_sync_viewport(mut es)
+            }
+            continue
+        }
+        if cmd == 91 && !pending { continue }
+        if cmd == 91 || cmd == 0 {
+            let ok = engine_persist(es, path)
+            if cmd == 0 && (ok || message(1, "Quit without a session backup? Unsaved notes could be lost.") == 6) { break }
+            pending = !ok
+            if pending { native.Desktop.schedule() }
+            continue
+        }
+        if !pending { native.Desktop.schedule() }
+        pending = true
+
+        if cmd >= 1000 {
+            let index = (cmd - 1000).to_u64()
+            if index < es.tabs.len() { engine_activate(mut es, index) }
+        } else if cmd == 1 {
+            let _ = engine_append_tab(mut es, Document {})
+        } else if cmd == 2 || cmd == 11 {
+            if cmd == 11 || native.Desktop.choose(0) != 0 {
+                let file = fetch(2) ?? ""
+                if !file.is_empty() { engine_open_path(mut es, file) }
+            }
+        } else if cmd == 12 && native.Desktop.choose(0) != 0 {
+            let source = fetch(2) ?? ""
+            let docs: Option<Vec<Document>> = try import_notes(source)
+            if docs is .Some(notes) {
+                if notes.is_empty() { warn("No readable tabs were found in that session.") }
+                for doc in notes {
+                    let imported = doc.clone()
+                    if !doc.path.is_empty() && es.find(doc.path).is_some() {
+                        if !doc.dirty { continue }
+                        imported.path = ""
+                    }
+                    if !engine_append_tab(mut es, move imported) { break }
+                }
+            } else {
+                warn("Unable to import the NotepadGo session. Select its session.json with the backup folder alongside it.")
+            }
+        } else if cmd == 3 || cmd == 4 {
+            let _ = engine_save(mut es, i, cmd == 4)
+        } else if cmd == 5 {
+            for j in 0u64..es.tabs.len() {
+                if es.tabs[j].dirty {
+                    engine_activate(mut es, j)
+                    if es.active != j || !engine_save(mut es, j, false) { break }
+                    engine_label_tab(es, j)
+                }
+            }
+            engine_activate(mut es, i)
+        } else if cmd == 6 {
+            if es.tabs[i].dirty {
+                let answer = message(2, "Save changes before closing this tab?")
+                if answer != 7 && (answer != 6 || !engine_save(mut es, i, false)) { continue }
+            }
+            native.Desktop.remove(i)
+            engine_close_active(mut es, mut history)
+            if es.tabs.is_empty() && !engine_append_tab(mut es, Document {}) { return }
+            let next = es.active
+            engine_activate(mut es, next)
+        } else if cmd == 7 && !history.is_empty() {
+            let last = history.len() - 1u64
+            let reopened = history[last].clone()
+            if !reopened.path.is_empty() && es.find(reopened.path).is_some() {
+                reopened.path = ""
+                reopened.dirty = true
+            }
+            if engine_append_tab(mut es, move reopened) { let _ = history.try_remove(last) }
+        } else if cmd == 8 || cmd == 9 {
+            let n = es.tabs.len()
+            let next = if cmd == 8 { (i + 1u64) % n } else { (i + n - 1u64) % n }
+            engine_activate(mut es, next)
+        } else if cmd >= 20 && cmd <= 21 {
+            es.theme = (cmd - 20).to_u64()
+        } else if cmd == 27 { es.theme = if es.theme == 1u64 { 0u64 } else { 1u64 } }
+        else if cmd == 28 { es.wrap = !es.wrap }
+        else if cmd == 29 { es.pinned = !es.pinned }
+        else if cmd == 30 { es.zoom = std.num.min(300u64, es.zoom + 10u64) }
+        else if cmd == 31 { es.zoom = std.num.max(50u64, es.zoom - 10u64) }
+        else if cmd == 32 { es.zoom = 100u64 }
+        else if cmd == 36 { es.theme = 7u64 }
+        else if cmd == 70 { let _ = engine_apply_command(mut es, .Undo) }
+        else if cmd == 71 { let _ = engine_apply_command(mut es, .Redo) }
+        else if cmd == 72 { let _ = engine_apply_command(mut es, .Cut) }
+        else if cmd == 73 { let _ = engine_apply_command(mut es, .Copy) }
+        else if cmd == 74 {
+            let h = native.ViewportHost.active_handle()
+            let clip = if h != 0u64 { engine_read_clipboard(h) } else { "" }
+            let _ = engine_apply_command(mut es, .Paste { text: move clip })
+        }
+        else if cmd == 75 { let _ = engine_apply_command(mut es, .DeleteForward) }
+        else if cmd == 76 { let _ = engine_apply_command(mut es, .SelectAll) }
+        else if cmd == 77 {
+            let dbuf = Vec.filled<u16>(96u64, 0u16)
+            let dn = native.ViewportHost.datetime_text(mut dbuf)
+            if dn > 0u32 {
+                let stamp = std.utf16.utf16_to_utf8_strict(dbuf[0u64..dn.to_u64()]) ?? ""
+                if !stamp.is_empty() {
+                    let _ = engine_apply_command(mut es, .InsertText { text: move stamp })
+                }
+            }
+        }
+        else if cmd >= 200 && cmd <= 219 {
+            es.tabs[i].encoding = legacy_name(cmd)
+            es.tabs[i].dirty = true
+        } else if cmd >= 300 && cmd <= 319 {
+            let file = es.tabs[i].path.clone()
+            if file.is_empty() || es.tabs[i].dirty {
+                warn("Save this tab before reloading its bytes with another encoding.")
+                continue
+            }
+            let loaded: Option<Document> = try read_legacy(file, legacy_name(cmd - 100))
+            if move loaded is .Some(doc) {
+                es.tabs[i] = engine_tab_from_doc(move doc)
+            } else { warn("Could not read this file in the selected encoding.") }
+        } else if cmd >= 60 && cmd <= 66 {
+            if cmd <= 62 {
+                es.tabs[i].eol = match cmd { 60 => "CRLF", 61 => "LF", _ => "CR" }
+            } else {
+                es.tabs[i].encoding = match cmd { 63 => "UTF-8", 64 => "UTF-8 BOM", 65 => "UTF-16 LE", _ => "UTF-16 BE" }
+            }
+            es.tabs[i].dirty = true
+        }
+        if cmd >= 20 && cmd <= 36 { engine_appearance(es) }
+        engine_label_tab(es, es.active)
+        engine_sync_viewport(mut es)
+    }
+}

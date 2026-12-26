@@ -9,7 +9,7 @@ try {
         $exe = Join-Path $dir "$test.exe"
         $sources = @("native/tests/$test.c")
         $extra = @()
-        if ($test -eq 'viewport' -or $test -eq 'input') {
+        if ($test -eq 'commands' -or $test -eq 'viewport' -or $test -eq 'input') {
             $sources += 'native/viewport.cpp'
             $extra = @('-fno-exceptions', '-fno-rtti', '-lole32', '-loleaut32', '-ld2d1', '-ldwrite', '-limm32', '-luiautomationcore')
         }

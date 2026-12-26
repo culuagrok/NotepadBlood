@@ -2096,6 +2096,10 @@ void np_vp_set_input_callback(NpViewport *vp, NpInputCallback cb, void *user) {
     vp->input_user = user;
 }
 
+int np_vp_has_input(const NpViewport *vp) {
+    return (vp && vp->input_count > 0) ? 1 : 0;
+}
+
 int np_vp_poll_input(NpViewport *vp, NpInputEvent *out) {
     if (!vp || !out || vp->input_count == 0) return 0;
     *out = vp->input_q[vp->input_head];
@@ -2213,6 +2217,85 @@ uint32_t np_clipboard_get_utf16(HWND owner, wchar_t *buf, uint32_t cap) {
     }
     CloseClipboard();
     return len;
+}
+
+int32_t np_vp_poll_event_ffi(uint64_t handle, uint64_t *out_u64, size_t u64_len,
+                             uint16_t *out_text, size_t text_cap) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (!vp || !out_u64 || u64_len < 7) return 0;
+    NpInputEvent ev;
+    if (!np_vp_poll_input(vp, &ev)) return 0;
+    out_u64[0] = ev.kind;
+    out_u64[1] = ev.motion;
+    out_u64[2] = ev.modifiers;
+    out_u64[3] = ev.click_count;
+    out_u64[4] = ev.line_index;
+    out_u64[5] = ev.col_u16;
+    out_u64[6] = ev.cursor_u16;
+    uint32_t n = ev.text_len;
+    if (out_text && text_cap > 0) {
+        uint32_t copy_n = n < (uint32_t)text_cap ? n : (uint32_t)text_cap;
+        if (copy_n > 0) memcpy(out_text, ev.text, copy_n * sizeof(uint16_t));
+    }
+    return (int32_t)(n + 1); // >= 1 indicates an event was returned; text len = ret - 1
+}
+
+void np_vp_set_composition_ffi(uint64_t handle, uint64_t line_index, uint32_t start_u16, uint32_t len_u16) {
+    np_vp_set_composition((NpViewport *)(uintptr_t)handle, line_index, start_u16, len_u16);
+}
+
+void np_vp_set_caret_ffi(uint64_t handle, uint64_t line_index, uint32_t col_u16) {
+    np_vp_set_active_caret((NpViewport *)(uintptr_t)handle, line_index, col_u16);
+}
+
+void np_vp_set_acc_ffi(uint64_t handle, const uint16_t *name, size_t name_len,
+                       const uint16_t *text, size_t text_len,
+                       uint32_t sel_start, uint32_t sel_end, int32_t read_only) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (!vp) return;
+    wchar_t nbuf[256];
+    size_t n = name_len < 255 ? name_len : 255;
+    if (name && n > 0) {
+        memcpy(nbuf, name, n * sizeof(wchar_t));
+        nbuf[n] = 0;
+    } else {
+        wcsncpy_s(nbuf, 256, L"Text Editor", _TRUNCATE);
+    }
+    np_vp_set_accessible_state(vp, nbuf, (const wchar_t *)text, (uint32_t)text_len, sel_start, sel_end, read_only);
+}
+
+void np_vp_size_ffi(uint64_t handle, uint32_t *out_u32, size_t len) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (!vp || !out_u32 || len < 3) return;
+    out_u32[0] = vp->width_px;
+    out_u32[1] = vp->height_px;
+    out_u32[2] = vp->dpi;
+}
+
+int32_t np_vp_clip_set_ffi(uint64_t handle, const uint16_t *text, size_t len) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    HWND owner = vp ? vp->hwnd : NULL;
+    return np_clipboard_set_utf16(owner, (const wchar_t *)text, (uint32_t)len);
+}
+
+uint32_t np_vp_clip_get_ffi(uint64_t handle, uint16_t *buf, size_t cap) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    HWND owner = vp ? vp->hwnd : NULL;
+    return np_clipboard_get_utf16(owner, (wchar_t *)buf, (uint32_t)cap);
+}
+
+uint32_t np_vp_datetime_ffi(uint16_t *buf, size_t cap) {
+    if (!buf || cap < 2) return 0;
+    WCHAR stamp[96];
+    int n = GetTimeFormatW(LOCALE_USER_DEFAULT, TIME_NOSECONDS, NULL, NULL, stamp, 48);
+    if (n <= 0) return 0;
+    stamp[n - 1] = L' ';
+    if (!GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, NULL, NULL, stamp + n, 48)) return 0;
+    size_t len = wcslen(stamp);
+    if (len >= cap) len = cap - 1;
+    memcpy(buf, stamp, len * sizeof(wchar_t));
+    buf[len] = 0;
+    return (uint32_t)len;
 }
 
 } // extern "C"
