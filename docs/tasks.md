@@ -31,10 +31,15 @@ The source is the sibling `mygo-notepad` checkout. Keep its files and its sessio
 
 - [ ] Line numbers, current-line highlight, outline sidebar and colored sticky notes with icons.
 - [ ] Cross-window search and Quick Open including recent and nearby files.
-- [ ] In-editor Markdown presentation, draggable tracker cards, inline row management and reminder snooze.
+- [ ] Live Markdown editing, step 1: style the text in the editor as NotepadGo does. Show large headings, bold, italic and code, hide the marks except on lines with a caret, and make checkboxes clickable. Put this on Ctrl+Shift+V and keep the split view as its own command.
+  - RichEdit runs in plain-text mode (`TM_PLAINTEXT` in `np_add`), which allows one format per document, so this needs rich-text mode.
+  - Keep styling out of undo and the unsaved marker, paste as plain text, save the same text, and stay fast on large files.
+  - Reference: `internal/app/livepreview.go` in the `mygo-notepad` checkout.
+- [ ] Live Markdown editing, step 2: draw tables, pictures, math, diagrams and tracker cards in place of their source, and click to edit. RichEdit cannot replace text with drawn content, so decide first between overlays and a custom editor control.
+- [ ] Draggable tracker cards, inline row management and reminder snooze.
 - [ ] Per-note backgrounds, SVG background input, drag placement, paper ruling styles and bundled handwriting fonts.
 - [ ] Restore window positions and closed-tab undo stacks. Import Go preferences, layout and alert history.
-- [ ] Public Blood release channel. No feed or signing identity has been configured.
+- [ ] Sign the released executable and let the app check GitHub for updates. Releases are published by hand for now.
 - [ ] macOS and Linux ports.
 
 ## Performance

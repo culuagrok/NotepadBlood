@@ -20,6 +20,7 @@ try {
     Copy-Item native/vendor/WebView2Loader.dll build/
     New-Item -ItemType Directory -Force build/licenses | Out-Null
     Copy-Item native/vendor/WebView2-LICENSE.txt build/licenses/
+    Copy-Item LICENSE build/licenses/NotepadBlood-LICENSE.txt
     foreach ($lib in 'mathjax','pele') {
         Copy-Item "assets/render/$lib/LICENSE" "build/licenses/$lib-LICENSE.txt"
     }

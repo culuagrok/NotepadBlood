@@ -11,7 +11,7 @@ From the project root, run
 .\build\NotepadBlood.exe
 ~~~
 
-The script checks the package, runs Blood tests with `-Test`, builds the executable, and embeds the icon, timestamp and offline renderer. Release builds create `build\NotepadBlood-win-x64.zip` with the x64 loader and license notices. Extract it to a writable directory. Use `-Dev` for an unoptimized executable. Close running copies before rebuilding. A direct `blood build` skips resource embedding and packaging.
+The script checks the package, runs Blood tests with `-Test`, builds the executable, and embeds the icon, version details from `package.blood`, timestamp and offline renderer. Release builds create `build\NotepadBlood-win-x64.zip` with the x64 loader and license notices. Extract it to a writable directory. Use `-Dev` for an unoptimized executable. Close running copies before rebuilding. A direct `blood build` skips resource embedding and packaging.
 
 The x64 loader, SDK header and license in `native/vendor` come from Microsoft.Web.WebView2 1.0.2903.40. The NuGet archive SHA-256 is `EF128016DD1E51C59178C827ED5B8AA3322C57AFA8675D930F8109505542AD74`. The source project's MathJax and Pele bundles and notices are in `assets/render`.
 
