@@ -1,10 +1,27 @@
 # Windows editor benchmark · 26 December 2026
 
+## Windows feature build
+
+The portable build adds multi-cursor editing, trackers, syntax highlighting, secondary windows and offline diagram and math rendering. It loads WebView2 only when a Markdown preview requests rich content. These startup tests leave preview and background images off. They do not measure the memory of a running WebView or additional windows.
+
+| Document | Blood ready | Go ready | Blood working set | Go working set |
+| --- | ---: | ---: | ---: | ---: |
+| Blank | 85.0 ms | 119.6 ms | 18.39 MiB | 55.55 MiB |
+| 64 KiB | 103.3 ms | 135.5 ms | 19.42 MiB | 62.88 MiB |
+| 1 MiB | 362.8 ms | 144.8 ms | 24.40 MiB | 65.59 MiB |
+| 10 MiB diagnostic | 2.90 s | 0.185 s | 62.3 MiB | 96.1 MiB |
+
+Medians use eight measured pairs after warm-up, except for one 10 MiB probe. Blood reached a responsive window sooner for all eight blank and small-file pairs. Go reached it sooner in every 1 MiB pair. Blood had the smaller working set in every pair. The Blood executable is 3,271,680 bytes, plus a 165,968-byte WebView2 loader. The ZIP including notices is 1,411,542 bytes.
+
+[Raw results](../logs/benchmark-20261226-123915.csv) · [Medians](../logs/benchmark-20261226-123915-summary.csv) · [Build hashes](../logs/benchmark-20261226-123915.json) · [10 MiB probe](../logs/benchmark-20261226-124020.csv)
+
+## Earlier streaming optimization
+
 **The streaming loader cut 10 MiB startup from 62.29 seconds to a median of 2.87 seconds.** For 1 MiB, the median fell from 945 ms to 389 ms. Blood used less resident memory in every repeated pair. Go still reached a responsive window sooner for both larger files.
 
 ## Launch to responsive window
 
-| Document | Blood before | Blood after | Go in the latest run | Blood time saved |
+| Document | Blood before | Blood after | Go in the earlier run | Blood time saved |
 | --- | ---: | ---: | ---: | ---: |
 | Blank | 116.5 ms | 112.4 ms | 149.1 ms | 3.6% |
 | 64 KiB | 143.2 ms | 127.3 ms | 170.2 ms | 11.1% |

@@ -13,16 +13,26 @@ The source is the sibling `mygo-notepad` checkout. Keep its files and its sessio
 - [x] Import NotepadGo sessions and unsaved backup text without changing the source.
 - [x] Build, run tests, smoke-test the Windows editor and document limitations.
 - [x] Add live split Markdown preview, seven themes, paper and compact sticky modes.
-- [x] Support 18 Windows legacy code pages and check for lossy saves.
+- [x] Support 20 legacy encodings and check for lossy saves.
 
-## Follow-up parity work
+## Added Windows features
 
-- [ ] Multi-cursor editing, regex search, directory search and keybinding preferences.
-- [ ] Syntax coloring and inline Markdown, diagram and math rendering.
-- [ ] Interactive trackers, reminders and calendars.
-- [ ] Multiple windows, independent sticky notes, backgrounds and full appearance preferences.
-- [ ] UTF-7 and ISO-2022-JP conversions, platform ports, packaging and updates.
+- [x] Regular expression search and replace, selection limits, Find All, recursive folder search and multi-cursor editing.
+- [x] Syntax coloring, fonts, custom colors, editable keyboard shortcuts and background images.
+- [x] Separate windows and sticky notes with independent draft recovery. Move tabs by menu or drag.
+- [x] Render supported Mermaid diagrams and LaTeX formulas offline in split preview.
+- [x] Tracker actions, dates, calendar, opt-in reminders and peak-hours display.
+- [x] UTF-7 and ISO-2022-JP save, reload and session import.
+- [x] Portable Windows ZIP and optional checks for signed builds in a local folder.
 
+## Remaining differences from NotepadGo
+
+- [ ] Cross-window search and Quick Open including recent and nearby files.
+- [ ] In-editor Markdown presentation, draggable tracker cards, inline row management and reminder snooze.
+- [ ] Per-note backgrounds, SVG background input, drag placement, paper ruling styles and bundled handwriting fonts.
+- [ ] Restore window positions and closed-tab undo stacks. Import Go preferences, layout and alert history.
+- [ ] Public Blood release channel. No feed or signing identity has been configured.
+- [ ] macOS and Linux ports.
 
 ## Performance
 

@@ -1,1 +1,4 @@
 * text=auto eol=lf
+# Preserve third-party SDK and generated renderer bytes on checkout.
+native/vendor/** -text -diff
+assets/render/*/*.global.js -text -diff

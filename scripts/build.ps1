@@ -17,6 +17,15 @@ try {
     $mode = if ($Dev) { '--dev' } else { '--release' }
     Invoke-BloodStep @('build', $mode, '-o', 'build/NotepadBlood.exe')
     & "$PSScriptRoot/icon.ps1" (Resolve-Path build/NotepadBlood.exe).Path
+    Copy-Item native/vendor/WebView2Loader.dll build/
+    New-Item -ItemType Directory -Force build/licenses | Out-Null
+    Copy-Item native/vendor/WebView2-LICENSE.txt build/licenses/
+    foreach ($lib in 'mathjax','pele') {
+        Copy-Item "assets/render/$lib/LICENSE" "build/licenses/$lib-LICENSE.txt"
+    }
+    if (!$Dev) {
+        Compress-Archive -Path build/NotepadBlood.exe,build/WebView2Loader.dll,build/licenses -DestinationPath build/NotepadBlood-win-x64.zip -Force
+    }
     "[$(Get-Date -Format o)] Ready: build/NotepadBlood.exe" | Tee-Object -Append $log
 } finally {
     $env:Path = $oldPath

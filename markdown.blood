@@ -116,11 +116,12 @@ fn markdown(text: str) -> Markdown {
 
 fn show_preview(text: str, enabled: bool) needs { Desktop } {
     if !enabled {
-        Desktop.preview(0, wide(""), Vec.new<u64>())
+        Desktop.preview(0, wide(""), Vec.new<u64>(), wide(""))
         return
     }
     let doc = markdown(text)
-    Desktop.preview(1, wide(doc.body), doc.spans)
+    let rich = text.contains("mermaid") || text.contains("$$") || text.contains("\\(") || text.contains("\\[")
+    Desktop.preview(1, wide(doc.body), doc.spans, if rich { wide(text) } else { wide("") })
 }
 
 test "markdown maps rich text positions across emoji and hard breaks" {

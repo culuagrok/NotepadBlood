@@ -51,6 +51,10 @@ try {
         }
     }
     Add-IconResource 14 1 $group.BaseStream.ToArray()
+    Add-IconResource 10 201 ([IO.File]::ReadAllBytes("$PSScriptRoot\..\assets\render\mathjax\mathjax.global.js"))
+    Add-IconResource 10 202 ([IO.File]::ReadAllBytes("$PSScriptRoot\..\assets\render\pele\pele.global.js"))
+    Add-IconResource 10 203 ([IO.File]::ReadAllBytes("$PSScriptRoot\..\assets\render\preview.js"))
+    Add-IconResource 10 204 ([BitConverter]::GetBytes([DateTime]::UtcNow.Ticks))
     $discard = $false
 } finally {
     $source.Dispose()

@@ -25,6 +25,8 @@ fn legacy_name(cmd: i32) -> str {
         215 => "GB18030"
         216 => "Big5"
         217 => "EUC-KR"
+        218 => "UTF-7"
+        219 => "ISO-2022-JP"
         _ => ""
     }
 }
@@ -49,6 +51,8 @@ fn legacy_code(enc: str) -> i32 {
         "GB18030" => 54936
         "Big5" => 950
         "EUC-KR" => 949
+        "UTF-7" => 65000
+        "ISO-2022-JP" => 50220
         _ => 0
     }
 }
@@ -56,6 +60,7 @@ fn legacy_code(enc: str) -> i32 {
 fn legacy_text(cp: i32, raw: [u8]) -> str needs { Legacy } fails { std.Malformed } {
     if cp == 0 { fail std.Malformed { at: 0 } }
     if raw.len() == 0 { return "" }
+    if cp == 65000 { return utf7_decode(raw)? }
     let buf = Vec.new<u16>()
     let n = Legacy.decode(cp, raw, mut buf)
     if n == 0 { fail std.Malformed { at: 0 } }
@@ -70,6 +75,7 @@ fn legacy_bytes(cp: i32, text: str) -> Vec<u8> needs { Legacy } fails { std.Malf
     if cp == 0 { fail std.Malformed { at: 0 } }
     let buf = Vec.new<u8>()
     if text.is_empty() { return buf }
+    if cp == 65000 { return utf7_encode(text) }
     let units = std.utf16.utf8_to_utf16(text)
     let n = Legacy.encode(cp, units, mut buf)
     if n == 0 { fail std.Malformed { at: 0 } }
@@ -120,7 +126,7 @@ test "legacy multibyte input preserves characters and rejects truncation" {
 test "legacy menu encodings round trip representative text" {
     provide { Legacy } {
         let samples = ["€", "Ñ", "€", "Č", "Ж", "Ж", "Ω", "Ğ", "א", "ب", "ก", "Đ",
-                       "あ", "あ", "汉", "📝", "漢", "한"]
+                       "あ", "あ", "汉", "📝", "漢", "한", "日本語📝+", "日本語"]
         for i in 0..samples.len() {
             let name = legacy_name(200 + i.to_i32())
             let cp = legacy_code(name)
@@ -128,5 +134,91 @@ test "legacy menu encodings round trip representative text" {
             let bytes: Option<Vec<u8>> = try legacy_bytes(cp, samples[i])
             assert bytes.is_some()
         }
+    }
+}
+
+// RFC 2152 direct characters, including optional punctuation. Windows'
+// UTF-7 converter cannot signal invalid sequences, so decode strictly here.
+fn utf7_direct(u: u16) -> bool {
+    u == 9 || u == 10 || u == 13 || (u >= 32 && u <= 125 && u != 92)
+}
+
+fn utf7_encode(text: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    let shifted = std.bytes.Bytes.new()
+    for u in std.utf16.utf8_to_utf16(text) {
+        if !utf7_direct(u) {
+            shifted.push_u16_be(u)
+            continue
+        }
+        if shifted.len() > 0 {
+            out.push_byte(43)
+            out.push_str(std.enc.base64_str(shifted.view_of(), .StandardNoPad))
+            out.push_byte(45)
+            shifted.clear()
+        }
+        out.push_byte(u.to_u8())
+        if u == 43 { out.push_byte(45) }
+    }
+    if shifted.len() > 0 {
+        out.push_byte(43)
+        out.push_str(std.enc.base64_str(shifted.view_of(), .StandardNoPad))
+        out.push_byte(45)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn utf7_decode(raw: [u8]) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < raw.len() {
+        let c = raw[i]
+        i += 1
+        if !utf7_direct(c.to_u16()) { fail std.Malformed { at: i-1 } }
+        if c != 43 { out.push_byte(c); continue }
+        if i < raw.len() && raw[i] == 45 {
+            out.push_byte(43)
+            i += 1
+            continue
+        }
+        let start = i
+        while i < raw.len() {
+            let b = raw[i]
+            if !((b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 43 || b == 47) { break }
+            i += 1
+        }
+        let bytes = std.enc.base64_decode_vec(raw[start..i], .StandardNoPad)?
+        if bytes.is_empty() || bytes.len() % 2 != 0 { fail std.Malformed { at: start } }
+        let units = Vec.new<u16>()
+        for j in 0..(bytes.len()/2) {
+            units.push(bytes[2*j].to_u16()*256 + bytes[2*j+1].to_u16())
+        }
+        let run = std.utf16.utf16_to_utf8_strict(units)?
+        if run.contains("\x00") { fail std.Malformed { at: start } }
+        out.push_str(run)
+        if i < raw.len() && raw[i] == 45 { i += 1 }
+    }
+    out.to_str()?
+}
+
+test "legacy UTF-7 includes plus signs, supplementary characters and rejects malformed shifts" {
+    let sample = "A≢Α. + 日本語 🙂"
+    let raw = std.bytes.of_str("A+ImIDkQ-. +- +ZeVnLIqe- +2D3eQg-")
+    assert utf7_encode(sample) == raw
+    assert utf7_decode(raw)? == sample
+    assert utf7_decode(std.bytes.of_str("+ZeVnLIqe."))? == "日本語."
+    for bad in ["+", "+A-", "+AAAAB-", "+2AA-", "あ", "+AAA-"] {
+        assert (try utf7_decode(std.bytes.of_str(bad))).is_err()
+    }
+}
+
+test "legacy ISO-2022-JP validates escapes, pairs and refuses substitutions" {
+    provide { Legacy } {
+        let raw: Vec<u8> = [27,36,66,70,124,75,92,56,108,27,40,66]
+        assert legacy_text(50220, raw)? == "日本語"
+        assert legacy_bytes(50220, "日本語")? == raw
+        assert (try legacy_text(50220, raw[0..2])).is_err()
+        assert (try legacy_text(50220, raw[0..4])).is_err()
+        assert (try legacy_bytes(50220, "🙂")).is_err()
     }
 }

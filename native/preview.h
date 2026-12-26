@@ -37,8 +37,10 @@ static void preview_format(unsigned style, Colors c, WPARAM target) {
     SendMessageW(preview, EM_SETCHARFORMAT, target, (LPARAM)&f);
 }
 
-void np_preview(int enabled, const WCHAR *text, size_t length, const uint64_t *spans, size_t n) {
+void np_preview(int enabled, const WCHAR *text, size_t length, const uint64_t *spans, size_t n, const WCHAR *raw, size_t raw_len) {
     if (!enabled || !length) {
+        web_bounds(NULL);
+        web_render(frame,NULL,0,0,100);
         if (preview) {
             if (GetFocus() == preview && editor) SetFocus(editor);
             preview_finish();
@@ -89,4 +91,5 @@ void np_preview(int enabled, const WCHAR *text, size_t length, const uint64_t *s
     SendMessageW(preview, WM_SETREDRAW, TRUE, 0);
     if (flags & 8) ShowWindow(preview, SW_HIDE);
     InvalidateRect(preview, NULL, TRUE);
+    web_render(frame,raw_len>1?raw:NULL,c.page,c.ink,zoom);
 }

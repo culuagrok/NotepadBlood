@@ -1,5 +1,5 @@
 #requires -Version 7.4
-param([switch]$Capture)
+param([switch]$Capture, [switch]$Features)
 # Exercise only the process started here. It has its own session and fixture.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -24,6 +24,18 @@ public static class SmokeWindow {
 }
 "@
 }
+function Get-TestNote($Parent) {
+    for ($i=0; $i -lt 50; ++$i) {
+        $children = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($Parent.Id) AND Name='NotepadBlood.exe'"
+        foreach ($child in $children) {
+            if ($child.ExecutablePath -ne $exe -or $child.CommandLine -notmatch ' --window \d+$') { continue }
+            $note = Get-Process -Id $child.ProcessId
+            if ($note.MainWindowHandle -and $note.MainWindowTitle.EndsWith('Notepad Blood')) { return $note }
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    throw 'The independent sticky note did not open.'
+}
 function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
     $options = @{
         FilePath = $exe
@@ -33,6 +45,7 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
         PassThru = $true
     }
     if ($First) { $options.ArgumentList = '"Hội An.md"' }
+    $note = $null
     $process = Start-Process @options
     try {
         for ($i = 0; $i -lt 100; $i++) {
@@ -42,9 +55,17 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
             if ($process.MainWindowHandle -and $process.MainWindowTitle.EndsWith('Notepad Blood')) { break }
         }
         if (!$process.MainWindowHandle -or !$process.MainWindowTitle.EndsWith('Notepad Blood')) { throw 'Editor did not initialize.' }
+        if ($Features -and !$First) { $note = Get-TestNote $process }
         foreach ($command in $Commands) {
+            if ($Features -and $command -eq 10) {
+                if (!$note) { $note = Get-TestNote $process }
+                if (![SmokeWindow]::PostMessage($note.MainWindowHandle, 0x111, 10, 0) -or !$note.WaitForExit(8000) -or $note.ExitCode) {
+                    throw 'The sticky note failed to close.'
+                }
+            }
             if (![SmokeWindow]::PostMessage($process.MainWindowHandle, 0x111, $command, 0)) { throw 'Command delivery failed.' }
             Start-Sleep -Milliseconds 150
+            if ($Features -and $command -eq 21) { Start-Sleep -Seconds 4 }
             if ($Capture -and $command -eq 21) {
                 Add-Type -AssemblyName System.Drawing
                 $rect = [int[]]::new(4)
@@ -64,10 +85,39 @@ function Invoke-TestEditor([int[]]$Commands, [switch]$First) {
         if (!$process.WaitForExit(10000)) { throw 'Editor failed to shut down.' }
         if ($process.ExitCode -ne 0) { throw "Exit code $($process.ExitCode)" }
     } finally {
+        if ($note -and !$note.HasExited) { $note.Kill() }
         if (!$process.HasExited) { $process.Kill() }
         $process.Dispose()
     }
     Get-Content -LiteralPath $session -Raw | ConvertFrom-Json
+}
+if ($Features) {
+    $fixture = @'
+# Offline preview
+Inline math $x^2+y^2=z^2$
+
+$$\int_0^1 x^2\,dx = \frac{1}{3}$$
+
+~~~mermaid
+graph LR
+  Draft --> Saved
+  Draft --> Sticky
+~~~
+'@
+    [IO.File]::WriteAllText($file, $fixture)
+    $first = Invoke-TestEditor -First -Commands 35,21,35,1,50,16,10
+    $paths = @(Get-ChildItem "$folder\NotepadBlood\window-*.json")
+    if ($paths.Count -ne 1 -or $first.tabs.Count -ne 1) { throw 'Window isolation failed.' }
+    $note = Get-Content $paths[0] -Raw | ConvertFrom-Json
+    if (!$note.sticky -or !$note.pinned -or !$note.tabs[0].dirty -or !$note.tabs[0].text.Contains('<!-- tasks -->')) {
+        throw 'Sticky draft missing.'
+    }
+    $second = Invoke-TestEditor -Commands 10
+    $restored = Get-Content $paths[0] -Raw | ConvertFrom-Json
+    if ($restored.tabs[0].text -cne $note.tabs[0].text -or $second.tabs.Count -ne 1) { throw 'Sticky restore failed.' }
+    "[$(Get-Date -Format o)] Passed moving unsaved tab to a sticky window, separate recovery and restart." |
+        Tee-Object -FilePath "$root\logs\smoke.log" -Append
+    return
 }
 $first = Invoke-TestEditor -First -Commands 40,3,1,50,35,34,34,21,10
 if ([IO.File]::ReadAllText($file) -cne "# SMOKE TEST 📝`r`n") { throw 'Unicode save failed.' }

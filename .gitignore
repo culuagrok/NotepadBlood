@@ -1,6 +1,7 @@
 .blood/
 *.exe
 *.dll
+!/native/vendor/WebView2Loader.dll
 *.pdb
 *.lib
 *.exp

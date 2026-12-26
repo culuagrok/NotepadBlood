@@ -35,6 +35,7 @@ fn transform(cmd: i32, s: str) -> str fails { std.Malformed } {
 
 fn template(cmd: i32) -> str {
     match cmd {
+        153 => "```peak-hours\nMon-Fri UTC: 01:00-04:00, 06:00-10:00\nOff-peak: 50%\nHolidays: CN\n```\n",
         50 => "<!-- tasks -->\n\n| Task | Due | Repeat | Done |\n| --- | --- | --- | --- |\n| Buy groceries | | | |\n",
         51 => "<!-- kanban: To do, Doing, Done -->\n\n| Card | Status | Due |\n| --- | --- | --- |\n| Plan the week | To do | |\n| Write report | Doing | |\n",
         52 => "<!-- accounts -->\n\n| Site | Account | Last access | Expires after |\n| --- | --- | --- | --- |\n| example.com | name@example.com | | 90 |\n",

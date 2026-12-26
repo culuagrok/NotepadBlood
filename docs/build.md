@@ -11,17 +11,23 @@ From the project root, run
 .\build\NotepadBlood.exe
 ~~~
 
-The script checks the package, runs the native tests when requested, builds the executable and embeds the original app icon. Use `-Dev` for an unoptimized build. Close the executable before replacing it. A direct `blood build` skips the icon step.
+The script checks the package, runs Blood tests with `-Test`, builds the executable, and embeds the icon, timestamp and offline renderer. Release builds create `build\NotepadBlood-win-x64.zip` with the x64 loader and license notices. Extract it to a writable directory. Use `-Dev` for an unoptimized executable. Close running copies before rebuilding. A direct `blood build` skips resource embedding and packaging.
+
+The x64 loader, SDK header and license in `native/vendor` come from Microsoft.Web.WebView2 1.0.2903.40. The NuGet archive SHA-256 is `EF128016DD1E51C59178C827ED5B8AA3322C57AFA8675D930F8109505542AD74`. The source project's MathJax and Pele bundles and notices are in `assets/render`.
 
 ## Verifying the app
 
 Close any running Notepad Blood instance. PowerShell 7.4 or newer supports the smoke test's per-process environment.
 
 ~~~powershell
-.\scripts\smoke.ps1 -Capture
+.\scripts\test-native.ps1
+.\scripts\smoke.ps1
+.\scripts\smoke.ps1 -Features -Capture
 ~~~
 
-The script uses a new directory under `build\smoke-*` for its test file and session. It opens a Unicode Markdown file, uppercases and saves it, creates an unsaved tab, switches preview, sticky mode and theme, then exits and checks the session after a second launch. The optional capture saves only the test window to `build\smoke.png`.
+The native suite tests RichEdit, keyboard dispatch, trackers, WIC image placement, the WebView2 image output and a disposable update. It needs Windows ICU and the Microsoft Edge WebView2 Runtime. The update test creates a temporary key and verifies a copy of its test executable in an isolated folder.
+
+The smoke test uses a new directory under `build\smoke-*` for its test file and session. It opens a Unicode Markdown file, uppercases and saves it, creates an unsaved tab, switches preview, sticky mode and theme, then exits and checks the session after a second launch. The features run opens a diagram and formulas, moves a draft to a pinned note and verifies independent recovery after restart. The optional capture saves only the test window to `build\smoke.png`.
 
 Build and smoke output go in `logs\*.log`. The dated Markdown work log records decisions and test outcomes. Keep user documents and live session JSON out of logs.
 
@@ -33,4 +39,5 @@ Build and smoke output go in `logs\*.log`. The dated Markdown work log records d
 - `document.blood`, `legacy.blood` and `merge.blood` handle file conversion, atomic saving and changes on disk.
 - `commands.blood` and `markdown.blood` implement text transformations, templates and preview parsing.
 - `native\` contains the Win32 bridge, search and preview controls, and code-page conversion functions.
-- Tests live alongside the Blood implementation and in `integration.blood`.
+- `windows.blood` and `trackers.blood` handle secondary sessions, table actions, reminders and calendar dates.
+- Tests live alongside the Blood implementation, in `integration.blood` and under `native/tests`.

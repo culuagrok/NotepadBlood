@@ -15,8 +15,12 @@ static HWND frame, tabs, editor, preview, *edits;
 static HMENU menu_bar;
 static WINDOWPLACEMENT normal_position;
 void preview_finish(void);
+void web_bounds(HWND pane);
+void web_render(HWND host,const WCHAR *text,COLORREF bg,COLORREF fg,int zoom);
+void web_finish(void);
+static void tracker_finish(void);
+static void search_arrived(void);
 static int count;
-#include "search.h"
 
 static HINSTANCE instance;
 static HMODULE rich;
@@ -28,6 +32,9 @@ static wchar_t chosen[32768], details[128];
 static HDROP drop;
 static UINT drop_index;
 static const WCHAR frame_class[] = L"NotepadBlood.Frame";
+
+#include "workspace.h"
+#include "search.h"
 
 typedef struct { COLORREF page, ink, strip, accent; } Colors;
 #define HEX(c) RGB((0x##c >> 16), (0x##c >> 8), 0x##c)
@@ -53,11 +60,21 @@ static void item(HMENU m, int id, const WCHAR *s) {
     AppendMenuW(m, s ? MF_STRING : MF_SEPARATOR, id, s);
 }
 #include "encodings.h"
+#include "preferences.h"
+#include "updates.h"
+#include "background.h"
 static HMENU build_menu(void) {
     HMENU bar = CreateMenu(), m = submenu(bar,L"&File");
     item(m,1,L"&New tab\tCtrl+N");
+    item(m,14,L"New &window\tCtrl+Shift+N");
+    item(m,15,L"New sticky note\tCtrl+Alt+Shift+N");
+    item(m,17,L"Move tab to new window\tCtrl+Shift+M");
+    item(m,16,L"Move tab to sticky note");
     item(m,2,L"&Open...\tCtrl+O");
     item(m,12,L"&Import NotepadGo session...");
+    item(m,0,NULL);
+    item(m,130,L"&Preferences...\tCtrl+,");
+    item(m,131,L"&Keyboard shortcuts...");
     item(m,0,NULL);
     item(m,3,L"&Save\tCtrl+S");
     item(m,4,L"Save &as...\tCtrl+Shift+S");
@@ -75,10 +92,18 @@ static HMENU build_menu(void) {
     item(m,74,L"&Paste\tCtrl+V");
     item(m,75,L"&Delete\tDel");
     item(m,76,L"Select &all\tCtrl+A");
+    item(m,109,L"Select next occurrence\tCtrl+D");
+    item(m,112,L"Select all occurrences\tAlt+F3");
+    item(m,113,L"Split selection into lines\tCtrl+Shift+L");
+    item(m,114,L"Expand selection to line\tCtrl+L");
+    item(m,115,L"Add caret above\tCtrl+Alt+Up");
+    item(m,116,L"Add caret below\tCtrl+Alt+Down");
     item(m,77,L"Time and date\tF5");
     m = submenu(bar,L"&Search");
     item(m,100,L"&Find...\tCtrl+F");
     item(m,101,L"&Replace...\tCtrl+H");
+    item(m,110,L"Regular expression search...\tCtrl+Alt+F");
+    item(m,111,L"Search folder...");
     item(m,102,L"Find &next\tF3");
     item(m,103,L"Find &previous\tShift+F3");
     item(m,108,L"Search all &tabs...\tCtrl+Shift+F");
@@ -91,6 +116,7 @@ static HMENU build_menu(void) {
     HMENU t = submenu(m,L"T&heme");
     const WCHAR *names[] = { L"Light", L"Dark", L"Paper", L"Mint", L"Gray", L"Midnight", L"Coffee" };
     for (int i=0; i<7; i++) item(t,20+i,names[i]);
+    item(m,132,L"Background image...");
     item(m,27,L"Toggle light / dark\tCtrl+Shift+D");
     item(m,28,L"&Word wrap\tAlt+Z");
     item(m,29,L"Always on &top\tCtrl+Alt+T");
@@ -129,6 +155,14 @@ static HMENU build_menu(void) {
     item(m,51,L"Kanban board");
     item(m,52,L"Account tracker");
     item(m,53,L"Subscription tracker");
+    item(m,153,L"Peak hours");
+    m = submenu(bar,L"&Trackers");
+    item(m,150,L"Manage trackers...");
+    item(m,151,L"Due calendar...");
+    item(m,152,L"Reminders...");
+    m = submenu(bar,L"&Help");
+    item(m,18,L"Check for updates...");
+    item(m,19,L"Update settings...");
     return bar;
 }
 
@@ -213,7 +247,9 @@ static void paint_frame(void) {
         EndPaint(frame,&ps);
         return;
     }
-    DrawTextW(dc,details,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_RIGHT);
+    WCHAR status[180];
+    if (multi_count()>1) swprintf_s(status,ARRAYSIZE(status),L"%d cursors   %ls",multi_count(),details);
+    DrawTextW(dc,multi_count()>1?status:details,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_RIGHT);
     if (editor) {
         CHARRANGE sel;
         SendMessageW(editor,EM_EXGETSEL,0,(LPARAM)&sel);
@@ -244,6 +280,7 @@ static void layout(void) {
     if (preview) {
         if (split) MoveWindow(preview,width+1,h,max(0,r.right-width-1),height,TRUE);
         ShowWindow(preview,split ? SW_SHOWNA : SW_HIDE);
+        web_bounds(split ? preview : NULL);
     }
     CheckMenuItem(menu_bar,35,preview ? MF_CHECKED : MF_UNCHECKED);
     InvalidateRect(frame,NULL,FALSE);
@@ -275,12 +312,12 @@ static void change_window_mode(int sticky) {
     if (editor && !hidden) SetFocus(editor);
 }
 static void apply_style(HWND edit, int change_font) {
-    Colors c = colors();
+    Colors c = prefs_colors(colors());
     CHARFORMAT2W f = { .cbSize=sizeof f, .dwMask=CFM_COLOR|CFM_FACE|CFM_SIZE,
-                       .crTextColor=c.ink, .yHeight=(flags&4 ? 340 : 240) };
+                       .crTextColor=c.ink, .yHeight=(flags&4 ? 340 : prefs.points*20) };
     // Keep per-script fallback fonts when switching colors or wrap.
     if (!change_font) f.dwMask = CFM_COLOR;
-    wcscpy_s(f.szFaceName,LF_FACESIZE,flags&4 ? L"Segoe Print" : L"Consolas");
+    wcscpy_s(f.szFaceName,LF_FACESIZE,flags&4 ? L"Segoe Print" : prefs.face);
     suppress_change++;
     if (editor == edit) SendMessageW(edit,WM_SETREDRAW,FALSE,0);
     SendMessageW(edit,EM_SETBKGNDCOLOR,0,c.page);
@@ -318,12 +355,36 @@ void np_style(uint64_t t, uint64_t z, uint64_t options) {
 
 static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                    UINT_PTR id, DWORD_PTR data) {
+    if (hwnd != tabs && multi_message(hwnd,msg,wp,lp)) return 0;
+    if (hwnd==editor && msg==WM_PAINT) {
+        LRESULT result=DefSubclassProc(hwnd,msg,wp,lp);
+        syntax_paint(hwnd);
+        background_paint(hwnd);
+        multi_paint(hwnd);
+        return result;
+    }
+    if (hwnd==editor && background_active() && (msg==WM_VSCROLL || msg==WM_HSCROLL ||
+        msg==WM_MOUSEWHEEL || msg==WM_KEYDOWN)) InvalidateRect(hwnd,NULL,FALSE);
     if (msg == WM_DROPFILES) return SendMessageW(frame,msg,wp,lp);
     if (msg == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)) {
         pending = GET_WHEEL_DELTA_WPARAM(wp)>0 ? 30 : 31;
         return 0;
     }
     if (hwnd == tabs) {
+        static int held=-1;
+        if (msg==WM_CAPTURECHANGED || msg==WM_CANCELMODE) held=-1;
+        if (msg==WM_LBUTTONUP && held>=0) {
+            int tab=held;
+            held=-1;
+            if (GetCapture()==tabs) ReleaseCapture();
+            RECT area;
+            GetWindowRect(frame,&area);
+            InflateRect(&area,px(5),px(5));
+            POINT pt={(short)LOWORD(lp),(short)HIWORD(lp)};
+            ClientToScreen(tabs,&pt);
+            if (tab==TabCtrl_GetCurSel(tabs) && !PtInRect(&area,pt)) pending=17;
+            return 0;
+        }
         // Draw the full item rectangles so Windows' raised button borders
         // don't surround the selected tab in dark themes.
         if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
@@ -365,6 +426,10 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                     pending = 6;
                     return 0;
                 }
+                held=i;
+                SetCapture(tabs);
+                if (i!=TabCtrl_GetCurSel(tabs)) pending=1000+i;
+                return 0;
             }
         }
     } else if (msg == WM_CONTEXTMENU) {
@@ -444,6 +509,7 @@ int np_add(const WCHAR *text, size_t len) {
 void np_select(uint64_t index) {
     if (index >= (uint64_t)count) return;
     if (editor && editor != edits[index]) ShowWindow(editor,SW_HIDE);
+    if (editor != edits[index]) multi_clear();
     editor = edits[index];
     TabCtrl_SetCurSel(tabs,(int)index);
     layout();
@@ -453,7 +519,9 @@ void np_select(uint64_t index) {
 }
 void np_remove(uint64_t index) {
     if (index >= (uint64_t)count) return;
-    if (editor == edits[index]) editor = NULL;
+    if (editor == edits[index]) { multi_clear(); editor = NULL; }
+    search_changed(edits[index]);
+    clear_path(edits[index]);
     DestroyWindow(edits[index]);
     TabCtrl_DeleteItem(tabs,(int)index);
     count--;
@@ -526,7 +594,10 @@ int np_choose(int save) {
 }
 
 static void dispatch_command(int cmd) {
-    if (cmd >= 100 && cmd <= 108 && search_command(cmd)) return;
+    if (cmd==132) { background_dialog(); return; }
+    if (cmd==18 || cmd==19) { update_command(cmd); return; }
+    if (cmd==130 || cmd==131) { preferences_dialog(cmd); return; }
+    if (cmd >= 100 && cmd <= 116 && search_command(cmd)) return;
     HWND target = preview && GetFocus()==preview ? preview : editor;
     if (cmd >= 70 && cmd <= 75) {
         static const UINT msgs[] = { EM_UNDO,EM_REDO,WM_CUT,WM_COPY,WM_PASTE,WM_CLEAR };
@@ -553,6 +624,9 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (p.y >= 0 && p.y < px(32) && !note_action(p)) return HTCAPTION;
         }
         break;
+    case WM_NCRBUTTONUP:
+        if ((flags&8) && wp==HTCAPTION) { background_dialog(); return 0; }
+        break;
     case WM_NCLBUTTONDBLCLK:
         if ((flags&8) && wp == HTCAPTION) { pending=34; return 0; }
         break;
@@ -564,7 +638,10 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_COMMAND:
         if ((HWND)lp == editor && lp) {
+            if (HIWORD(wp)==EN_CHANGE) search_changed(editor);
             if (HIWORD(wp)==EN_CHANGE && !suppress_change) {
+                syntax_changed(editor);
+                if (background_active()) InvalidateRect(editor,NULL,FALSE);
                 changed=1;
                 if (preview) SetTimer(frame,2,200,NULL);
             }
@@ -577,7 +654,9 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (note->hwndFrom == editor && note->code == EN_SELCHANGE) refresh_status();
         return 0;
     }
+    case WM_APP+218: updates_ready(); return 0;
     case WM_TIMER:
+        if (wp==3 && pending<0) pending=154;
         if (wp==1 && pending<0) pending=91;
         if (wp==2) {
             KillTimer(hwnd,2);
@@ -597,46 +676,6 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd,msg,wp,lp);
 }
 
-static int shortcut(MSG *msg) {
-    if (msg->message != WM_KEYDOWN && msg->message != WM_SYSKEYDOWN) return 0;
-    if (msg->hwnd != frame && !IsChild(frame,msg->hwnd)) return 0;
-    int ctrl = GetKeyState(VK_CONTROL)<0, shift = GetKeyState(VK_SHIFT)<0;
-    int alt = GetKeyState(VK_MENU)<0;
-    int key = (int)msg->wParam;
-    if (!ctrl) {
-        if (alt) return key == 'Z' ? 28 : 0;
-        if (key==VK_F3) return shift ? 103 : 102;
-        return key==VK_F5 ? 77 : 0;
-    }
-    if (alt) {
-        if (GetKeyState(VK_RMENU)<0) return 0; // AltGr enters text.
-        if (key=='P') return 33;
-        if (key=='N') return 34;
-        if (key=='T') return 29;
-        return key=='S' ? 5 : 0;
-    }
-    switch (key) {
-    case 'N': return 1;
-    case 'T': return shift ? 7 : 1;
-    case 'O': return shift ? 107 : 2;
-    case 'S': return shift ? 4 : 3;
-    case 'W': case VK_F4: return 6;
-    case VK_TAB: return shift ? 9 : 8;
-    case 'D': return shift ? 27 : 0;
-    case 'V': return shift ? 35 : 0;
-    case VK_OEM_PLUS: case VK_ADD: return 30;
-    case VK_OEM_MINUS: case VK_SUBTRACT: return 31;
-    case '0': case VK_NUMPAD0: return 32;
-    case 'F': return shift ? 108 : 100;
-    case 'H': return 101;
-    case 'G': return 104;
-    case 'P': return shift ? 106 : 105;
-    case 'A': return 76;
-    case 'Z': return shift ? 71 : 70;
-    case 'Y': return 71;
-    }
-    return 0;
-}
 int np_next(void) {
     if (!hidden && !IsWindowVisible(frame)) {
         ShowWindow(frame,SW_SHOW);
@@ -666,7 +705,7 @@ int np_next(void) {
         if (hidden) return 0;
         if (GetMessageW(&msg,NULL,0,0)<=0) return 0;
         if (search_translate(&msg)) continue;
-        int cmd = shortcut(&msg);
+        int cmd = preferences_shortcut(&msg);
         if (cmd) SendMessageW(frame,WM_COMMAND,cmd,0);
         else {
             TranslateMessage(&msg);
@@ -676,10 +715,15 @@ int np_next(void) {
 }
 
 void np_finish(void) {
+    multi_clear();
+    web_finish();
+    tracker_finish();
+    background_finish();
     preview_finish();
     preview = NULL;
     if (drop) DragFinish(drop);
     drop = NULL;
+    for (int i=0; i<count; i++) clear_path(edits[i]);
     if (frame) DestroyWindow(frame);
     if (menu_bar && IsMenu(menu_bar)) DestroyMenu(menu_bar);
     menu_bar = NULL;
@@ -699,9 +743,10 @@ int np_start(int hide) {
     hidden = hide;
     instance = GetModuleHandleW(NULL);
     if (!hidden) {
-        session_lock = CreateMutexW(NULL,FALSE,L"Local\\NotepadBlood.Session");
+        lock_name(mutex_name,slot);
+        session_lock = CreateMutexW(NULL,FALSE,mutex_name);
         if (!session_lock || GetLastError()==ERROR_ALREADY_EXISTS) {
-            HWND previous = FindWindowW(frame_class,NULL);
+            HWND previous = slot ? NULL : FindWindowW(frame_class,NULL);
             if (previous) {
                 if (IsIconic(previous)) ShowWindow(previous,SW_RESTORE);
                 SetForegroundWindow(previous);
@@ -732,6 +777,8 @@ int np_start(int hide) {
         NULL,NULL,instance,NULL);
     if (!frame) goto fail;
     menu_bar = build_menu();
+    preferences_init();
+    background_init();
     SetMenu(frame,menu_bar);
     tabs = CreateWindowExW(0,WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN|TCS_FOCUSNEVER|TCS_FIXEDWIDTH|
         TCS_BUTTONS|TCS_FLATBUTTONS,0,0,0,0,frame,NULL,instance,NULL);
@@ -741,7 +788,9 @@ int np_start(int hide) {
         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     SendMessageW(tabs,WM_SETFONT,(WPARAM)ui_font,FALSE);
     layout();
+    if (!hidden) SetTimer(frame,3,60000,NULL);
     if (!hidden && !SetTimer(frame,1,3000,NULL)) goto fail;
+    updates_start();
     return 1;
 fail:
     if (!hidden) MessageBoxW(NULL,L"Could not initialize the Windows editor.",L"Notepad Blood",MB_ICONERROR);
@@ -750,3 +799,4 @@ fail:
 }
 
 #include "preview.h"
+#include "trackers.h"

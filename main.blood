@@ -3,7 +3,12 @@ namespace notepad
 // Native handles and each undo stack stay in Win32. Borrowed UTF-16
 // strings are NUL-terminated and live only for the duration of the call.
 extern service Desktop {
-    fn preview(enabled: i32, text: [u16], spans: [u64]) = "np_preview"
+    fn file_window() -> i32 = "np_file_window"
+    fn slot() -> u64 = "np_slot"
+    fn fresh_id() -> u64 = "np_fresh_id"
+    fn spawn(id: u64) -> i32 = "np_spawn"
+    fn tab_path(index: u64, path: [u16]) = "np_tab_path"
+    fn preview(enabled: i32, text: [u16], spans: [u64], raw: [u16]) = "np_preview"
     fn fullpath(text: [u16], mut buf: [u16]) -> u64 = "np_fullpath"
     fn start(hidden: i32) -> i32 = "np_start"
     fn finish() = "np_finish"
@@ -56,6 +61,7 @@ fn label(s: Session) needs { Desktop } {
     info.push(doc.eol)
     let zoom = s.zoom
     info.push("     $zoom%")
+    Desktop.tab_path(s.active, wide(doc.path))
     Desktop.label(s.active, wide(title), wide(info))
 }
 
@@ -160,10 +166,11 @@ fn persist(s: Session, path: str) -> bool needs { Desktop, std.sys.Fs } {
 }
 
 pub fn main() {
-    provide { std.sys.Host, Desktop, Legacy } {
+    provide { std.sys.Host, Desktop, Legacy, Trackers } {
         let root = std.sys.Env.var("LOCALAPPDATA") ?? "."
         let dir = std.path.join(root, "NotepadBlood")
-        let path = std.path.join(dir, "session.json")
+        let id = Desktop.slot()
+        let path = window_path(dir, id)
         if Desktop.start(0) == 0 { return }
         defer Desktop.finish()
         if (try std.sys.Fs.make_dir_all(dir)).is_err() {
@@ -173,7 +180,17 @@ pub fn main() {
         let saved: Option<Session> = try restore(path)
         if saved is .Some(state) {
             let s = state.clone()
-            run(mut s, path, std.os.args())
+            if id == 0 {
+                reopen_windows(dir)
+                run(mut s, path, std.os.args())
+            } else {
+                if Desktop.file_window() != 0 { run(mut s, path, std.os.args()) }
+                else { run(mut s, path, []) }
+                // Closing the last tab leaves a single empty placeholder.
+                if s.tabs.len() == 1 && !s.tabs[0].dirty && s.tabs[0].path.is_empty() {
+                    if (try std.sys.Fs.remove(path)).is_err() { warn("Could not remove the empty window session at $path.") }
+                }
+            }
         } else {
             warn("Cannot restore $path. Copy or rename it before restarting to protect your notes.")
         }

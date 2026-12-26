@@ -7,7 +7,7 @@ static void legacy_menus(HMENU format) {
         L"Greek (Windows-1253)", L"Turkish (Windows-1254)", L"Hebrew (Windows-1255)",
         L"Arabic (Windows-1256)", L"Thai (Windows-874)", L"Vietnamese (Windows-1258)",
         L"Japanese (Shift_JIS)", L"Japanese (EUC-JP)", L"Chinese (GBK)", L"Chinese (GB18030)",
-        L"Chinese (Big5)", L"Korean (EUC-KR)"
+        L"Chinese (Big5)", L"Korean (EUC-KR)", L"UTF-7", L"Japanese (ISO-2022-JP)"
     };
     HMENU save = submenu(format, L"Save with legacy encoding");
     HMENU load = submenu(format, L"Reload with legacy encoding");

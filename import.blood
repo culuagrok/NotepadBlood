@@ -31,7 +31,7 @@ struct GoSession {
 }
 
 fn go_encoding(id: str) -> str {
-    for i in 200..218 {
+    for i in 200..220 {
         let name = legacy_name(i.to_i32())
         if std.text.lower(name) == id { return name }
     }
