@@ -57,4 +57,6 @@ pub extern service ViewportHost {
     fn search_text(which: i32, mut buf: [u16]) -> u32 = "np_search_text"
     fn search_state(which: i32) -> u64 = "np_search_state"
     fn search_status(text: [u16]) = "np_search_status"
+    fn take_wheel(handle: u64) -> f32 = "np_vp_take_wheel_ffi"
+    fn uia_active(handle: u64) -> i32 = "np_vp_uia_active_ffi"
 }

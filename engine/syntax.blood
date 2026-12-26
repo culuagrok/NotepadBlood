@@ -134,6 +134,22 @@ pub fn SyntaxCache.reset(mut sc: SyntaxCache) {
     sc.min_rescan_end = 0u64
 }
 
+/// Read at most `MAX_SYNTAX_LINE_BYTES` of `line` from `b` so multi-megabyte minified
+/// single-line files never allocate or copy megabytes during incremental tokenization.
+priv fn line_prefix_for_lex(b: Buffer, line: u64) -> str fails { BufferError } {
+    let r = b.line_byte_range(line)?
+    let start = r.start.value
+    let end = r.end.value
+    if end - start <= MAX_SYNTAX_LINE_BYTES {
+        return b.slice(start, end)?
+    }
+    let lim = start + MAX_SYNTAX_LINE_BYTES
+    while lim > start && !b.is_char_boundary(lim) {
+        lim -= 1u64
+    }
+    b.slice(start, lim)?
+}
+
 /// Advance cached line-boundary states up to `target_line` (inclusive) using at most
 /// `max_lines_work` lines of tokenization so large files never block input.
 /// Returns `true` if states are now valid through `target_line` (or converged early).
@@ -167,7 +183,7 @@ pub fn SyntaxCache.advance_budget(mut sc: SyntaxCache, b: Buffer, target_line: u
     let line = sc.dirty_from
     while line < clamped_target && work < max_lines_work {
         let in_state = sc.states[line]
-        let text = b.line_text(line)?
+        let text = line_prefix_for_lex(b, line)?
         let res = lex_line(sc.lang, text, in_state)
         let next_line = line + 1u64
         work += 1u64
@@ -204,7 +220,7 @@ pub fn SyntaxCache.line_spans(mut sc: SyntaxCache, b: Buffer, line: u64) -> Vec<
     // Ensure incoming state for `line` is valid (unbounded catch-up for visible lines).
     let _ = sc.advance_budget(b, line, total + 1u64)?
     let in_state = if line < sc.states.len() { sc.states[line] } else { LexState.Normal }
-    let text = b.line_text(line)?
+    let text = line_prefix_for_lex(b, line)?
     let res = lex_line(sc.lang, text, in_state)
     // Opportunistically cache outgoing state for `line + 1` too!
     let next_line = line + 1u64

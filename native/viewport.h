@@ -223,6 +223,8 @@ float np_vp_gutter_width_dip(const NpViewport *vp);
 int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_line,
                           const uint32_t *carets_u16, uint32_t caret_count,
                           const NpHighlightSpan *highlights, uint32_t highlight_count);
+int np_vp_take_sync(NpViewport *vp);
+void np_vp_set_hosted(NpViewport *vp, int hosted);
 
 #ifdef __cplusplus
 }

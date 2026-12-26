@@ -1,0 +1,4 @@
+"workload","ready_ms","first_paint_ms","working_mib","peak_working_mib","close_ms","key_p95_ms","scroll_fps"
+"500MiB","1494.1","1621.5","561.2","1517.8","74.3","0","0"
+"10MiB-minified-1line","83.1","200.4","41.1","101.8","480.7","1.69","256"
+"20-tabs-mixed-script","122.6","122.6","44","45.3","45.3","0","0"

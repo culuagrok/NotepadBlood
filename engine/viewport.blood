@@ -308,6 +308,11 @@ pub fn Viewport.visible_lines(vp: Viewport, b: Buffer) -> VisibleLineRange {
     VisibleLineRange { first_line: first, end_line: line, first_y_millidip: first_y_md }
 }
 
+/// Maximum UTF-8 bytes and syntax runs of a single logical line sent to DirectWrite per frame
+/// so pathological multi-megabyte minified lines never stall text shaping or brush application.
+pub const MAX_RENDER_LINE_BYTES: u64 = 8192u64
+pub const MAX_RENDER_STYLE_SPANS: u64 = 256u64
+
 /// Prepare one visible logical line (UTF-16 text, UTF-16 style spans, selections, and caret)
 /// for shaping and drawing by the DirectWrite/Direct2D adapter.
 pub fn Viewport.prepare_line(
@@ -320,8 +325,41 @@ pub fn Viewport.prepare_line(
     let r = b.line_byte_range(line)?
     let line_start = r.start.value
     let line_end = r.end.value
-    let text_u16 = b.line_to_utf16(line)?
-    let style_u16 = style_spans_to_utf16(b, line, spans)?
+    let capped = (line_end - line_start) > MAX_RENDER_LINE_BYTES
+    let render_end = if capped {
+        let e = line_start + MAX_RENDER_LINE_BYTES
+        while e > line_start && !b.is_char_boundary(e) {
+            e -= 1u64
+        }
+        e
+    } else {
+        line_end
+    }
+    let text_u16 = if capped {
+        let seg = b.slice(line_start, render_end)?
+        std.utf16.utf8_to_utf16(seg)
+    } else {
+        b.line_to_utf16(line)?
+    }
+    let max_u16 = text_u16.len().to_u32()
+    let raw_style_u16 = style_spans_to_utf16(b, line, spans)?
+    let style_u16 = if capped || raw_style_u16.len() > MAX_RENDER_STYLE_SPANS {
+        let cap_n = std.num.min(raw_style_u16.len(), MAX_RENDER_STYLE_SPANS)
+        let clipped = Vec.with_capacity<Utf16StyleSpan>(cap_n)
+        for sp in raw_style_u16 {
+            if clipped.len() >= MAX_RENDER_STYLE_SPANS { break }
+            if sp.start_u16 < max_u16 {
+                let avail = max_u16 - sp.start_u16
+                let l = if sp.len_u16 > avail { avail } else { sp.len_u16 }
+                if l > 0u32 {
+                    clipped.push(Utf16StyleSpan { start_u16: sp.start_u16, len_u16: l, kind: sp.kind })
+                }
+            }
+        }
+        clipped
+    } else {
+        move raw_style_u16
+    }
     let sel_u16 = Vec.new<Utf16SelectionSpan>()
     let carets = Vec.new<u32>()
 
@@ -329,22 +367,28 @@ pub fn Viewport.prepare_line(
         let raw_sels = set.selections()
         for i in 0u64..raw_sels.len() {
             let sel = raw_sels[i]
-            if sel.head >= line_start && sel.head <= line_end {
+            if sel.head >= line_start && sel.head <= render_end {
                 let u16p = b.byte_to_utf16_pos(ByteOffset.new(sel.head))?
-                carets.push(u16p.col_utf16.to_u32())
+                let c = u16p.col_utf16.to_u32()
+                carets.push(if c > max_u16 { max_u16 } else { c })
             }
             let s0 = sel.start()
             let s1 = sel.end()
-            if s1 > line_start && s0 < line_end {
+            if s1 > line_start && s0 < render_end {
                 let clamp_s = if s0 < line_start { line_start } else { s0 }
-                let clamp_e = if s1 > line_end { line_end } else { s1 }
+                let clamp_e = if s1 > render_end { render_end } else { s1 }
                 let u0 = b.byte_to_utf16_pos(ByteOffset.new(clamp_s))?
                 let u1 = b.byte_to_utf16_pos(ByteOffset.new(clamp_e))?
                 if u1.col_utf16 > u0.col_utf16 {
-                    sel_u16.push(Utf16SelectionSpan {
-                        start_u16: u0.col_utf16.to_u32(),
-                        len_u16: (u1.col_utf16 - u0.col_utf16).to_u32(),
-                    })
+                    let st = u0.col_utf16.to_u32()
+                    let ln = (u1.col_utf16 - u0.col_utf16).to_u32()
+                    if st < max_u16 {
+                        let avail = max_u16 - st
+                        sel_u16.push(Utf16SelectionSpan {
+                            start_u16: st,
+                            len_u16: if ln > avail { avail } else { ln },
+                        })
+                    }
                 }
             }
         }

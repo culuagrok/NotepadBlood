@@ -706,6 +706,7 @@ int np_next(void) {
     MSG msg;
     for (;;) {
         if (engine_mode && engine_vp && np_vp_has_input(engine_vp)) return 95;
+        if (engine_mode && engine_vp && np_vp_take_sync(engine_vp)) return 96;
         if (changed) { changed=0; return 90; }
         if (pending >= 0) {
             int cmd = pending;
@@ -829,6 +830,7 @@ int np_start(int hide) {
     if (engine_mode) {
         engine_vp = np_vp_create(hidden ? 1 : 0);
         if (!engine_vp) goto fail;
+        np_vp_set_hosted(engine_vp, 1);
         editor = np_vp_create_window(engine_vp, frame, 0, 0, 1, 1);
         if (!editor) goto fail;
         np_vp_set_style(engine_vp, prefs.face, (float)prefs.points, (uint32_t)zoom, (uint32_t)dpi, theme, flags & 1);

@@ -111,8 +111,7 @@ typedef struct LayoutKeyC {
 } LayoutKeyC;
 
 static int layout_key_eq(const LayoutKeyC *a, const LayoutKeyC *b) {
-    return a->revision == b->revision &&
-           a->line_index == b->line_index &&
+    return a->line_index == b->line_index &&
            a->font_hash == b->font_hash &&
            a->text_hash == b->text_hash &&
            a->text_len == b->text_len &&
@@ -130,6 +129,9 @@ typedef struct CachedLayout {
     float width_dip;
     uint32_t visual_rows;
     uint64_t last_used;
+    ID2D1RenderTarget *brush_rt;
+    uint64_t brush_style_hash;
+    int brush_dark;
     int occupied;
 } CachedLayout;
 
@@ -242,6 +244,11 @@ struct NpViewport {
     int show_line_numbers;
     int highlight_current_line;
     uint64_t total_lines;
+
+    // Phase 9: viewport resize / wheel-scroll sync wakeup flags.
+    int engine_hosted;
+    int needs_sync;
+    float pending_wheel_dip;
 };
 
 static void vp_emit_input(NpViewport *vp, const NpInputEvent *ev) {
@@ -257,6 +264,7 @@ static void vp_emit_input(NpViewport *vp, const NpInputEvent *ev) {
     uint32_t slot = (vp->input_head + vp->input_count) % VP_INPUT_QUEUE_CAP;
     vp->input_q[slot] = *ev;
     vp->input_count++;
+    if (vp->hwnd) PostMessageW(vp->hwnd, WM_NULL, 0, 0);
 }
 
 static uint32_t vp_current_modifiers(void) {
@@ -324,9 +332,12 @@ static void release_brushes(BrushSet *bs) {
     if (bs->active_match_bg) { bs->active_match_bg->Release(); bs->active_match_bg = NULL; }
 }
 
-static int ensure_brushes(ID2D1RenderTarget *rt, BrushSet *bs, int dark) {
+static void clear_cached_brushes(NpViewport *vp, ID2D1RenderTarget *rt);
+
+static int ensure_brushes(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs, int dark) {
     if (!rt) return 0;
     if (bs->styles[0] && bs->dark == dark) return 1;
+    if (vp) clear_cached_brushes(vp, rt);
     release_brushes(bs);
     VpPalette pal = vp_palette(dark);
     for (int i = 0; i < NP_STYLE_COUNT; ++i) {
@@ -364,7 +375,22 @@ static void free_active_lines(NpViewport *vp) {
     vp->active_count = 0;
 }
 
+static void clear_cached_brushes(NpViewport *vp, ID2D1RenderTarget *rt) {
+    for (uint32_t i = 0; i < VP_CACHE_CAP; ++i) {
+        if (vp->cache[i].occupied && vp->cache[i].layout &&
+            (rt == NULL || vp->cache[i].brush_rt == rt)) {
+            if (vp->cache[i].key.text_len > 0) {
+                DWRITE_TEXT_RANGE full = { 0, vp->cache[i].key.text_len };
+                vp->cache[i].layout->SetDrawingEffect(NULL, full);
+            }
+            vp->cache[i].brush_rt = NULL;
+            vp->cache[i].brush_style_hash = 0;
+        }
+    }
+}
+
 static void clear_layout_cache(NpViewport *vp) {
+    clear_cached_brushes(vp, NULL);
     for (uint32_t i = 0; i < VP_CACHE_CAP; ++i) {
         if (vp->cache[i].layout) {
             vp->cache[i].layout->Release();
@@ -716,11 +742,38 @@ static void draw_with_target(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs
             if (hm != stack_m) free(hm);
         }
 
-        // 2. Pre-draw syntax brushes directly on the IDWriteTextLayout, then draw crisp glyphs.
-        apply_line_brushes(layout, al, bs);
+        // 2. Pre-draw syntax brushes directly on the IDWriteTextLayout, caching them per
+        // render target + theme + style spans so unchanged lines skip SetDrawingEffect.
+        CachedLayout *cl = &vp->cache[al->cache_slot];
+        int has_styled = 0;
+        uint64_t sh = 14695981039346656037ULL;
+        for (uint32_t s = 0; s < al->style_count; ++s) {
+            if (al->styles[s].kind != NP_STYLE_PLAIN && al->styles[s].kind < NP_STYLE_COUNT) {
+                has_styled = 1;
+                sh = fnv1a_bytes(&al->styles[s], sizeof(NpStyleSpan), sh);
+            }
+        }
+        if (has_styled) {
+            if (cl->brush_rt != rt || cl->brush_dark != vp->dark_theme || cl->brush_style_hash != sh) {
+                apply_line_brushes(layout, al, bs);
+                cl->brush_rt = rt;
+                cl->brush_dark = vp->dark_theme;
+                cl->brush_style_hash = sh;
+            }
+        } else if (cl->brush_rt != NULL) {
+            clear_line_brushes(layout, al->text_len);
+            cl->brush_rt = NULL;
+            cl->brush_style_hash = 0;
+        }
+        D2D1_DRAW_TEXT_OPTIONS draw_opts = D2D1_DRAW_TEXT_OPTIONS_NONE;
+        for (uint32_t ti = 0; ti < al->text_len; ++ti) {
+            if (al->text[ti] >= 0x2000) {
+                draw_opts = D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+                break;
+            }
+        }
         D2D1_POINT_2F pt = D2D1::Point2F(origin_x, draw_y);
-        rt->DrawTextLayout(pt, layout, bs->styles[NP_STYLE_PLAIN], D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
-        clear_line_brushes(layout, al->text_len);
+        rt->DrawTextLayout(pt, layout, bs->styles[NP_STYLE_PLAIN], draw_opts);
 
         // 2b. Active IME composition underline beneath preedit text.
         if (vp->comp_len_u16 > 0 && al->line_index == vp->comp_line_index && vp->comp_start_u16 < al->text_len) {
@@ -790,7 +843,7 @@ static int ensure_hwnd_target(NpViewport *vp) {
         D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
         (float)vp->dpi, (float)vp->dpi);
     D2D1_HWND_RENDER_TARGET_PROPERTIES hprops = D2D1::HwndRenderTargetProperties(
-        vp->hwnd, D2D1::SizeU(w, h));
+        vp->hwnd, D2D1::SizeU(w, h), D2D1_PRESENT_OPTIONS_IMMEDIATELY);
 
     HRESULT hr = vp->d2d->CreateHwndRenderTarget(props, hprops, &vp->hwnd_rt);
     if (FAILED(hr) && !vp->software_only) {
@@ -803,10 +856,11 @@ static int ensure_hwnd_target(NpViewport *vp) {
     }
     if (FAILED(hr) || !vp->hwnd_rt) return 0;
     vp->hwnd_rt->SetDpi((float)vp->dpi, (float)vp->dpi);
-    return ensure_brushes(vp->hwnd_rt, &vp->hwnd_brushes, vp->dark_theme);
+    return ensure_brushes(vp, vp->hwnd_rt, &vp->hwnd_brushes, vp->dark_theme);
 }
 
 static void discard_hwnd_target(NpViewport *vp) {
+    if (vp->hwnd_rt) clear_cached_brushes(vp, vp->hwnd_rt);
     release_brushes(&vp->hwnd_brushes);
     if (vp->hwnd_rt) {
         vp->hwnd_rt->Release();
@@ -827,7 +881,7 @@ static int ensure_dc_target(NpViewport *vp) {
         }
     }
     vp->dc_rt->SetDpi((float)vp->dpi, (float)vp->dpi);
-    return ensure_brushes(vp->dc_rt, &vp->dc_brushes, vp->dark_theme);
+    return ensure_brushes(vp, vp->dc_rt, &vp->dc_brushes, vp->dark_theme);
 }
 
 // Forward declarations for UI Automation provider teardown/lookup.
@@ -1103,6 +1157,8 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     relayout_active_lines(vp);
                 }
                 clamp_scroll(vp);
+                vp->needs_sync = 1;
+                PostMessageW(hwnd, WM_NULL, 0, 0);
                 InvalidateRect(hwnd, NULL, FALSE);
             }
         }
@@ -1129,9 +1185,15 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (vp) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             float step = -(float)delta / (float)WHEEL_DELTA * vp->base_line_height_dip * 3.0f;
-            vp->scroll_y_dip += step;
-            clamp_scroll(vp);
-            InvalidateRect(hwnd, NULL, FALSE);
+            if (vp->engine_hosted) {
+                vp->pending_wheel_dip += step;
+                vp->needs_sync = 1;
+                PostMessageW(hwnd, WM_NULL, 0, 0);
+            } else {
+                vp->scroll_y_dip += step;
+                clamp_scroll(vp);
+                InvalidateRect(hwnd, NULL, FALSE);
+            }
         }
         return 0;
     case WM_MOUSEHWHEEL:
@@ -1218,6 +1280,7 @@ void np_vp_destroy(NpViewport *vp) {
     free(vp->acc_text);
     vp->acc_text = NULL;
     free_active_lines(vp);
+    clear_layout_cache(vp);
     clear_layout_cache(vp);
     discard_hwnd_target(vp);
     release_brushes(&vp->dc_brushes);
@@ -1325,10 +1388,13 @@ void np_vp_set_viewport_size(NpViewport *vp, uint32_t width_px, uint32_t height_
 
 void np_vp_set_scroll(NpViewport *vp, float scroll_y_dip, float scroll_x_dip) {
     if (!vp) return;
+    float old_y = vp->scroll_y_dip, old_x = vp->scroll_x_dip;
     vp->scroll_y_dip = scroll_y_dip;
     vp->scroll_x_dip = scroll_x_dip;
     clamp_scroll(vp);
-    if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
+    if (vp->hwnd && (vp->scroll_y_dip != old_y || vp->scroll_x_dip != old_x)) {
+        InvalidateRect(vp->hwnd, NULL, FALSE);
+    }
 }
 
 void np_vp_get_scroll(const NpViewport *vp, float *scroll_y_dip, float *scroll_x_dip) {
@@ -1395,7 +1461,7 @@ int np_vp_set_lines(NpViewport *vp, uint64_t revision, const NpLineInput *lines,
 int np_vp_render_hwnd(NpViewport *vp) {
     if (!vp || !vp->hwnd) return 0;
     if (!ensure_hwnd_target(vp)) return 0;
-    if (!ensure_brushes(vp->hwnd_rt, &vp->hwnd_brushes, vp->dark_theme)) return 0;
+    if (!ensure_brushes(vp, vp->hwnd_rt, &vp->hwnd_brushes, vp->dark_theme)) return 0;
 
     vp->hwnd_rt->BeginDraw();
     draw_with_target(vp, vp->hwnd_rt, &vp->hwnd_brushes);
@@ -2427,10 +2493,10 @@ void np_vp_set_chrome_options(NpViewport *vp, int show_line_numbers, int highlig
     vp->show_line_numbers = show_line_numbers ? 1 : 0;
     vp->highlight_current_line = highlight_current_line ? 1 : 0;
     vp->total_lines = total_lines > 0 ? total_lines : 1;
-    if (changed_gutter && vp->word_wrap) {
-        relayout_active_lines(vp);
+    if (changed_gutter) {
+        if (vp->word_wrap) relayout_active_lines(vp);
+        if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
     }
-    if (vp->hwnd) InvalidateRect(vp->hwnd, NULL, FALSE);
 }
 
 int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_line,
@@ -2468,6 +2534,29 @@ int np_vp_set_line_extras(NpViewport *vp, uint64_t line_index, int is_current_li
 
 void np_vp_chrome_ffi(uint64_t handle, int32_t show_line_numbers, int32_t highlight_current_line, uint64_t total_lines) {
     np_vp_set_chrome_options((NpViewport *)(uintptr_t)handle, show_line_numbers, highlight_current_line, total_lines);
+}
+
+void np_vp_set_hosted(NpViewport *vp, int hosted) {
+    if (vp) vp->engine_hosted = hosted ? 1 : 0;
+}
+
+int np_vp_take_sync(NpViewport *vp) {
+    if (!vp || !vp->needs_sync) return 0;
+    vp->needs_sync = 0;
+    return 1;
+}
+
+float np_vp_take_wheel_ffi(uint64_t handle) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    if (!vp) return 0.0f;
+    float d = vp->pending_wheel_dip;
+    vp->pending_wheel_dip = 0.0f;
+    return d;
+}
+
+int32_t np_vp_uia_active_ffi(uint64_t handle) {
+    NpViewport *vp = (NpViewport *)(uintptr_t)handle;
+    return (vp && vp->uia != NULL) ? 1 : 0;
 }
 
 int32_t np_vp_line_extras_ffi(uint64_t handle, uint64_t line_index, int32_t is_current_line,

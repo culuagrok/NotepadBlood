@@ -21,6 +21,21 @@ $stamp = '20261226-102715' # replace with the repeated run's timestamp
 .\scripts\summarize-benchmark.ps1 -Csv ".\logs\benchmark-$stamp.csv" | Format-Table
 ~~~
 
+## Compare RichEdit and the Blood engine
+
+Build `build\NotepadBlood.exe` in release mode and run the paired engine benchmark harness (`scripts\benchmark-engine.ps1`), which alternates the default RichEdit backend and `--engine` (using an isolated `NotepadBlood-Engine` profile) under the same external observation:
+
+~~~powershell
+.\scripts\build.ps1
+.\scripts\benchmark-engine.ps1 -Rounds 8 -Tag v03
+.\scripts\benchmark-engine.ps1 -Stress -Tag v03
+.\scripts\benchmark-engine.ps1 -EditProbe -Tag v03
+.\scripts\benchmark-engine.ps1 -CodeProbe -Tag v03
+.\scripts\stress-engine.ps1
+~~~
+
+`EngineBenchmarkWindow.cs` preserves the exact `WM_NULL` readiness, 1-second memory, CPU, and `WM_CLOSE` probes from `BenchmarkWindow.cs`, and adds external measurements for first painted text (`PrintWindow` / `WM_PRINTCLIENT` non-background check), first successful edit, synchronous character handling + input-to-paint latency (`UpdateWindow`), longest UI-thread pause during the 3-second recovery checkpoint, and 60-frame wheel scrolling throughput. `scripts\stress-engine.ps1` generates 500 MiB, 10 MiB minified single-line, and 20-tab mixed-script fixtures under `build\benchmark\` (outside Blood source discovery) and removes them after measuring.
+
 ## Compare two Blood builds
 
 Build the earlier revision in a separate checkout and copy its release executable to `build/Baseline.exe`. Build the current version with the same toolchain. Run the commands separately with the editors closed.

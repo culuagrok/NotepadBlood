@@ -146,6 +146,8 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
 
     let vis = es.tabs[i].vp.visible_lines(es.tabs[i].ed.buffer())
     let n_vis = if vis.end_line > vis.first_line { (vis.end_line - vis.first_line).to_u32() } else { 0u32 }
+    let sc = es.tabs[i].vp.scroll_state()
+    native.ViewportHost.scroll(h, sc.sub_line_dip().to_f32(), sc.scroll_x_dip().to_f32())
     native.ViewportHost.set_chrome(h, 1, 1, es.tabs[i].ed.line_count())
     if native.ViewportHost.begin_frame(h, es.tabs[i].ed.revision(), n_vis) == 0 { return }
 
@@ -231,8 +233,8 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
         .None => native.ViewportHost.set_composition(h, 0u64, 0u32, 0u32)
     }
 
-    // Update UI Automation accessible snapshot (bounded to avoid copying huge files on every keystroke).
-    if es.tabs[i].ed.byte_len() <= 262144u64 {
+    // Update UI Automation accessible snapshot only when a screen reader/UIA client has queried the viewport.
+    if native.ViewportHost.uia_active(h) != 0 && es.tabs[i].ed.byte_len() <= 262144u64 {
         let snap: Option<engine.AccessibleSnapshot> = try es.tabs[i].ed.accessible_snapshot()
         if move snap is .Some(acc) {
             let title = if es.tabs[i].path.is_empty() {
@@ -574,17 +576,31 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
         let cmd = native.Desktop.next()
         let i = es.active
         if cmd == 95 {
+            let was_dirty = !es.tabs.is_empty() && es.tabs[es.active].dirty
             if engine_drain_input(mut es) {
                 if !pending { native.Desktop.schedule() }
                 pending = true
-                engine_label_tab(es, es.active)
+                if !es.tabs.is_empty() && es.tabs[es.active].dirty != was_dirty {
+                    engine_label_tab(es, es.active)
+                }
+                engine_sync_viewport(mut es)
+            }
+            continue
+        }
+        if cmd == 96 {
+            let h = native.ViewportHost.active_handle()
+            if h != 0u64 && !es.tabs.is_empty() {
+                let delta = native.ViewportHost.take_wheel(h)
+                if delta != 0.0f32 {
+                    es.tabs[es.active].vp.scroll_by_dip(es.tabs[es.active].ed.buffer(), delta.to_f64(), 0.0)
+                }
                 engine_sync_viewport(mut es)
             }
             continue
         }
         if cmd == 91 && !pending { continue }
         if cmd == 91 || cmd == 0 {
-            let ok = engine_persist(es, path)
+            let ok = if !pending { true } else { engine_persist(es, path) }
             if cmd == 0 && (ok || message(1, "Quit without a session backup? Unsaved notes could be lost.") == 6) { break }
             pending = !ok
             if pending { native.Desktop.schedule() }

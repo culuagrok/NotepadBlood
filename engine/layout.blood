@@ -205,24 +205,64 @@ pub fn dip_to_px(dip: f64, dpi: u32) -> u32 {
 }
 
 /// Convert line-local UTF-8 `StyleSpan`s into exact UTF-16 spans for DirectWrite.
-/// Clamps and skips empty or out-of-range spans without materializing the line.
+/// Walks monotonically in O(line_bytes + spans) when spans are sorted (avoiding O(N^2)
+/// rescans on dense minified lines).
 pub fn style_spans_to_utf16(b: Buffer, line: u64, spans: [StyleSpan]) -> Vec<Utf16StyleSpan> fails { BufferError } {
+    if spans.is_empty() { return Vec.new<Utf16StyleSpan>() }
     let r = b.line_byte_range(line)?
     let line_start = r.start.value
     let line_len = r.len()
     let out = Vec.with_capacity<Utf16StyleSpan>(spans.len())
+
+    // Find max end_byte referenced by any non-plain span so we only inspect up to that prefix.
+    let max_end = 0u64
+    for i in 0u64..spans.len() {
+        let sp = spans[i]
+        if sp.kind is .Plain { continue }
+        if sp.start_byte >= sp.end_byte || sp.start_byte >= line_len { continue }
+        let e = if sp.end_byte > line_len { line_len } else { sp.end_byte }
+        if e > max_end { max_end = e }
+    }
+    if max_end == 0u64 { return out }
+
+    let prefix = b.slice(line_start, line_start + max_end)?
+    let raw: [u8] = prefix
+    let is_ascii = std.bytes.find_non_ascii(raw, 0u64, raw.len()) >= raw.len()
+
+    let cur_byte = 0u64
+    let cur_u16 = 0u64
     for i in 0u64..spans.len() {
         let sp = spans[i]
         if sp.kind is .Plain { continue }
         if sp.start_byte >= sp.end_byte || sp.start_byte >= line_len { continue }
         let s_byte = sp.start_byte
-        let e_byte = if sp.end_byte > line_len { line_len } else { sp.end_byte }
-        let s_pos = b.byte_to_utf16_pos(ByteOffset.new(line_start + s_byte))?
-        let e_pos = b.byte_to_utf16_pos(ByteOffset.new(line_start + e_byte))?
-        if e_pos.col_utf16 > s_pos.col_utf16 {
+        let e_byte = if sp.end_byte > max_end { max_end } else { sp.end_byte }
+        if s_byte >= e_byte { continue }
+
+        let s_u16 = if is_ascii {
+            s_byte
+        } else if s_byte >= cur_byte {
+            cur_u16 += utf16_len_bytes(raw[cur_byte..s_byte])
+            cur_byte = s_byte
+            cur_u16
+        } else {
+            utf16_len_bytes(raw[0u64..s_byte])
+        }
+
+        let e_u16 = if is_ascii {
+            e_byte
+        } else if e_byte >= cur_byte {
+            cur_u16 += utf16_len_bytes(raw[cur_byte..e_byte])
+            cur_byte = e_byte
+            cur_u16
+        } else {
+            utf16_len_bytes(raw[0u64..e_byte])
+        }
+
+        if e_u16 > s_u16 {
             out.push(Utf16StyleSpan {
-                start_u16: s_pos.col_utf16.to_u32(),
-                len_u16: (e_pos.col_utf16 - s_pos.col_utf16).to_u32(),
+                start_u16: s_u16.to_u32(),
+                len_u16: (e_u16 - s_u16).to_u32(),
                 kind: sp.kind,
             })
         }

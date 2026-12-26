@@ -87,7 +87,7 @@ fn read_legacy(path: str, enc: str) -> Document needs { std.sys.Fs, native.Legac
 }
 
 fn read_as(path: str, enc: str) -> Document needs { std.sys.Fs, native.Legacy } fails { std.sys.IoError, std.Malformed } {
-    decode_as(path, std.sys.Fs.read(path)?, enc)?
+    decode_owned(path, std.sys.Fs.read(path)?, enc)?
 }
 
 test "legacy fallback, explicit reloading, and refused lossy writes" {
