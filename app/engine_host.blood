@@ -10,6 +10,7 @@ struct EngineTab {
     dirty: bool
     ed: engine.Editor
     vp: engine.Viewport
+    syntax: engine.SyntaxCache
 }
 
 struct EngineSession {
@@ -23,6 +24,7 @@ struct EngineSession {
 }
 
 fn engine_tab_from_doc(move doc: Document) -> EngineTab {
+    let syntax = engine.SyntaxCache.for_path(doc.path)
     let ed = engine.Editor.from_str(move doc.text)
     if !doc.dirty { ed.mark_saved() }
     EngineTab {
@@ -33,6 +35,7 @@ fn engine_tab_from_doc(move doc: Document) -> EngineTab {
         dirty: doc.dirty,
         ed: move ed,
         vp: engine.Viewport.default(),
+        syntax: move syntax,
     }
 }
 
@@ -94,6 +97,7 @@ fn store_engine_tab(mut tab: EngineTab, path: str) needs { std.sys.Fs, native.Le
     let bytes = encoded(doc)?
     std.sys.Fs.write_atomic(path, bytes)?
     tab.path = path.clone()
+    tab.syntax.set_language(engine.Language.from_path(path))
     tab.fingerprint = std.hash.xxh64(bytes, 0)
     tab.dirty = false
     tab.ed.mark_saved()
@@ -140,17 +144,22 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
     let n_vis = if vis.end_line > vis.first_line { (vis.end_line - vis.first_line).to_u32() } else { 0u32 }
     if native.ViewportHost.begin_frame(h, es.tabs[i].ed.revision(), n_vis) == 0 { return }
 
-    let empty_styles = Vec.new<engine.StyleSpan>()
-    let empty_u32 = Vec.new<u32>()
     for slot in 0u32..n_vis {
         let line_idx = vis.first_line + slot.to_u64()
+        let line_styles = (try es.tabs[i].syntax.line_spans(es.tabs[i].ed.buffer(), line_idx)).ok() ?? Vec.new<engine.StyleSpan>()
         let prep: Option<engine.VisibleLinePayload> = try es.tabs[i].vp.prepare_line(
             es.tabs[i].ed.buffer(),
             line_idx,
-            empty_styles.view_of(),
+            line_styles.view_of(),
             .Some(es.tabs[i].ed.selections()),
         )
         if move prep is .Some(p) {
+            let style_triples = Vec.with_capacity<u32>(p.style_spans.len() * 3u64)
+            for sp in p.style_spans {
+                style_triples.push(sp.start_u16)
+                style_triples.push(sp.len_u16)
+                style_triples.push(sp.kind.to_u32())
+            }
             let sel_pairs = Vec.with_capacity<u32>(p.selection_spans.len() * 2u64)
             for sp in p.selection_spans {
                 sel_pairs.push(sp.start_u16)
@@ -158,7 +167,7 @@ fn engine_sync_viewport(mut es: EngineSession) needs { native.ViewportHost } {
             }
             let caret_u16 = if p.carets_u16.is_empty() { -1i32 } else { p.carets_u16[0u64].to_i32() }
             let _ = native.ViewportHost.push_line(
-                h, slot, line_idx, p.text_utf16, empty_u32, sel_pairs, caret_u16,
+                h, slot, line_idx, p.text_utf16, style_triples, sel_pairs, caret_u16,
             )
         }
     }
@@ -303,6 +312,9 @@ fn engine_write_clipboard(h: u64, text: str) needs { native.ViewportHost } {
 fn engine_apply_command(mut es: EngineSession, move cmd: engine.InputCommand) -> bool needs { native.ViewportHost } {
     let i = es.active
     let h = native.ViewportHost.active_handle()
+    let prim_before = es.tabs[i].ed.primary_selection()
+    let min_off = prim_before.start()
+    let dirty_line = (try es.tabs[i].ed.buffer().byte_to_line_col(engine.ByteOffset.new(min_off))).ok().map { move lc => lc.line } ?? 0u64
     let outcome: Option<engine.InputOutcome> = try es.tabs[i].ed.dispatch(move cmd)
     if move outcome is .Some(out) {
         if move out.clipboard_write is .Some(clip) && h != 0u64 {
@@ -310,6 +322,14 @@ fn engine_apply_command(mut es: EngineSession, move cmd: engine.InputCommand) ->
         }
         if out.text_changed {
             es.tabs[i].dirty = true
+            let after_line = (try es.tabs[i].ed.buffer().byte_to_line_col(engine.ByteOffset.new(es.tabs[i].ed.primary_selection().end()))).ok().map { move lc => lc.line } ?? dirty_line
+            let lo = std.num.min(dirty_line, after_line)
+            let hi = std.num.max(dirty_line, after_line)
+            if es.tabs[i].ed.selections().len() > 1u64 {
+                es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+            } else {
+                es.tabs[i].syntax.invalidate(lo, hi)
+            }
         }
         return out.text_changed || out.selection_changed
     }

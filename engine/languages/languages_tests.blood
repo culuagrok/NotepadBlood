@@ -1,0 +1,177 @@
+namespace engine
+
+fn has_span(spans: [StyleSpan], line: str, sub: str, kind: StyleKind) -> bool {
+    let start = (try line.find(sub)).ok() ?? std.u64.MAX
+    if start == std.u64.MAX { return false }
+    let end = start + sub.len()
+    for i in 0u64..spans.len() {
+        if spans[i].start_byte == start && spans[i].end_byte == end && spans[i].kind == kind {
+            return true
+        }
+    }
+    false
+}
+
+test "language detection recognizes all 8 languages and ignores compound extensions" {
+    assert Language.from_path("app/main.blood") == .Blood
+    assert Language.from_path("C:\\src\\App.TSX") == .TypeScript
+    assert Language.from_path("index.mjs") == .JavaScript
+    assert Language.from_path("*script.py") == .Python
+    assert Language.from_path("server.go") == .Go
+    assert Language.from_path("lib.rs") == .Rust
+    assert Language.from_path("session.json") == .Json
+    assert Language.from_path("schema.SQL") == .Sql
+    assert Language.from_path("main.ts.txt") == .Plain
+    assert Language.from_path("README") == .Plain
+}
+
+test "all 8 language tokenizers classify keywords, strings, numbers, comments, and keys" {
+    // 1. Blood
+    let bl = "@derive(Copy) pub fn add(x: u64) -> u64 { return x + 42u64 } // note"
+    let r_bl = lex_line(.Blood, bl, .Normal)
+    assert has_span(r_bl.spans.view_of(), bl, "@derive", .Key)
+    assert has_span(r_bl.spans.view_of(), bl, "pub", .Keyword)
+    assert has_span(r_bl.spans.view_of(), bl, "fn", .Keyword)
+    assert has_span(r_bl.spans.view_of(), bl, "add", .Key)
+    assert has_span(r_bl.spans.view_of(), bl, "42u64", .Number)
+    assert has_span(r_bl.spans.view_of(), bl, "// note", .Comment)
+
+    // 2. TypeScript (README example style)
+    let ts = "export const count: number = 42; // \"Hội An 📝\""
+    let r_ts = lex_line(.TypeScript, ts, .Normal)
+    assert has_span(r_ts.spans.view_of(), ts, "export", .Keyword)
+    assert has_span(r_ts.spans.view_of(), ts, "const", .Keyword)
+    assert has_span(r_ts.spans.view_of(), ts, "number", .Keyword)
+    assert has_span(r_ts.spans.view_of(), ts, "42", .Number)
+    assert has_span(r_ts.spans.view_of(), ts, "// \"Hội An 📝\"", .Comment)
+
+    // 3. JavaScript
+    let js = "async function load() { return `hello`; }"
+    let r_js = lex_line(.JavaScript, js, .Normal)
+    assert has_span(r_js.spans.view_of(), js, "async", .Keyword)
+    assert has_span(r_js.spans.view_of(), js, "function", .Keyword)
+    assert has_span(r_js.spans.view_of(), js, "load", .Key)
+    assert has_span(r_js.spans.view_of(), js, "`hello`", .String)
+
+    // 4. Python
+    let py = "def greet(name): return 'hi' # comment"
+    let r_py = lex_line(.Python, py, .Normal)
+    assert has_span(r_py.spans.view_of(), py, "def", .Keyword)
+    assert has_span(r_py.spans.view_of(), py, "greet", .Key)
+    assert has_span(r_py.spans.view_of(), py, "'hi'", .String)
+    assert has_span(r_py.spans.view_of(), py, "# comment", .Comment)
+
+    // 5. Go
+    let go = "func main() { s := `raw`; _ = 0xff }"
+    let r_go = lex_line(.Go, go, .Normal)
+    assert has_span(r_go.spans.view_of(), go, "func", .Keyword)
+    assert has_span(r_go.spans.view_of(), go, "`raw`", .String)
+    assert has_span(r_go.spans.view_of(), go, "0xff", .Number)
+
+    // 6. Rust (including nested block comment & lifetime)
+    let rs = "pub fn f<'a>() { /* a /* b */ c */ let x = 7; }"
+    let r_rs = lex_line(.Rust, rs, .Normal)
+    assert has_span(r_rs.spans.view_of(), rs, "pub", .Keyword)
+    assert has_span(r_rs.spans.view_of(), rs, "'a", .Key)
+    assert has_span(r_rs.spans.view_of(), rs, "/* a /* b */ c */", .Comment)
+    assert has_span(r_rs.spans.view_of(), rs, "let", .Keyword)
+    assert has_span(r_rs.spans.view_of(), rs, "7", .Number)
+
+    // 7. JSON
+    let js_line = "{\"name\": \"Hội An\", \"ok\": true, \"n\": 10}"
+    let r_json = lex_line(.Json, js_line, .Normal)
+    assert has_span(r_json.spans.view_of(), js_line, "\"name\"", .Key)
+    assert has_span(r_json.spans.view_of(), js_line, "\"Hội An\"", .String)
+    assert has_span(r_json.spans.view_of(), js_line, "\"ok\"", .Key)
+    assert has_span(r_json.spans.view_of(), js_line, "true", .Keyword)
+    assert has_span(r_json.spans.view_of(), js_line, "10", .Number)
+
+    // 8. SQL
+    let sql = "SELECT id FROM notes WHERE title = 'Hội' -- active"
+    let r_sql = lex_line(.Sql, sql, .Normal)
+    assert has_span(r_sql.spans.view_of(), sql, "SELECT", .Keyword)
+    assert has_span(r_sql.spans.view_of(), sql, "FROM", .Keyword)
+    assert has_span(r_sql.spans.view_of(), sql, "'Hội'", .String)
+    assert has_span(r_sql.spans.view_of(), sql, "-- active", .Comment)
+}
+
+test "incremental syntax matches full scan across multiline comments and strings above viewport" {
+    // 40-line TypeScript document where viewport starts at line 20.
+    let src = ""
+    for i in 0u64..40u64 {
+        src.push("export const v$i = $i;\n")
+    }
+    let b = Buffer.from_str(move src)
+    let sc = SyntaxCache.new(.TypeScript)
+
+    // Initial highlight of viewport lines 20..30.
+    let ref0 = full_scan(b, .TypeScript)?
+    for l in 20u64..30u64 {
+        assert sc.line_spans(b, l)? == ref0[l]
+    }
+
+    // Open a multiline block comment on line 2 (well ABOVE viewport lines 20..30!).
+    let l2_start = b.line_start_byte(2u64)?.value
+    b.insert(l2_start, "/* comment start\n")?
+    sc.invalidate(2u64, 3u64)
+
+    let ref1 = full_scan(b, .TypeScript)?
+    for l in 0u64..b.line_count() {
+        let got = sc.line_spans(b, l)?
+        assert got == ref1[l]
+    }
+    // Line 25 must now be highlighted entirely as Comment!
+    let s25 = sc.line_spans(b, 25u64)?
+    assert s25.len() == 1u64 && s25[0u64].kind == .Comment
+
+    // Close the block comment on line 6 -> early convergence restores code tokens on lines 7..40!
+    let l6_end = b.line_end_byte(6u64)?.value
+    b.insert(l6_end, " */")?
+    sc.invalidate(6u64, 6u64)
+
+    let ref2 = full_scan(b, .TypeScript)?
+    for l in 0u64..b.line_count() {
+        assert sc.line_spans(b, l)? == ref2[l]
+    }
+    let s25_after = sc.line_spans(b, 25u64)?
+    assert s25_after[0u64].kind == .Keyword
+
+    // Test multiline Python triple-quoted string, Blood raw string, and Rust nested comment parity.
+    for lang in [Language.Python, Language.Blood, Language.Rust, Language.Go, Language.Sql] {
+        let sample = match lang {
+            .Python => "x = \"\"\"start\nmiddle def x\nend\"\"\"\ndef ok(): return 1\n"
+            .Blood => "let s = r#\"line1\npub fn ignored\n\"#\npub fn real() -> u64 { 1u64 }\n"
+            .Rust => "/* outer\n/* inner */\nstill comment\n*/\npub fn live() {}\n"
+            .Go => "s := `first\nfunc ignored\n`\nfunc real() {}\n"
+            _ => "SELECT 'multi\nSELECT ignored\nend' FROM t;\nSELECT 1;\n"
+        }
+        let buf = Buffer.from_str(move sample)
+        let cache = SyntaxCache.new(lang)
+        let expected = full_scan(buf, lang)?
+        for l in 0u64..buf.line_count() {
+            assert cache.line_spans(buf, l)? == expected[l]
+        }
+    }
+}
+
+test "syntax highlighting respects enabled toggle, budgeted work, and long-line cap" {
+    let huge_line = std.text.repeat("{\"key\":123},", 4000u64) // ~48 KiB single line
+    let b = Buffer.from_str(move huge_line)
+    let sc = SyntaxCache.new(.Json)
+    let spans = sc.line_spans(b, 0u64)?
+    assert !spans.is_empty()
+    // Last token end must be bounded by MAX_SYNTAX_LINE_BYTES (16 KiB).
+    assert spans[spans.len() - 1u64].end_byte <= MAX_SYNTAX_LINE_BYTES
+
+    // Highlighting OFF yields zero spans.
+    sc.set_enabled(false)
+    assert sc.line_spans(b, 0u64)?.is_empty()
+
+    // Budgeted advance on 2,000-line file resumes incrementally without scanning all lines at once.
+    let many = std.text.repeat("const a = 1;\n", 2000u64)
+    let b2 = Buffer.from_str(move many)
+    let sc2 = SyntaxCache.new(.TypeScript)
+    assert !sc2.advance_budget(b2, 1500u64, 50u64)?
+    assert sc2.dirty_from() == 50u64
+    assert sc2.advance_budget(b2, 1500u64, 2000u64)?
+}

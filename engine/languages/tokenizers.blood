@@ -1,0 +1,480 @@
+namespace engine
+
+fn is_ident_start(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) || b == 95u8 || b >= 128u8
+}
+
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || (b >= 48u8 && b <= 57u8)
+}
+
+fn is_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+fn is_num_cont(b: u8) -> bool {
+    is_digit(b) || (b >= 65u8 && b <= 70u8) || (b >= 97u8 && b <= 102u8) ||
+        b == 120u8 || b == 88u8 || b == 98u8 || b == 66u8 || b == 111u8 || b == 79u8 ||
+        b == 46u8 || b == 95u8 || b == 117u8 || b == 105u8 || b == 102u8
+}
+
+fn is_keyword(lang: Language, word: str) -> bool {
+    match lang {
+        .Blood => match word {
+            "namespace" | "pub" | "priv" | "fn" | "struct" | "enum" | "trait" | "impl" | "type" |
+            "const" | "let" | "mut" | "move" | "view" | "linear" | "extern" | "service" | "layer" |
+            "needs" | "fails" | "provide" | "try" | "catch" | "fail" | "requires" | "ensures" |
+            "if" | "else" | "match" | "is" | "for" | "in" | "while" | "loop" | "break" | "continue" |
+            "return" | "defer" | "errdefer" | "test" | "assert" | "true" | "false" | "from" | "where" => true
+            _ => false
+        }
+        .TypeScript => match word {
+            "abstract" | "as" | "async" | "await" | "boolean" | "break" | "case" | "catch" | "class" |
+            "const" | "continue" | "debugger" | "declare" | "default" | "delete" | "do" | "else" |
+            "enum" | "export" | "extends" | "false" | "finally" | "for" | "from" | "function" | "get" |
+            "if" | "implements" | "import" | "in" | "infer" | "instanceof" | "interface" | "is" |
+            "keyof" | "let" | "module" | "namespace" | "never" | "new" | "null" | "number" | "object" |
+            "of" | "override" | "private" | "protected" | "public" | "readonly" | "return" | "satisfies" |
+            "set" | "static" | "string" | "super" | "switch" | "symbol" | "this" | "throw" | "true" |
+            "try" | "type" | "typeof" | "undefined" | "unique" | "unknown" | "var" | "void" | "while" |
+            "with" | "yield" => true
+            _ => false
+        }
+        .JavaScript => match word {
+            "async" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" |
+            "debugger" | "default" | "delete" | "do" | "else" | "export" | "extends" | "false" |
+            "finally" | "for" | "from" | "function" | "get" | "if" | "import" | "in" | "instanceof" |
+            "let" | "new" | "null" | "of" | "return" | "set" | "static" | "super" | "switch" |
+            "this" | "throw" | "true" | "try" | "typeof" | "undefined" | "var" | "void" | "while" |
+            "with" | "yield" => true
+            _ => false
+        }
+        .Python => match word {
+            "False" | "None" | "True" | "and" | "as" | "assert" | "async" | "await" | "break" |
+            "case" | "class" | "continue" | "def" | "del" | "elif" | "else" | "except" | "finally" |
+            "for" | "from" | "global" | "if" | "import" | "in" | "is" | "lambda" | "match" |
+            "nonlocal" | "not" | "or" | "pass" | "raise" | "return" | "try" | "type" | "while" |
+            "with" | "yield" => true
+            _ => false
+        }
+        .Go => match word {
+            "break" | "case" | "chan" | "const" | "continue" | "default" | "defer" | "else" |
+            "fallthrough" | "false" | "for" | "func" | "go" | "goto" | "if" | "import" |
+            "interface" | "iota" | "map" | "nil" | "package" | "range" | "return" | "select" |
+            "struct" | "switch" | "true" | "type" | "var" => true
+            _ => false
+        }
+        .Rust => match word {
+            "as" | "async" | "await" | "break" | "const" | "continue" | "crate" | "dyn" | "else" |
+            "enum" | "extern" | "false" | "fn" | "for" | "if" | "impl" | "in" | "let" | "loop" |
+            "match" | "mod" | "move" | "mut" | "pub" | "ref" | "return" | "self" | "Self" |
+            "static" | "struct" | "super" | "trait" | "true" | "type" | "unsafe" | "use" |
+            "where" | "while" => true
+            _ => false
+        }
+        .Json => match word {
+            "true" | "false" | "null" => true
+            _ => false
+        }
+        .Sql => {
+            let low = std.text.lower(word)
+            match low {
+                "select" | "from" | "where" | "as" | "by" | "order" | "group" | "join" | "left" |
+                "right" | "inner" | "outer" | "full" | "cross" | "on" | "having" | "distinct" |
+                "limit" | "offset" | "create" | "table" | "view" | "drop" | "insert" | "into" |
+                "values" | "update" | "set" | "delete" | "alter" | "index" | "asc" | "desc" |
+                "union" | "all" | "not" | "and" | "or" | "null" | "is" | "like" | "ilike" |
+                "in" | "between" | "exists" | "case" | "when" | "then" | "else" | "end" |
+                "with" | "primary" | "key" | "foreign" | "references" | "default" | "true" | "false" => true
+                _ => false
+            }
+        }
+        .Plain => false
+    }
+}
+
+fn push_span(mut out: Vec<StyleSpan>, start: u64, end: u64, kind: StyleKind) {
+    if start >= end || kind is .Plain { return }
+    if !out.is_empty() {
+        let last = out.len() - 1u64
+        if out[last].kind == kind && out[last].end_byte == start {
+            out[last].end_byte = end
+            return
+        }
+    }
+    out.push(StyleSpan { start_byte: start, end_byte: end, kind: kind })
+}
+
+fn supports_c_block_comment(lang: Language) -> bool {
+    match lang {
+        .TypeScript | .JavaScript | .Go | .Rust | .Json | .Sql => true
+        .Blood | .Python | .Plain => false
+    }
+}
+
+fn supports_slash_line_comment(lang: Language) -> bool {
+    match lang {
+        .Blood | .TypeScript | .JavaScript | .Go | .Rust | .Json => true
+        .Python | .Sql | .Plain => false
+    }
+}
+
+/// Tokenize one logical line starting from `in_state` (bounded to `MAX_SYNTAX_LINE_BYTES`).
+pub fn lex_line(lang: Language, line: str, in_state: LexState) -> LineLexResult {
+    let spans = Vec.new<StyleSpan>()
+    if lang is .Plain || line.is_empty() {
+        return LineLexResult { spans: spans, end_state: in_state }
+    }
+
+    let raw: [u8] = line
+    let len = raw.len()
+    let limit = if len > MAX_SYNTAX_LINE_BYTES {
+        std.text.floor_char_boundary(line, MAX_SYNTAX_LINE_BYTES)
+    } else {
+        len
+    }
+
+    let st = in_state
+    let i = 0u64
+
+    while i < limit {
+        match st {
+            .BlockComment { depth } => {
+                let start = i
+                let d = depth
+                let nested = lang is .Rust
+                while i < limit {
+                    if nested && raw[i] == 47u8 && i + 1u64 < limit && raw[i + 1u64] == 42u8 {
+                        d += 1u32
+                        i += 2u64
+                        continue
+                    }
+                    if raw[i] == 42u8 && i + 1u64 < limit && raw[i + 1u64] == 47u8 {
+                        i += 2u64
+                        if d <= 1u32 {
+                            d = 0u32
+                            break
+                        }
+                        d -= 1u32
+                        continue
+                    }
+                    i += 1u64
+                }
+                push_span(mut spans, start, i, .Comment)
+                st = if d == 0u32 { .Normal } else { .BlockComment { depth: d } }
+            }
+
+            .TemplateString => {
+                let start = i
+                let closed = false
+                while i < limit {
+                    if raw[i] == 92u8 && i + 1u64 < limit {
+                        i += 2u64
+                        continue
+                    }
+                    if raw[i] == 96u8 {
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                    i += 1u64
+                }
+                push_span(mut spans, start, i, .String)
+                st = if closed { .Normal } else { .TemplateString }
+            }
+
+            .RawString { hashes } => {
+                let start = i
+                let closed = false
+                if lang is .Go {
+                    while i < limit {
+                        if raw[i] == 96u8 {
+                            i += 1u64
+                            closed = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                } else {
+                    while i < limit {
+                        if raw[i] == 34u8 {
+                            let h = 0u32
+                            while h < hashes && i + 1u64 + h.to_u64() < limit && raw[i + 1u64 + h.to_u64()] == 35u8 {
+                                h += 1u32
+                            }
+                            if h == hashes {
+                                i += 1u64 + hashes.to_u64()
+                                closed = true
+                                break
+                            }
+                        }
+                        i += 1u64
+                    }
+                }
+                push_span(mut spans, start, i, .String)
+                st = if closed { .Normal } else { .RawString { hashes: hashes } }
+            }
+
+            .TripleQuote { quote } => {
+                let start = i
+                let closed = false
+                while i < limit {
+                    if raw[i] == 92u8 && i + 1u64 < limit {
+                        i += 2u64
+                        continue
+                    }
+                    if i + 2u64 < limit && raw[i] == quote && raw[i + 1u64] == quote && raw[i + 2u64] == quote {
+                        i += 3u64
+                        closed = true
+                        break
+                    }
+                    i += 1u64
+                }
+                push_span(mut spans, start, i, .String)
+                st = if closed { .Normal } else { .TripleQuote { quote: quote } }
+            }
+
+            .SqlString => {
+                let start = i
+                let closed = false
+                while i < limit {
+                    if raw[i] == 39u8 {
+                        if i + 1u64 < limit && raw[i + 1u64] == 39u8 {
+                            i += 2u64 // SQL escaped ''
+                            continue
+                        }
+                        i += 1u64
+                        closed = true
+                        break
+                    }
+                    i += 1u64
+                }
+                push_span(mut spans, start, i, .String)
+                st = if closed { .Normal } else { .SqlString }
+            }
+
+            .Normal => {
+                let c = raw[i]
+
+                // Line comments: // (Blood, TS, JS, Go, Rust, JSONC), # (Python), -- (SQL).
+                if supports_slash_line_comment(lang) && c == 47u8 && i + 1u64 < limit && raw[i + 1u64] == 47u8 {
+                    push_span(mut spans, i, limit, .Comment)
+                    i = limit
+                    continue
+                }
+                if lang is .Python && c == 35u8 {
+                    push_span(mut spans, i, limit, .Comment)
+                    i = limit
+                    continue
+                }
+                if lang is .Sql && c == 45u8 && i + 1u64 < limit && raw[i + 1u64] == 45u8 {
+                    push_span(mut spans, i, limit, .Comment)
+                    i = limit
+                    continue
+                }
+
+                // Block comments: /* ... */
+                if supports_c_block_comment(lang) && c == 47u8 && i + 1u64 < limit && raw[i + 1u64] == 42u8 {
+                    let start = i
+                    i += 2u64
+                    let d = 1u32
+                    let nested = lang is .Rust
+                    while i < limit {
+                        if nested && raw[i] == 47u8 && i + 1u64 < limit && raw[i + 1u64] == 42u8 {
+                            d += 1u32
+                            i += 2u64
+                            continue
+                        }
+                        if raw[i] == 42u8 && i + 1u64 < limit && raw[i + 1u64] == 47u8 {
+                            i += 2u64
+                            if d <= 1u32 { d = 0u32; break }
+                            d -= 1u32
+                            continue
+                        }
+                        i += 1u64
+                    }
+                    push_span(mut spans, start, i, .Comment)
+                    if d > 0u32 { st = .BlockComment { depth: d } }
+                    continue
+                }
+
+                // Blood & Rust raw strings: r#"..."#, r##"..."##, r"..."
+                if (lang is .Blood || lang is .Rust) && c == 114u8 {
+                    let j = i + 1u64
+                    let hashes = 0u32
+                    while j < limit && raw[j] == 35u8 {
+                        hashes += 1u32
+                        j += 1u64
+                    }
+                    if j < limit && raw[j] == 34u8 {
+                        let start = i
+                        i = j + 1u64
+                        let closed = false
+                        while i < limit {
+                            if raw[i] == 34u8 {
+                                let h = 0u32
+                                while h < hashes && i + 1u64 + h.to_u64() < limit && raw[i + 1u64 + h.to_u64()] == 35u8 {
+                                    h += 1u32
+                                }
+                                if h == hashes {
+                                    i += 1u64 + hashes.to_u64()
+                                    closed = true
+                                    break
+                                }
+                            }
+                            i += 1u64
+                        }
+                        push_span(mut spans, start, i, .String)
+                        if !closed { st = .RawString { hashes: hashes } }
+                        continue
+                    }
+                }
+
+                // Python triple-quoted multiline strings: """...""" or '''...'''
+                if lang is .Python && (c == 34u8 || c == 39u8) &&
+                   i + 2u64 < limit && raw[i + 1u64] == c && raw[i + 2u64] == c {
+                    let start = i
+                    i += 3u64
+                    let closed = false
+                    while i < limit {
+                        if raw[i] == 92u8 && i + 1u64 < limit { i += 2u64; continue }
+                        if i + 2u64 < limit && raw[i] == c && raw[i + 1u64] == c && raw[i + 2u64] == c {
+                            i += 3u64
+                            closed = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                    push_span(mut spans, start, i, .String)
+                    if !closed { st = .TripleQuote { quote: c } }
+                    continue
+                }
+
+                // Template / raw backtick strings: JS/TS (`...`) and Go (`...`)
+                if c == 96u8 && (lang is .TypeScript || lang is .JavaScript || lang is .Go) {
+                    let start = i
+                    i += 1u64
+                    let closed = false
+                    while i < limit {
+                        if !(lang is .Go) && raw[i] == 92u8 && i + 1u64 < limit {
+                            i += 2u64
+                            continue
+                        }
+                        if raw[i] == 96u8 {
+                            i += 1u64
+                            closed = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                    push_span(mut spans, start, i, .String)
+                    if !closed {
+                        st = if lang is .Go { .RawString { hashes: 0u32 } } else { .TemplateString }
+                    }
+                    continue
+                }
+
+                // SQL single-quoted multiline strings
+                if lang is .Sql && c == 39u8 {
+                    let start = i
+                    i += 1u64
+                    let closed = false
+                    while i < limit {
+                        if raw[i] == 39u8 {
+                            if i + 1u64 < limit && raw[i + 1u64] == 39u8 { i += 2u64; continue }
+                            i += 1u64
+                            closed = true
+                            break
+                        }
+                        i += 1u64
+                    }
+                    push_span(mut spans, start, i, .String)
+                    if !closed { st = .SqlString }
+                    continue
+                }
+
+                // Standard single-line quoted strings ("..." or '...')
+                if c == 34u8 || (c == 39u8 && !(lang is .Json) && !(lang is .Rust)) {
+                    let start = i
+                    i += 1u64
+                    while i < limit {
+                        if raw[i] == 92u8 && i + 1u64 < limit { i += 2u64; continue }
+                        if raw[i] == c { i += 1u64; break }
+                        i += 1u64
+                    }
+                    let kind = StyleKind.String
+                    if lang is .Json && c == 34u8 {
+                        let k = i
+                        while k < limit && (raw[k] == 32u8 || raw[k] == 9u8) { k += 1u64 }
+                        if k < limit && raw[k] == 58u8 { kind = .Key }
+                    }
+                    push_span(mut spans, start, i, kind)
+                    continue
+                }
+
+                // Rust char literal or lifetime ('a vs 'x')
+                if lang is .Rust && c == 39u8 {
+                    let start = i
+                    if i + 2u64 < limit && raw[i + 1u64] == 92u8 {
+                        i += 2u64
+                        while i < limit && raw[i] != 39u8 { i += 1u64 }
+                        if i < limit { i += 1u64 }
+                        push_span(mut spans, start, i, .String)
+                        continue
+                    } else if i + 2u64 < limit && raw[i + 2u64] == 39u8 {
+                        i += 3u64
+                        push_span(mut spans, start, i, .String)
+                        continue
+                    } else if i + 1u64 < limit && is_ident_start(raw[i + 1u64]) {
+                        i += 2u64
+                        while i < limit && is_ident_cont(raw[i]) { i += 1u64 }
+                        push_span(mut spans, start, i, .Key)
+                        continue
+                    }
+                }
+
+                // Blood attributes (@derive, @budget, @inline, @export)
+                if lang is .Blood && c == 64u8 && i + 1u64 < limit && is_ident_start(raw[i + 1u64]) {
+                    let start = i
+                    i += 2u64
+                    while i < limit && is_ident_cont(raw[i]) { i += 1u64 }
+                    push_span(mut spans, start, i, .Key)
+                    continue
+                }
+
+                // Numbers
+                if is_digit(c) {
+                    let start = i
+                    i += 1u64
+                    while i < limit && is_num_cont(raw[i]) { i += 1u64 }
+                    push_span(mut spans, start, i, .Number)
+                    continue
+                }
+
+                // Identifiers, keywords, and call/property keys
+                if is_ident_start(c) {
+                    let start = i
+                    i += 1u64
+                    while i < limit && is_ident_cont(raw[i]) { i += 1u64 }
+                    let word = line[start..i]
+                    if is_keyword(lang, word) {
+                        push_span(mut spans, start, i, .Keyword)
+                    } else if !(lang is .Json) && !(lang is .Sql) && i < limit && raw[i] == 40u8 {
+                        push_span(mut spans, start, i, .Key)
+                    }
+                    continue
+                }
+
+                // Advance by one UTF-8 scalar if non-ASCII, or 1 byte if ASCII punctuation/space.
+                if c >= 128u8 {
+                    let step = std.text.scalar_len(c)
+                    i += if step == 0u64 || i + step > limit { 1u64 } else { step }
+                } else {
+                    i += 1u64
+                }
+            }
+        }
+    }
+
+    LineLexResult { spans: spans, end_state: st }
+}

@@ -1,0 +1,238 @@
+namespace engine
+
+/// Maximum bytes tokenized on a single line so pathological minified lines never block input.
+pub const MAX_SYNTAX_LINE_BYTES: u64 = 16384u64
+
+/// Languages supported by the built-in incremental syntax highlighter.
+@derive(Copy, Eq, Show)
+pub enum Language {
+    Plain
+    Blood
+    TypeScript
+    JavaScript
+    Python
+    Go
+    Rust
+    Json
+    Sql
+}
+
+/// Tokenizer state carried across line boundaries for incremental highlighting.
+@derive(Copy, Eq, Show)
+pub enum LexState {
+    Normal
+    BlockComment { depth: u32 }
+    TemplateString
+    RawString { hashes: u32 }
+    TripleQuote { quote: u8 }
+    SqlString
+}
+
+/// Result of tokenizing a single logical line from an incoming `LexState`.
+pub struct LineLexResult {
+    pub spans: Vec<StyleSpan>
+    pub end_state: LexState
+}
+
+/// Detect the syntax language from a filename or path (case-insensitive extension match).
+pub fn Language.from_path(path: str) -> Language {
+    if path.is_empty() { return .Plain }
+    let raw: [u8] = path
+    let len = raw.len()
+    let dot = len
+    let i = len
+    while i > 0u64 {
+        i -= 1u64
+        let c = raw[i]
+        if c == 47u8 || c == 92u8 { break } // '/' or '\'
+        if c == 46u8 { dot = i; break }     // '.'
+    }
+    if dot >= len || dot + 1u64 >= len || len - dot > 12u64 {
+        return .Plain
+    }
+    let ext = std.text.lower(path[dot..len])
+    match ext {
+        ".blood" => .Blood
+        ".ts" | ".tsx" | ".mts" | ".cts" => .TypeScript
+        ".js" | ".jsx" | ".mjs" | ".cjs" => .JavaScript
+        ".py" | ".pyi" => .Python
+        ".go" => .Go
+        ".rs" => .Rust
+        ".json" | ".jsonc" => .Json
+        ".sql" => .Sql
+        _ => .Plain
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Incremental Line-State Cache
+// ---------------------------------------------------------------------------
+
+/// Incremental syntax state cache keyed by line boundaries.
+/// After an edit, restarts at the nearest valid cached state and stops as soon
+/// as unchanged lines see the same incoming state as before.
+pub struct SyntaxCache {
+    priv lang: Language
+    priv enabled: bool
+    priv revision: u64
+    priv states: Vec<LexState> // incoming state for line i (states[0] == .Normal)
+    priv dirty_from: u64       // earliest line whose outgoing state may differ
+    priv min_rescan_end: u64   // must scan at least through this line before early-converging
+}
+
+pub fn SyntaxCache.new(lang: Language) -> SyntaxCache {
+    let states = Vec.new<LexState>()
+    states.push(.Normal)
+    SyntaxCache {
+        lang: lang,
+        enabled: true,
+        revision: 0u64,
+        states: states,
+        dirty_from: 0u64,
+        min_rescan_end: 0u64,
+    }
+}
+
+pub fn SyntaxCache.for_path(path: str) -> SyntaxCache {
+    SyntaxCache.new(Language.from_path(path))
+}
+
+pub fn SyntaxCache.language(sc: SyntaxCache) -> Language { sc.lang }
+pub fn SyntaxCache.is_enabled(sc: SyntaxCache) -> bool { sc.enabled }
+pub fn SyntaxCache.dirty_from(sc: SyntaxCache) -> u64 { sc.dirty_from }
+
+pub fn SyntaxCache.set_enabled(mut sc: SyntaxCache, enabled: bool) {
+    sc.enabled = enabled
+}
+
+pub fn SyntaxCache.set_language(mut sc: SyntaxCache, lang: Language) {
+    if sc.lang == lang { return }
+    sc.lang = lang
+    sc.states.clear()
+    sc.states.push(.Normal)
+    sc.dirty_from = 0u64
+    sc.min_rescan_end = 0u64
+}
+
+/// Mark lines starting at `from_line` as potentially stale after an edit.
+/// `touched_end_line` is the last line directly edited (inclusive) so convergence
+/// checks only trigger on unchanged lines strictly after the edit.
+pub fn SyntaxCache.invalidate(mut sc: SyntaxCache, from_line: u64, touched_end_line: u64) {
+    if from_line < sc.dirty_from {
+        sc.dirty_from = from_line
+    }
+    if touched_end_line + 1u64 > sc.min_rescan_end {
+        sc.min_rescan_end = touched_end_line + 1u64
+    }
+}
+
+/// Reset cache state completely (e.g., when replacing the whole buffer).
+pub fn SyntaxCache.reset(mut sc: SyntaxCache) {
+    sc.states.clear()
+    sc.states.push(.Normal)
+    sc.dirty_from = 0u64
+    sc.min_rescan_end = 0u64
+}
+
+/// Advance cached line-boundary states up to `target_line` (inclusive) using at most
+/// `max_lines_work` lines of tokenization so large files never block input.
+/// Returns `true` if states are now valid through `target_line` (or converged early).
+pub fn SyntaxCache.advance_budget(mut sc: SyntaxCache, b: Buffer, target_line: u64, max_lines_work: u64) -> bool fails { BufferError } {
+    if !sc.enabled || sc.lang is .Plain {
+        return true
+    }
+    let total_lines = b.line_count()
+    if total_lines == 0u64 { return true }
+    let clamped_target = if target_line >= total_lines { total_lines - 1u64 } else { target_line }
+
+    if sc.states.is_empty() {
+        sc.states.push(.Normal)
+        sc.dirty_from = 0u64
+    }
+    if sc.states.len() > total_lines {
+        sc.states.truncate(total_lines)
+    }
+    if sc.dirty_from >= sc.states.len() {
+        sc.dirty_from = sc.states.len() - 1u64
+    }
+
+    // If buffer revision changed without an explicit invalidate() call, rescan from 0 safely.
+    if sc.revision != b.revision() && sc.dirty_from > clamped_target {
+        sc.dirty_from = 0u64
+        sc.min_rescan_end = total_lines
+    }
+    sc.revision = b.revision()
+
+    let work = 0u64
+    let line = sc.dirty_from
+    while line < clamped_target && work < max_lines_work {
+        let in_state = sc.states[line]
+        let text = b.line_text(line)?
+        let res = lex_line(sc.lang, text, in_state)
+        let next_line = line + 1u64
+        work += 1u64
+
+        if next_line < sc.states.len() {
+            let prev_next = sc.states[next_line]
+            sc.states[next_line] = res.end_state
+            if next_line >= sc.min_rescan_end && prev_next == res.end_state {
+                // Early convergence: unchanged lines from `next_line` onward have identical incoming state!
+                sc.dirty_from = sc.states.len()
+                sc.min_rescan_end = 0u64
+                return true
+            }
+        } else {
+            sc.states.push(res.end_state)
+        }
+        line = next_line
+    }
+
+    sc.dirty_from = line
+    line >= clamped_target
+}
+
+/// Tokenize `line` using the incremental line-state cache (computing any missing ancestor
+/// states above the viewport first so multiline comments and strings stay exact).
+pub fn SyntaxCache.line_spans(mut sc: SyntaxCache, b: Buffer, line: u64) -> Vec<StyleSpan> fails { BufferError } {
+    if !sc.enabled || sc.lang is .Plain {
+        return Vec.new<StyleSpan>()
+    }
+    let total = b.line_count()
+    if line >= total {
+        fail BufferError.InvalidLine { line: line, line_count: total }
+    }
+    // Ensure incoming state for `line` is valid (unbounded catch-up for visible lines).
+    let _ = sc.advance_budget(b, line, total + 1u64)?
+    let in_state = if line < sc.states.len() { sc.states[line] } else { LexState.Normal }
+    let text = b.line_text(line)?
+    let res = lex_line(sc.lang, text, in_state)
+    // Opportunistically cache outgoing state for `line + 1` too!
+    let next_line = line + 1u64
+    if next_line < total {
+        if next_line == sc.states.len() {
+            sc.states.push(res.end_state)
+        } else if next_line < sc.states.len() && line == sc.dirty_from {
+            sc.states[next_line] = res.end_state
+            sc.dirty_from = next_line
+        }
+    }
+    res.spans
+}
+
+/// Full-document reference scan from line 0 to EOF (used to verify incremental parity).
+pub fn full_scan(b: Buffer, lang: Language) -> Vec<Vec<StyleSpan>> fails { BufferError } {
+    let lines = b.line_count()
+    let out = Vec.with_capacity<Vec<StyleSpan>>(lines)
+    if lang is .Plain {
+        for _ in 0u64..lines { out.push(Vec.new<StyleSpan>()) }
+        return out
+    }
+    let st = LexState.Normal
+    for l in 0u64..lines {
+        let text = b.line_text(l)?
+        let res = lex_line(lang, text, st)
+        st = res.end_state
+        out.push(move res.spans)
+    }
+    out
+}

@@ -88,3 +88,84 @@ test "Blood engine Buffer and Viewport drive DirectWrite/Direct2D rendering and 
         assert vp.cached_count() == 1u64
     }
 }
+
+test "README TypeScript example renders visible syntax colors when ON and plain ink when OFF" {
+    provide { ViewportHost } {
+        let ts_code = "export interface Note {\n  export const title = \"Hội An 📝\";\n  export const count = 42; // saved\n}"
+        let ed = engine.Editor.from_str(move ts_code)
+        let sc = engine.SyntaxCache.for_path("notes.ts")
+        let vp = engine.Viewport.default()
+        vp.set_size(520u32, 140u32, 96u32)
+        vp.set_wrap(false)
+
+        for dark in [0i32, 1i32] {
+            let h = ViewportHost.open(1)
+            assert h != 0u64
+            defer ViewportHost.close(h)
+
+            let font = std.utf16.utf8_to_utf16("Consolas")
+            ViewportHost.configure(h, font, 12.0f32, 100u32, 96u32, dark, 0)
+            ViewportHost.resize(h, 520u32, 140u32)
+
+            // 1. Highlighting ON
+            sc.set_enabled(true)
+            let n = ed.line_count().to_u32()
+            assert ViewportHost.begin_frame(h, ed.revision(), n) == 1
+            let empty_u32 = Vec.new<u32>()
+            for l in 0u32..n {
+                let spans = sc.line_spans(ed.buffer(), l.to_u64())?
+                let p = vp.prepare_line(ed.buffer(), l.to_u64(), spans.view_of(), .None)?
+                let triples = Vec.new<u32>()
+                for sp in p.style_spans {
+                    triples.push(sp.start_u16)
+                    triples.push(sp.len_u16)
+                    triples.push(sp.kind.to_u32())
+                }
+                assert ViewportHost.push_line(h, l, l.to_u64(), p.text_utf16, triples, empty_u32, -1) == 1
+            }
+            assert ViewportHost.end_frame(h) == 1
+            let px_on = Vec.filled<u32>(520u64 * 140u64, 0u32)
+            assert ViewportHost.draw_dib(h, mut px_on, 520u32, 140u32) == 1
+
+            // 2. Highlighting OFF
+            sc.set_enabled(false)
+            assert ViewportHost.begin_frame(h, ed.revision(), n) == 1
+            for l in 0u32..n {
+                let spans = sc.line_spans(ed.buffer(), l.to_u64())?
+                assert spans.is_empty()
+                let p = vp.prepare_line(ed.buffer(), l.to_u64(), spans.view_of(), .None)?
+                assert ViewportHost.push_line(h, l, l.to_u64(), p.text_utf16, empty_u32, empty_u32, -1) == 1
+            }
+            assert ViewportHost.end_frame(h) == 1
+            let px_off = Vec.filled<u32>(520u64 * 140u64, 0u32)
+            assert ViewportHost.draw_dib(h, mut px_off, 520u32, 140u32) == 1
+
+            // Compare aggregate (B - G) and (R - G) chroma over line 0 ("export interface"):
+            // ClearType RGB subpixel fringes cancel across left/right edges on plain ink,
+            // whereas pre-draw violet (#7435b5 / #d2a4ff) shifts net B and R strongly above G.
+            let b_minus_g_on = 0i64
+            let r_minus_g_on = 0i64
+            let b_minus_g_off = 0i64
+            let r_minus_g_off = 0i64
+            for y in 4u64..28u64 {
+                for x in 8u64..140u64 {
+                    let a = px_on[y * 520u64 + x]
+                    let ba = (a & 0xffu32).to_i64()
+                    let ga = ((a >> 8u32) & 0xffu32).to_i64()
+                    let ra = ((a >> 16u32) & 0xffu32).to_i64()
+                    b_minus_g_on += ba - ga
+                    r_minus_g_on += ra - ga
+
+                    let b = px_off[y * 520u64 + x]
+                    let bb = (b & 0xffu32).to_i64()
+                    let gb = ((b >> 8u32) & 0xffu32).to_i64()
+                    let rb = ((b >> 16u32) & 0xffu32).to_i64()
+                    b_minus_g_off += bb - gb
+                    r_minus_g_off += rb - gb
+                }
+            }
+            assert b_minus_g_on > b_minus_g_off + 15000i64
+            assert r_minus_g_on > r_minus_g_off + 5000i64
+        }
+    }
+}
