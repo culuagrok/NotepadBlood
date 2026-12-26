@@ -206,13 +206,19 @@ done:
 }
 
 static void multi_replace(const WCHAR *text, int direction, int paste) {
-    WCHAR *src = search_text(editor);
+    WCHAR *src = NULL;
     EditBuffer b = {0};
     size_t length = wcslen(text);
     int lines = 1;
     if (paste) for (const WCHAR *s=text; *s; s++) lines += *s=='\r';
-    LONG n = src ? (LONG)wcslen(src) : 0, begin = multi.range[0].cpMin;
-    if (!src || multi.range[multi.n-1].cpMax > n) goto fail;
+    // Read only the edited span plus surrogate-pair context for deletes.
+    LONG n = (LONG)search_length(editor), begin = multi.range[0].cpMin;
+    LONG last = multi.range[multi.n-1].cpMax;
+    if (begin<0 || last>n || last<begin) goto fail;
+    LONG base = max(0,begin-2), end = last+min(2,n-last);
+    src = calloc((size_t)(end-base)+1,sizeof *src);
+    TEXTRANGEW span = {{base,end},src};
+    if (!src || (end>base && SendMessageW(editor,EM_GETTEXTRANGE,0,(LPARAM)&span)!=end-base)) goto fail;
     LONG from = begin;
     int used = 0;
     for (int i=0; i<multi.n; ++i) {
@@ -220,14 +226,14 @@ static void multi_replace(const WCHAR *text, int direction, int paste) {
         if (r.cpMin == r.cpMax) {
             if (direction < 0 && r.cpMin) {
                 --r.cpMin;
-                if (IS_LOW_SURROGATE(src[r.cpMin]) && r.cpMin) --r.cpMin;
+                if (IS_LOW_SURROGATE(src[r.cpMin-base]) && r.cpMin) --r.cpMin;
             } else if (direction > 0 && r.cpMax < n) {
                 ++r.cpMax;
-                if (IS_HIGH_SURROGATE(src[r.cpMax-1]) && r.cpMax<n) ++r.cpMax;
+                if (IS_HIGH_SURROGATE(src[r.cpMax-1-base]) && r.cpMax<n) ++r.cpMax;
             }
         }
         if (!i) from = begin = r.cpMin;
-        if (r.cpMin > from && !edit_append(&b,src+from,r.cpMin-from)) goto fail;
+        if (r.cpMin > from && !edit_append(&b,src+(from-base),r.cpMin-from)) goto fail;
         if (lines == multi.n) length = wcscspn(text,L"\r");
         if (!edit_append(&b,text,length)) goto fail;
         if (lines == multi.n && text[length]) text += length+1;

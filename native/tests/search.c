@@ -168,6 +168,14 @@ int main(void) {
     CHARRANGE hit;
     CHECK(search_range(0,-1,1,&hit) && hit.cpMin==4 && hit.cpMax==7);
     CHECK(!search_range(7,-1,1,&hit));
+    // A span starting past offset zero must use local indices for surrogate pairs.
+    CHECK(SetWindowTextW(editor,L"prefix \U0001F600 x \U0001F600 suffix"));
+    multi_clear();
+    CHECK(multi_add((CHARRANGE){9,9},0) && multi_add((CHARRANGE){14,14},0));
+    multi_replace(L"",-1,0);
+    expect(L"prefix  x  suffix");
+    SendMessageW(editor,EM_UNDO,0,0);
+    expect(L"prefix \U0001F600 x \U0001F600 suffix");
     test_panel();
     DestroyWindow(frame);
     puts("RichEdit multi-cursor, undo, Unicode, literal search passed");

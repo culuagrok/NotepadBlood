@@ -178,5 +178,5 @@ static void preferences_dialog(void) {
         !pref_number(L"Highlight",draft.highlight))
         pref_warning(frame,L"Settings applied, but preferences.ini could not be saved.");
     prefs=draft;
-    for (int i=0;i<count;++i) apply_style(edits[i],1);
+    for (int i=0;i<count;++i) if (edits[i]) apply_style(edits[i],1);
 }

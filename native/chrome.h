@@ -339,7 +339,7 @@ static int chrome_button(WPARAM hit) {
     return hit == HTMINBUTTON ? ChromeMinimize : hit == HTMAXBUTTON ? ChromeMaximize : hit == HTCLOSE ? ChromeClose : 0;
 }
 
-// Frame messages of the normal window. A sticky note keeps its own strip.
+// Frame messages for the compact strip and status bar.
 static int chrome_message(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT *result) {
     *result = 0;
     if (msg == WM_NCCALCSIZE) {

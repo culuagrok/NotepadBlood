@@ -6,17 +6,21 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
     appearance(s)
     let selected = s.active
     for i in 0..s.tabs.len() {
-        if Desktop.add(wide(s.tabs[i].text)) == 0 {
+        if Desktop.reserve() == 0 {
             warn("Could not restore all tabs. The session file was left unchanged.")
             return
         }
-        activate(mut s, i)
+        label_tab(s, i)
     }
-    if !s.tabs.is_empty() { activate(mut s, selected) }
+    if !s.tabs.is_empty() {
+        if !prepare_tab(s, selected) { return }
+        activate(mut s, selected)
+    }
     for file in args {
         open_path(mut s, file)
     }
     if s.tabs.is_empty() && !append_tab(mut s, Document {}) { return }
+    Desktop.schedule()
     let pending = true
     let modified = false
     loop {
@@ -29,21 +33,29 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
                 s.tabs[i].dirty = true
                 label(s)
             }
+            if !pending { Desktop.schedule() }
             pending = true
             modified = true
             continue
         }
         if cmd == 91 && !pending { continue }
-        if modified {
-            if !capture(mut s) { continue }
+        // View and format changes do not consume or switch the text buffer.
+        if modified && (cmd < 20 || cmd == 91 || cmd >= 1000) {
+            if !capture(mut s) {
+                // A failed timer capture must not leave future edits unscheduled.
+                if cmd == 91 { pending = false }
+                continue
+            }
             modified = false
         }
         if cmd == 91 || cmd == 0 {
             let ok = persist(s, path)
             if cmd == 0 && (ok || message(1, "Quit without a session backup? Unsaved notes could be lost.") == 6) { break }
-            pending = false
+            pending = !ok
+            if pending { Desktop.schedule() }
             continue
         }
+        if !pending { Desktop.schedule() }
         pending = true
         if cmd >= 1000 {
             let index = (cmd - 1000).to_u64()
@@ -77,7 +89,7 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
             for j in 0..s.tabs.len() {
                 if s.tabs[j].dirty {
                     activate(mut s, j)
-                    if !save(mut s, j, false) { break }
+                    if s.active != j || !save(mut s, j, false) { break }
                     label(s)
                 }
             }
@@ -86,6 +98,10 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
             if s.tabs[i].dirty {
                 let answer = message(2, "Save changes before closing this tab?")
                 if answer != 7 && (answer != 6 || !save(mut s, i, false)) { continue }
+            }
+            if s.tabs.len() > 1 {
+                let neighbor = if i + 1 < s.tabs.len() { i + 1 } else { i - 1 }
+                if !prepare_tab(s, neighbor) { continue }
             }
             Desktop.remove(i)
             s.close(mut history)

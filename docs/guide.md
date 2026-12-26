@@ -35,7 +35,7 @@ Click **Wrap**, the encoding, the line ending or the zoom in the status bar to c
 
 ## Draft recovery
 
-The app keeps a separate plain-text session at `%LOCALAPPDATA%\NotepadBlood\session.json`. Every three seconds when changes are pending, and again on exit, it saves tab state and unsaved text. Protect this file as you would your notes. Clean tabs reopen from disk. The last 20 closed documents are recoverable until exit, without the native undo stack.
+The app keeps a separate plain-text session at `%LOCALAPPDATA%\NotepadBlood\session.json`. Every three seconds when changes are pending, and again on exit, it saves tab state and unsaved text. Protect this file as you would your notes. Clean tabs reopen from disk. Reopen Closed Tab keeps up to 20 documents and 16 MiB of text until exit. The most recently closed tab is kept even if it alone exceeds the size limit. Reopening starts with a fresh undo stack.
 
 If a file changes on disk, saving asks before overwriting it. Choose **No**, then **Save As** to keep both versions.
 

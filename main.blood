@@ -7,6 +7,10 @@ extern service Desktop {
     fn start(hidden: i32) -> i32 = "np_start"
     fn finish() = "np_finish"
     fn next() -> i32 = "np_next"
+    fn schedule() = "np_schedule"
+    fn reserve() -> i32 = "np_reserve"
+    fn ready(index: u64) -> i32 = "np_ready"
+    fn load(index: u64, text: [u16]) -> i32 = "np_load"
     fn add(text: [u16]) -> i32 = "np_add"
     fn remove(index: u64) = "np_remove"
     fn select(index: u64) = "np_select"
@@ -38,16 +42,18 @@ fn fetch(mode: i32) -> str needs { Desktop } fails { std.Malformed } {
 
 fn capture(mut s: Session) -> bool needs { Desktop } {
     let result = try fetch(0)
-    if result is .Ok(text) {
-        s.tabs[s.active].text = text.clone()
+    if move result is .Ok(text) {
+        s.tabs[s.active].text = move text
         return true
     }
     warn("Cannot read the editor contents safely. Your file has not been saved.")
     false
 }
 
-fn label(s: Session) needs { Desktop } {
-    let doc = s.tabs[s.active]
+fn label(s: Session) needs { Desktop } { label_tab(s, s.active) }
+
+fn label_tab(s: Session, i: u64) needs { Desktop } {
+    let doc = s.tabs[i]
     let name = if doc.path.is_empty() { "Untitled" } else { std.path.file_name_in(.Windows, doc.path) ?? doc.path.clone() }
     let title = if doc.dirty { "*$name" } else { name.clone() }
     let info = doc.encoding.clone()
@@ -55,7 +61,7 @@ fn label(s: Session) needs { Desktop } {
     info.push(doc.eol)
     let zoom = s.zoom
     info.push("\t$zoom%")
-    Desktop.label(s.active, wide(title), wide(info))
+    Desktop.label(i, wide(title), wide(info))
 }
 
 fn appearance(s: Session) needs { Desktop } {
@@ -64,7 +70,17 @@ fn appearance(s: Session) needs { Desktop } {
     Desktop.style(s.theme, s.zoom, flags)
 }
 
+fn prepare_tab(s: Session, i: u64) -> bool needs { Desktop } {
+    if Desktop.ready(i) != 0 || Desktop.load(i, wide(s.tabs[i].text)) != 0 { return true }
+    warn("Cannot load this tab. Its contents are still in the session.")
+    false
+}
+
 fn activate(mut s: Session, i: u64) needs { Desktop } {
+    if !prepare_tab(s, i) {
+        Desktop.select(s.active)
+        return
+    }
     s.active = i
     Desktop.select(i)
     label(s)
@@ -94,8 +110,8 @@ fn open_path(mut s: Session, file: str) needs { Desktop, std.sys.Fs, Legacy } {
         return
     }
     let loaded: Option<Document> = try read_file(path)
-    if loaded is .Some(doc) {
-        let _ = append_tab(mut s, doc.clone())
+    if move loaded is .Some(doc) {
+        let _ = append_tab(mut s, move doc)
     } else {
         warn("Cannot open $path\n\nCheck access and file type. Binary files and malformed Unicode are unsupported.")
     }
@@ -148,8 +164,8 @@ pub fn main() {
             return
         }
         let saved: Option<Session> = try restore(path)
-        if saved is .Some(state) {
-            let s = state.clone()
+        if move saved is .Some(state) {
+            let s = move state
             recover_windows(mut s, dir)
             run(mut s, path, std.os.args())
         } else {

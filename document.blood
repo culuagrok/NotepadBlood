@@ -56,7 +56,7 @@ fn decode_as(path: str, raw: [u8], hint: str) -> Document needs { Legacy } fails
             text = std.text.from_utf8_slice(raw[3..raw.len()])?
         } else {
             let utf: Option<str> = try std.text.from_utf8_slice(raw)
-            if utf is .Some(valid) { text = valid.clone() }
+            if move utf is .Some(valid) { text = move valid }
             else {
                 enc = "Windows-1252"
                 text = legacy_text(1252, raw)?
@@ -64,8 +64,9 @@ fn decode_as(path: str, raw: [u8], hint: str) -> Document needs { Legacy } fails
         }
     }
     if text.contains("\x00") { fail std.Malformed { at: 0 } }
-    let clean = normalize(text)
-    Document { path: path.clone(), text: clean, eol: ending(text),
+    let eol = ending(text)
+    let clean = if text.contains("\r") { normalize(text) } else { move text }
+    Document { path: path.clone(), text: clean, eol: eol,
                fingerprint: std.hash.xxh64(raw, 0), encoding: enc }
 }
 

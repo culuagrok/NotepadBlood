@@ -75,3 +75,24 @@ test "streaming large tabs keeps text across chunk boundaries and style changes"
         assert fetch(0)? == "prefix\n$line"
     }
 }
+
+test "restored tabs defer native loading and preserve drafts" {
+    provide { Desktop } {
+        assert Desktop.start(1) == 1
+        defer Desktop.finish()
+        let s = Session {}
+        assert append_tab(mut s, Document { text: "active" })
+        s.tabs.push(Document { text: "draft 📝", dirty: true })
+        assert Desktop.reserve() == 1
+        label_tab(s, 1)
+        assert Desktop.ready(1) == 0
+        assert fetch(0)? == "active"
+        activate(mut s, 1)
+        assert fetch(0)? == "draft 📝"
+        Desktop.insert(wide("new "))
+        assert Desktop.next() == 90
+        activate(mut s, 0)
+        activate(mut s, 1)
+        assert fetch(0)? == "new draft 📝"
+    }
+}

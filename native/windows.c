@@ -247,6 +247,7 @@ void np_style(uint64_t t, uint64_t z, uint64_t options) {
     zoom = z >= 50 && z <= 300 ? (int)z : 100;
     flags = (int)options;
     for (int i=0; i<count; i++) {
+        if (!edits[i]) continue;
         if (restyle) apply_style(edits[i],0);
         else SendMessageW(edits[i],EM_SETZOOM,zoom,100);
     }
@@ -420,14 +421,32 @@ static int load_text(HWND edit, const WCHAR *text, size_t units) {
     if (!units) return 1;
     TextSource source = {text, units};
     EDITSTREAM stream = {.dwCookie=(DWORD_PTR)&source, .pfnCallback=read_text};
+    // Suppress font-run detection only for large ASCII inputs. Other
+    // scripts and emoji need RichEdit's fallback fonts even on first paint.
+    int ascii = units >= 65536;
+    for (size_t i=0; ascii && i<units; ++i) if (text[i]>127) ascii=0;
+    LRESULT lang = ascii ? SendMessageW(edit,EM_GETLANGOPTIONS,0,0) : 0;
+    if (ascii) SendMessageW(edit,EM_SETLANGOPTIONS,0,lang & ~IMF_AUTOFONT);
     SendMessageW(edit, EM_STREAMIN, SF_TEXT|SF_UNICODE, (LPARAM)&stream);
+    if (ascii) SendMessageW(edit,EM_SETLANGOPTIONS,0,lang);
     return !stream.dwError && !source.left && text_length(edit) == (LRESULT)units;
 }
-int np_add(const WCHAR *text, size_t len) {
-    if (count >= 64000 || !len || len > INT_MAX) return 0;
-    HWND *grown = realloc(edits,(count+1)*sizeof *edits);
+// Restored background tabs have a label but no RichEdit until selected.
+int np_reserve(void) {
+    if (count>=64000) return 0;
+    HWND *grown=realloc(edits,(count+1)*sizeof *edits);
     if (!grown) return 0;
-    edits = grown;
+    edits=grown;
+    TCITEMW ti={.mask=TCIF_TEXT,.pszText=L"Untitled"};
+    if (TabCtrl_InsertItem(tabs,count,&ti)<0) return 0;
+    edits[count++]=NULL;
+    return 1;
+}
+int np_ready(uint64_t index) {
+    return index<(uint64_t)count && edits[index]!=NULL;
+}
+int np_load(uint64_t index,const WCHAR *text,size_t len) {
+    if (index>=(uint64_t)count || edits[index] || !len || len>INT_MAX) return 0;
     HWND h = CreateWindowExW(WS_EX_ACCEPTFILES,MSFTEDIT_CLASS,L"",
         WS_CHILD|WS_VSCROLL|WS_HSCROLL|ES_MULTILINE|ES_AUTOVSCROLL|ES_AUTOHSCROLL|ES_NOHIDESEL|ES_WANTRETURN,
         0,0,0,0,frame,NULL,instance,NULL);
@@ -442,16 +461,17 @@ int np_add(const WCHAR *text, size_t len) {
     SendMessageW(h,EM_EMPTYUNDOBUFFER,0,0);
     SendMessageW(h,EM_SETEVENTMASK,0,ENM_CHANGE|ENM_SELCHANGE);
     SetWindowSubclass(h,child_proc,1,0);
-    TCITEMW ti = { .mask=TCIF_TEXT, .pszText=L"Untitled" };
-    if (TabCtrl_InsertItem(tabs,count,&ti)<0) {
-        DestroyWindow(h);
-        return 0;
-    }
-    edits[count++] = h;
+    edits[index]=h;
     return 1;
 }
+int np_add(const WCHAR *text,size_t len) {
+    if (!np_reserve()) return 0;
+    if (np_load(count-1,text,len)) return 1;
+    TabCtrl_DeleteItem(tabs,--count);
+    return 0;
+}
 void np_select(uint64_t index) {
-    if (index >= (uint64_t)count) return;
+    if (!np_ready(index)) return;
     if (editor && editor != edits[index]) ShowWindow(editor,SW_HIDE);
     if (editor != edits[index]) multi_clear();
     editor = edits[index];
@@ -471,7 +491,7 @@ void np_select(uint64_t index) {
 void np_remove(uint64_t index) {
     if (index >= (uint64_t)count) return;
     if (editor == edits[index]) { multi_clear(); editor = NULL; }
-    DestroyWindow(edits[index]);
+    if (edits[index]) DestroyWindow(edits[index]);
     TabCtrl_DeleteItem(tabs,(int)index);
     count--;
     memmove(edits+index,edits+index+1,(count-index)*sizeof *edits);
@@ -480,7 +500,7 @@ void np_label(uint64_t index, const WCHAR *caption, size_t len, const WCHAR *inf
     if (index >= (uint64_t)count || !len || !n) return;
     TCITEMW ti = { .mask=TCIF_TEXT, .pszText=(WCHAR*)caption };
     TabCtrl_SetItem(tabs,(int)index,&ti);
-    if (edits[index] != editor) return;
+    if (!editor || edits[index] != editor) return;
     WCHAR title[512];
     _snwprintf_s(title,ARRAYSIZE(title),_TRUNCATE,L"%ls  -  Notepad Blood",caption);
     SetWindowTextW(frame,title);
@@ -598,7 +618,7 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     case WM_TIMER:
-        if (wp==1 && pending<0) pending=91;
+        if (wp==1 && pending<0) { KillTimer(hwnd,1); pending=91; }
         return 0;
     case WM_DROPFILES:
         if (drop) DragFinish(drop);
@@ -613,6 +633,10 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_ERASEBKGND: return 1;
     }
     return DefWindowProcW(hwnd,msg,wp,lp);
+}
+
+void np_schedule(void) {
+    if (!hidden && !SetTimer(frame,1,3000,NULL)) pending=91;
 }
 
 int np_next(void) {
@@ -738,7 +762,6 @@ int np_start(int hide) {
         OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,CLEARTYPE_QUALITY,DEFAULT_PITCH,L"Segoe UI");
     SendMessageW(tabs,WM_SETFONT,(WPARAM)ui_font,FALSE);
     layout();
-    if (!hidden && !SetTimer(frame,1,3000,NULL)) goto fail;
     return 1;
 fail:
     if (!hidden) MessageBoxW(NULL,L"Could not initialize the Windows editor.",L"Notepad Blood",MB_ICONERROR);
