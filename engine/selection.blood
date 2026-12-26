@@ -209,6 +209,32 @@ pub fn SelectionSet.validate_for(s: SelectionSet, b: Buffer) fails { BufferError
     }
 }
 
+// An edit can join two formerly separate graphemes. Place a caret after
+// the joined cluster and expand nonempty ranges to include whole clusters.
+fn align_endpoint(b: Buffer, pos: u64, right: bool) -> u64 {
+    if pos == 0u64 || pos == b.byte_len() { return pos }
+    let start = prev_grapheme_offset(b, pos) ?? pos
+    let end = next_grapheme_offset(b, start) ?? pos
+    if end == pos { return pos }
+    if right { end } else { start }
+}
+
+fn SelectionSet.align_after_edit(mut s: SelectionSet, b: Buffer) {
+    let changed = false
+    for i in 0u64..s.ranges.len() {
+        let sel = s.ranges[i]
+        let head = align_endpoint(b, sel.head, !sel.is_reversed())
+        let anchor = if sel.is_empty() { head } else { align_endpoint(b, sel.anchor, sel.is_reversed()) }
+        if head != sel.head || anchor != sel.anchor {
+            s.ranges[i] = Selection.new(anchor, head)
+            changed = true
+        }
+    }
+    if changed && s.ranges.len() > 1u64 {
+        s = SelectionSet.from_vec(s.ranges.clone(), s.primary)
+    }
+}
+
 /// Move all selections in `s` by `motion`, optionally extending each selection from its anchor.
 /// Overlapping selections after movement are automatically merged.
 pub fn SelectionSet.move_all(s: SelectionSet, b: Buffer, motion: CursorMotion, extend: bool) -> SelectionSet fails { BufferError } {

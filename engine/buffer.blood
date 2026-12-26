@@ -746,8 +746,14 @@ pub fn Buffer.is_char_boundary(b: Buffer, offset: u64) -> bool {
     (try b.validate_char_boundary(offset)).is_ok()
 }
 
-/// Read the raw UTF-8 byte at `offset`.
-pub fn Buffer.byte_at(b: Buffer, offset: u64) -> u8 fails { BufferError } {
+// Borrow the containing piece so a cursor can inspect many bytes per tree lookup.
+@derive(Copy)
+struct PieceView {
+    start: u64
+    bytes: [u8]
+}
+
+fn Buffer.piece_at(b: Buffer, offset: u64) -> PieceView fails { BufferError } {
     let total = b.byte_len()
     if offset >= total {
         fail BufferError.OutOfBounds { offset: offset, len: total }
@@ -763,13 +769,22 @@ pub fn Buffer.byte_at(b: Buffer, offset: u64) -> u8 fails { BufferError } {
         } else if rem < l_bytes + b.nodes[i].piece.len {
             let p = b.nodes[i].piece
             let raw: [u8] = b.chunks[p.chunk_id.to_u64()].data
-            return raw[p.start + (rem - l_bytes)]
+            return PieceView {
+                start: offset - (rem - l_bytes),
+                bytes: raw[p.start..(p.start + p.len)],
+            }
         } else {
             rem -= l_bytes + b.nodes[i].piece.len
             cur = b.nodes[i].right
         }
     }
     fail BufferError.TreeCorrupted { code: 1u64 }
+}
+
+/// Read the raw UTF-8 byte at `offset`.
+pub fn Buffer.byte_at(b: Buffer, offset: u64) -> u8 fails { BufferError } {
+    let piece = b.piece_at(offset)?
+    piece.bytes[offset - piece.start]
 }
 
 /// Read the half-open UTF-8 byte range `[start, end)`.

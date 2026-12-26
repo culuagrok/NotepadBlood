@@ -202,3 +202,25 @@ pub fn bench_utf16_column_one_ascii_1mib(mut b: std.perf.Bencher) -> u64 {
 pub fn bench_utf16_column_one_ascii_100mib(mut b: std.perf.Bencher) -> u64 {
     measure_column_one(mut b, 100u64 * 1048576u64)
 }
+
+fn measure_grapheme_column(mut b: std.perf.Bencher, count: u64) -> u64 {
+    let buf = Buffer.from_str(std.text.repeat("界", count))
+    let acc = 0u64
+    while b.step() {
+        let col = grapheme_col_at(buf, buf.byte_len()) ?? 0u64
+        acc = acc.wrapping_add(col)
+    }
+    acc
+}
+
+pub fn bench_grapheme_col_cjk_1024(mut b: std.perf.Bencher) -> u64 {
+    measure_grapheme_column(mut b, 1024u64)
+}
+
+pub fn bench_grapheme_col_cjk_2048(mut b: std.perf.Bencher) -> u64 {
+    measure_grapheme_column(mut b, 2048u64)
+}
+
+pub fn bench_grapheme_col_cjk_4096(mut b: std.perf.Bencher) -> u64 {
+    measure_grapheme_column(mut b, 4096u64)
+}

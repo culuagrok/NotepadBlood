@@ -31,75 +31,64 @@ fn floor_boundary_in_buffer(b: Buffer, offset: u64) -> u64 {
     pos
 }
 
-/// Find a safe window start `<= offset` within `[line_start, offset]` for UAX #29
-/// context (including Regional Indicator pairs and ASCII bases before combining marks).
-fn grapheme_window_start(b: Buffer, line_start: u64, offset: u64, min_back: u64) -> u64 fails { BufferError } {
-    let target = if offset - line_start > min_back { offset - min_back } else { line_start }
-    let pos = floor_boundary_in_buffer(b, target)
-    if pos < line_start { pos = line_start }
-    // Walk back across any non-ASCII run so Regional Indicator parity and combining
-    // sequences are never split by the left window boundary.
-    while pos > line_start {
-        let prev_b = b.byte_at(pos - 1u64)?
-        if prev_b < 128u8 {
-            // Include at least one ASCII base byte before a non-ASCII run so
-            // combining marks attached to ASCII (e.g. `e` + U+0301) stay together.
-            pos -= 1u64
-            break
-        }
-        pos -= 1u64
-        while pos > line_start && !b.is_char_boundary(pos) {
-            pos -= 1u64
-        }
+// A piece ending at the tentative break may have a continuation in the next
+// piece. Grow the window only for that cluster, starting at its known boundary.
+fn next_across_pieces(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    let available = b.byte_len() - offset
+    let span = std.num.min(128u64, available)
+    loop {
+        let end = floor_boundary_in_buffer(b, offset + span)
+        let win = b.slice(offset, end)?
+        let next = std.text.next_grapheme_bytes(win, 0u64)
+        if next < win.len() || span == available { return offset + next }
+        span += std.num.min(span, available - span)
     }
-    pos
 }
 
-/// Byte offset of the end of the extended grapheme cluster (UAX #29) starting at `offset`.
-/// Returns `offset` when already at EOF. Never materializes an entire large line.
+/// End of the extended grapheme cluster starting at a cursor boundary.
 pub fn next_grapheme_offset(b: Buffer, offset: u64) -> u64 fails { BufferError } {
     let total = b.byte_len()
-    if offset > total {
-        fail BufferError.OutOfBounds { offset: offset, len: total }
-    }
-    if !b.is_char_boundary(offset) {
+    if offset == total { return total }
+    let piece = b.piece_at(offset)?
+    let at = offset - piece.start
+    if !is_utf8_boundary_bytes(piece.bytes, at) {
         fail BufferError.NotCharBoundary { offset: offset }
     }
-    if offset == total { return total }
-
-    // Fast path for plain ASCII not followed by a non-ASCII combining mark.
-    let b0 = b.byte_at(offset)?
-    if b0 < 128u8 {
-        if offset + 1u64 == total || b0 < 32u8 || b0 == 127u8 {
-            return offset + 1u64
-        }
-        let b1 = b.byte_at(offset + 1u64)?
-        if b1 < 128u8 {
-            return offset + 1u64
-        }
+    let next = std.text.next_grapheme_bytes(piece.bytes, at)
+    if next < piece.bytes.len() || piece.start + next == total {
+        return piece.start + next
     }
-
-    let lc = b.byte_to_line_col(ByteOffset.new(offset))?
-    let line_start = offset - lc.col_bytes
-    let line_end = b.line_end_byte(lc.line)?.value
-    let win_start = grapheme_window_start(b, line_start, offset, 32u64)?
-    let fwd = 128u64
-    loop {
-        let win_end = if fwd >= line_end - offset { line_end } else { floor_boundary_in_buffer(b, offset + fwd) }
-        if win_end <= offset { win_end = line_end }
-        let win = b.slice(win_start, win_end)?
-        let rel = offset - win_start
-        let next_rel = std.text.next_grapheme_bytes(win, rel)
-        if next_rel < win.len() || win_end == line_end {
-            return win_start + next_rel
-        }
-        fwd = fwd * 2u64
+    let first = piece.bytes[at]
+    if first < 32u8 || first == 127u8 ||
+       (first < 128u8 && next == at + 1u64 && b.byte_at(offset + 1u64)? < 128u8) {
+        return offset + 1u64
     }
+    next_across_pieces(b, offset)?
 }
 
-/// Byte offset of the start of the extended grapheme cluster (UAX #29) ending at `offset`.
-/// Returns `0` when already at byte 0. Never materializes an entire large line.
+// Regional indicators U+1F1E6..U+1F1FF encode as F0 9F 87 A6..BF.
+fn is_regional_indicator(raw: [u8], at: u64) -> bool {
+    raw.len() - at >= 4u64 && raw[at] == 0xF0u8 && raw[at + 1u64] == 0x9Fu8 &&
+        raw[at + 2u64] == 0x87u8 && raw[at + 3u64] >= 0xA6u8
+}
+
+// The first cluster may have started in the preceding piece, and a leading
+// joiner or Indic linker can also affect the next break. Flag pairing needs
+// the parity of the entire run, even when it spans several pieces.
+fn has_grapheme_context(raw: [u8], prev: u64) -> bool {
+    if prev == 0u64 { return false }
+    if raw[0u64] < 128u8 { return true }
+    if is_regional_indicator(raw, prev) {
+        let i = 0u64
+        while i < prev && is_regional_indicator(raw, i) { i += 4u64 }
+        if i == prev { return false }
+    }
+    std.text.prev_grapheme_bytes(raw, prev) > 0u64
+}
+
+/// Start of the extended grapheme cluster ending at a cursor boundary.
 pub fn prev_grapheme_offset(b: Buffer, offset: u64) -> u64 fails { BufferError } {
+    if offset == 0u64 { return 0u64 }
     let total = b.byte_len()
     if offset > total {
         fail BufferError.OutOfBounds { offset: offset, len: total }
@@ -107,32 +96,24 @@ pub fn prev_grapheme_offset(b: Buffer, offset: u64) -> u64 fails { BufferError }
     if !b.is_char_boundary(offset) {
         fail BufferError.NotCharBoundary { offset: offset }
     }
-    if offset == 0u64 { return 0u64 }
-
-    // Fast path for plain ASCII not preceded by a non-ASCII scalar.
-    let b0 = b.byte_at(offset - 1u64)?
-    if b0 < 128u8 {
-        if offset == 1u64 || b0 < 32u8 || b0 == 127u8 {
-            return offset - 1u64
-        }
-        let b_prev = b.byte_at(offset - 2u64)?
-        if b_prev < 128u8 {
-            return offset - 1u64
-        }
+    let piece = b.piece_at(offset - 1u64)?
+    let prefix = piece.bytes[0u64..(offset - piece.start)]
+    let last = prefix[prefix.len() - 1u64]
+    if last < 32u8 || last == 127u8 ||
+       (last < 128u8 && offset > 1u64 && b.byte_at(offset - 2u64)? < 128u8) {
+        return offset - 1u64
     }
-
-    // `b0 == '\n'` was already handled by `b0 < 32u8`, so `offset` is strictly after `line_start`.
-    let lc = b.byte_to_line_col(ByteOffset.new(offset))?
-    let line_start = offset - lc.col_bytes
-    let back = 128u64
+    let prev = std.text.prev_grapheme_bytes(prefix, prefix.len())
+    if piece.start == 0u64 || has_grapheme_context(prefix, prev) {
+        return piece.start + prev
+    }
+    let span = std.num.min(128u64, offset)
     loop {
-        let win_start = grapheme_window_start(b, line_start, offset, back)?
-        let win = b.slice(win_start, offset)?
-        let prev_rel = std.text.prev_grapheme_bytes(win, win.len())
-        if prev_rel > 0u64 || win_start == line_start {
-            return win_start + prev_rel
-        }
-        back = back * 2u64
+        let start = floor_boundary_in_buffer(b, offset - span)
+        let win = b.slice(start, offset)?
+        let p = std.text.prev_grapheme_bytes(win, win.len())
+        if start == 0u64 || has_grapheme_context(win, p) { return start + p }
+        span += std.num.min(span, offset - span)
     }
 }
 

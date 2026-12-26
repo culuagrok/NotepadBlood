@@ -110,6 +110,66 @@ test "ASCII grapheme step on a 1 MiB line allocates zero bytes" {
     assert std.perf.buffer_copies() - c0 == 0u64
 }
 
+test "long Unicode column and reverse lookups borrow contiguous text" {
+    let n = 4096u64
+    let b = Buffer.from_str(std.text.repeat("界", n))
+    let begin = std.perf.heap_bytes()
+    assert grapheme_col_at(b, b.byte_len())? == n
+    assert offset_at_grapheme_col(b, 0u64, n - 1u64)? == b.byte_len() - 3u64
+    assert prev_grapheme_offset(b, b.byte_len())? == b.byte_len() - 3u64
+    assert std.perf.heap_bytes() == begin
+}
+
+test "grapheme steps agree with contiguous text at every piece seam" {
+    let flags = std.text.repeat("🇻🇳", 24u64)
+    let marks = std.text.repeat("\u{0301}", 90u64)
+    let text = "界a$marks👨‍👩‍👧‍👦$flags🇦क्‍ष끝"
+    let raw: [u8] = text
+    for split in 1u64..text.len() {
+        if !text.is_char_boundary(split) { continue }
+        let b = Buffer.from_str(text[0u64..split].clone())
+        b.insert(split, text[split..text.len()])?
+        let pos = 0u64
+        while pos < text.len() {
+            let end = std.text.next_grapheme_bytes(raw, pos)
+            assert next_grapheme_offset(b, pos)? == end
+            assert prev_grapheme_offset(b, end)? == pos
+            pos = end
+        }
+    }
+}
+
+test "backspace across a newline keeps a newly joined grapheme whole" {
+    let ed = Editor.from_str("a\n\u{0301}")
+    ed.set_caret(2u64)?
+    ed.backspace()?
+    assert ed.text() == "a\u{0301}"
+    assert ed.primary_selection() == Selection.caret(3u64)
+    assert ed.undo()?
+    assert ed.primary_selection() == Selection.caret(2u64)
+    assert ed.redo()?
+    assert ed.primary_selection() == Selection.caret(3u64)
+    ed.backspace()?
+    assert ed.text() == ""
+}
+
+test "multi-cursor joins place both carets after whole emoji across undo and redo" {
+    let ed = Editor.from_str("👨👩 👩👧")
+    ed.set_caret(4u64)?
+    ed.add_caret(13u64)?
+    let before = ed.selections().to_owned()
+    ed.insert_text("\u{200D}")?
+    let after = ed.selections().to_owned()
+    assert after.selections()[0u64] == Selection.caret(11u64)
+    assert after.primary() == Selection.caret(23u64)
+    assert ed.undo()?
+    assert ed.selections() == before
+    assert ed.redo()?
+    assert ed.selections() == after
+    ed.backspace()?
+    assert ed.text() == " "
+}
+
 test "word movement, smart home, vertical goal column, and u64.MAX page motion" {
     let ed = Editor.from_str("    foo_bar + 42\nhi\nHội An 📝 end")
     // Smart Home toggles between first non-whitespace (4) and column 0.
@@ -208,7 +268,7 @@ test "transactions merge overlapping ranges, order coincident inserts, and rejec
     assert ed.text() == "01XY56789"
     assert ed.revision() == bad_rev
 
-    // Invalid explicit selection_after rolls back buffer atomically.
+    // Reject invalid explicit selections before any observable mutation.
     let bad_sel_tx = Transaction {
         base_revision: .None,
         edits: [EditSpec.insert(0u64, "ROLLBACK")],
@@ -217,7 +277,48 @@ test "transactions merge overlapping ranges, order coincident inserts, and rejec
     }
     assert (try ed.apply_transaction(move bad_sel_tx)).is_err()
     assert ed.text() == "01XY56789"
+    assert ed.revision() == bad_rev
     ed.validate()?
+}
+
+test "post-edit endpoints are checked in inserted and shifted original text" {
+    let ed = Editor.from_str("a界b")
+    let rev = ed.revision()
+    for pos in [1u64, 5u64, std.u64.MAX, 7u64] {
+        let tx = Transaction {
+            base_revision: .Some(rev),
+            edits: [EditSpec.replace(0u64, 1u64, "📝"), EditSpec.delete(4u64, 5u64)],
+            selection_after: .Some(SelectionSet.caret(pos)),
+            group: .Isolated,
+        }
+        if pos == 7u64 {
+            ed.apply_transaction(move tx)?
+            assert ed.text() == "📝界"
+            assert ed.primary_selection() == Selection.caret(7u64)
+        } else {
+            assert (try ed.apply_transaction(move tx)).is_err()
+            assert ed.revision() == rev
+            assert ed.text() == "a界b"
+            assert !ed.can_undo()
+            assert !ed.is_dirty()
+        }
+    }
+}
+
+test "identical replacements consume selections without dirtying the document" {
+    let ed = Editor.from_str("a")
+    ed.select_all()
+    ed.insert_text("a")?
+    assert ed.primary_selection() == Selection.caret(1u64)
+    assert !ed.can_undo()
+    assert !ed.is_dirty()
+    ed.insert_text("b")?
+    assert ed.text() == "ab"
+    ed.set_selections(SelectionSet.from_vec([Selection.new(1u64, 0u64), Selection.new(1u64, 2u64)], 1u64))?
+    ed.insert_texts(["a", "b"])?
+    assert ed.selections().selections()[0u64] == Selection.caret(1u64)
+    assert ed.primary_selection() == Selection.caret(2u64)
+    assert ed.undo_count() == 1u64
 }
 
 test "multi-cursor edit and distributed paste undo and redo text and selections together" {
@@ -278,7 +379,6 @@ test "undo coalescing groups sequential typing and tracks dirty save point" {
     // Mark saved here, make another edit, undo back to save point -> clean again!
     ed.mark_saved()
     assert !ed.is_dirty()
-    ed.break_undo_group()
     ed.insert_text("?")?
     assert ed.text() == "hi!? world"
     assert ed.is_dirty()
