@@ -23,10 +23,12 @@ The source is the sibling `mygo-notepad` checkout. Keep its files and its sessio
 - [x] Render supported Mermaid diagrams and LaTeX formulas offline in split preview.
 - [x] Tracker actions, dates, calendar, opt-in reminders and peak-hours display.
 - [x] UTF-7 and ISO-2022-JP save, reload and session import.
+- [x] Docked Find and Replace panel with live counts and highlights, themed window chrome, menus and dialogs, a System theme and a command palette with recent commands.
 - [x] Portable Windows ZIP and optional checks for signed builds in a local folder.
 
 ## Remaining differences from NotepadGo
 
+- [ ] Line numbers, current-line highlight, outline sidebar and colored sticky notes with icons.
 - [ ] Cross-window search and Quick Open including recent and nearby files.
 - [ ] In-editor Markdown presentation, draggable tracker cards, inline row management and reminder snooze.
 - [ ] Per-note backgrounds, SVG background input, drag placement, paper ruling styles and bundled handwriting fonts.

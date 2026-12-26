@@ -53,6 +53,7 @@ void np_preview(int enabled, const WCHAR *text, size_t length, const uint64_t *s
             WS_CHILD | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
             0, 0, 0, 0, frame, NULL, instance, NULL);
         if (!preview) return;
+        look_control(preview);
         SendMessageW(preview, EM_EXLIMITTEXT, 0, INT_MAX - 1);
         SendMessageW(preview, EM_SETUNDOLIMIT, 0, 0);
         SendMessageW(preview, EM_SETMARGINS, EC_LEFTMARGIN | EC_RIGHTMARGIN,

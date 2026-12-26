@@ -27,7 +27,9 @@ static HMODULE rich;
 static HANDLE session_lock;
 static HFONT ui_font;
 static int hidden, pending, changed, suppress_change, dpi;
-static int zoom = 100, flags, theme;
+static int zoom = 100, flags, theme, theme_choice;
+static int tab_hot = -1, tab_hot_close, add_hot;
+static HWND last_focus;
 static wchar_t chosen[32768], details[128];
 static HDROP drop;
 static UINT drop_index;
@@ -35,21 +37,6 @@ static const WCHAR frame_class[] = L"NotepadBlood.Frame";
 
 #include "workspace.h"
 #include "search.h"
-
-typedef struct { COLORREF page, ink, strip, accent; } Colors;
-#define HEX(c) RGB((0x##c >> 16), (0x##c >> 8), 0x##c)
-static const Colors palettes[] = {
-    { HEX(ffffff), HEX(1b2839), HEX(edf1f7), HEX(226ad4) },
-    { HEX(202124), HEX(e6e9ed), HEX(303236), HEX(80b4ff) },
-    { HEX(fff4d6), HEX(493821), HEX(efdfbc), HEX(99541f) },
-    { HEX(eafff4), HEX(153b31), HEX(d3f3e3), HEX(007954) },
-    { HEX(353535), HEX(f4f4f4), HEX(262626), HEX(80d0da) },
-    { HEX(101a32), HEX(dfeaff), HEX(202d49), HEX(89afff) },
-    { HEX(312521), HEX(f7dfc5), HEX(483731), HEX(ffbf87) },
-    { HEX(fffae8), HEX(353582), HEX(f3eaca), HEX(984060) }
-};
-static Colors colors(void) { return palettes[(flags & 4) ? 7 : theme]; }
-static int px(int n) { return MulDiv(n, dpi, 96); }
 
 static HMENU submenu(HMENU parent, const WCHAR *label) {
     HMENU menu = CreatePopupMenu();
@@ -114,6 +101,7 @@ static HMENU build_menu(void) {
     item(m,107,L"Markdown &outline...\tCtrl+Shift+O");
     m = submenu(bar,L"&View");
     HMENU t = submenu(m,L"T&heme");
+    item(t,36,L"System");
     const WCHAR *names[] = { L"Light", L"Dark", L"Paper", L"Mint", L"Gray", L"Midnight", L"Coffee" };
     for (int i=0; i<7; i++) item(t,20+i,names[i]);
     item(m,132,L"Background image...");
@@ -170,26 +158,55 @@ static void fill(HDC dc, RECT r, COLORREF color) {
     SetDCBrushColor(dc, color);
     FillRect(dc, &r, GetStockObject(DC_BRUSH));
 }
+static RECT tab_close(RECT r) {
+    int middle = (r.top+r.bottom)/2;
+    return (RECT){r.right-px(30),middle-px(10),r.right-px(10),middle+px(10)};
+}
 static void draw_tab(HDC dc, int index, RECT r) {
-    WCHAR title[512] = L"";
+    WCHAR title[512] = L"", *name = title;
     TCITEMW ti = { .mask=TCIF_TEXT, .pszText=title, .cchTextMax=ARRAYSIZE(title) };
     TabCtrl_GetItem(tabs,index,&ti);
     Colors c = colors();
-    int active = index == TabCtrl_GetCurSel(tabs);
-    fill(dc,r,active ? c.page : c.strip);
+    int active = index == TabCtrl_GetCurSel(tabs), hot = index == tab_hot;
+    COLORREF back = active ? c.page : hot ? mix(c.ink,c.strip,7) : c.strip;
+    fill(dc,r,back);
     SetBkMode(dc,TRANSPARENT);
-    SetTextColor(dc,c.ink);
     if (active) {
         RECT line = r;
         line.bottom = r.top + px(3);
         fill(dc,line,c.accent);
-        RECT close = r;
-        close.left = r.right - px(30);
-        DrawTextW(dc,L"\x00d7",1,&close,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
-        r.right = close.left;
+    } else if (!hot) {
+        RECT line = {r.right-1,r.top+px(11),r.right,r.bottom-px(11)};
+        fill(dc,line,mix(c.ink,c.strip,16));
     }
+    int unsaved = *name == '*';
+    if (unsaved) name++;
+    RECT close = tab_close(r);
+    if (hot && tab_hot_close) look_box(dc,close,mix(c.ink,back,18),mix(c.ink,back,18));
+    SetTextColor(dc,active || hot ? c.ink : mix(c.ink,c.strip,62));
+    if (unsaved && !hot) {
+        // A dot marks unsaved changes until the pointer asks for the button.
+        int x = (close.left+close.right)/2, y = (close.top+close.bottom)/2, size = px(4);
+        SelectObject(dc,GetStockObject(DC_BRUSH));
+        SelectObject(dc,GetStockObject(NULL_PEN));
+        SetDCBrushColor(dc,active ? c.accent : mix(c.accent,c.strip,75));
+        Ellipse(dc,x-size,y-size,x+size+1,y+size+1);
+    } else DrawTextW(dc,L"\x00d7",1,&close,DT_CENTER|DT_VCENTER|DT_SINGLELINE);
+    r.right = close.left - px(4);
     r.left += px(12);
-    DrawTextW(dc,title,-1,&r,DT_NOPREFIX|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+    SetTextColor(dc,active ? c.ink : mix(c.ink,c.strip,75));
+    DrawTextW(dc,name,-1,&r,DT_NOPREFIX|DT_VCENTER|DT_SINGLELINE|DT_END_ELLIPSIS);
+}
+static RECT add_button(void) {
+    RECT r;
+    GetClientRect(frame,&r);
+    return (RECT){r.right-px(36),px(5),r.right-px(6),px(33)};
+}
+static void hover_tab(int index, int close) {
+    if (index == tab_hot && close == tab_hot_close) return;
+    tab_hot = index;
+    tab_hot_close = close;
+    InvalidateRect(tabs,NULL,FALSE);
 }
 static void refresh_status(void) {
     RECT r;
@@ -236,6 +253,17 @@ static void paint_frame(void) {
     RECT r;
     GetClientRect(frame,&r);
     fill(dc,r,c.strip);
+    if (!(flags&8)) {
+        RECT add = add_button();
+        if (add_hot) look_box(dc,add,mix(c.ink,c.strip,14),mix(c.ink,c.strip,14));
+        HPEN pen = CreatePen(PS_SOLID,max(1,px(1)),mix(c.ink,c.strip,80));
+        HGDIOBJ old = SelectObject(dc,pen);
+        int x = (add.left+add.right)/2, y = (add.top+add.bottom)/2, n = px(5);
+        MoveToEx(dc,x-n,y,NULL); LineTo(dc,x+n+1,y);
+        MoveToEx(dc,x,y-n,NULL); LineTo(dc,x,y+n+1);
+        SelectObject(dc,old);
+        DeleteObject(pen);
+    }
     r.top = r.bottom - px(28);
     r.left += px(14);
     r.right -= px(14);
@@ -269,12 +297,14 @@ static void layout(void) {
     GetClientRect(frame,&r);
     int sticky = flags&8, split = preview && !sticky;
     int h = px(sticky ? 32 : 38);
-    int height = max(0,r.bottom-h-(sticky ? 0 : px(28)));
+    int bar = find_height(r.right);
+    int height = max(0,r.bottom-h-bar-(sticky ? 0 : px(28)));
     int width = split ? r.right/2 : r.right;
     ShowWindow(tabs,sticky ? SW_HIDE : SW_SHOWNA);
     if (!sticky) {
-        MoveWindow(tabs,0,0,r.right,h,TRUE);
-        TabCtrl_SetItemSize(tabs,max(px(100),min(px(198),r.right/max(1,count)-4)),h-px(4));
+        int room = max(0,r.right-px(42));
+        MoveWindow(tabs,0,0,room,h,TRUE);
+        TabCtrl_SetItemSize(tabs,max(px(110),min(px(198),room/max(1,count)-4)),h-px(4));
     }
     if (editor) MoveWindow(editor,0,h,width,height,TRUE);
     if (preview) {
@@ -282,6 +312,7 @@ static void layout(void) {
         ShowWindow(preview,split ? SW_SHOWNA : SW_HIDE);
         web_bounds(split ? preview : NULL);
     }
+    if (bar) MoveWindow(search_window,0,h+height,r.right,bar,TRUE);
     CheckMenuItem(menu_bar,35,preview ? MF_CHECKED : MF_UNCHECKED);
     InvalidateRect(frame,NULL,FALSE);
 }
@@ -312,6 +343,7 @@ static void change_window_mode(int sticky) {
     if (editor && !hidden) SetFocus(editor);
 }
 static void apply_style(HWND edit, int change_font) {
+    look_control(edit);
     Colors c = prefs_colors(colors());
     CHARFORMAT2W f = { .cbSize=sizeof f, .dwMask=CFM_COLOR|CFM_FACE|CFM_SIZE,
                        .crTextColor=c.ink, .yHeight=(flags&4 ? 340 : prefs.points*20) };
@@ -330,10 +362,12 @@ static void apply_style(HWND edit, int change_font) {
     suppress_change--;
 }
 void np_style(uint64_t t, uint64_t z, uint64_t options) {
-    int restyle = theme != t || ((flags ^ options) & 5);
+    int next = t < 7 ? (int)t : t == 7 && look_system_dark();
+    int restyle = theme != next || ((flags ^ options) & 5);
     int change_font = (flags ^ options)&4;
     int toggle_note = (flags ^ options)&8;
-    theme = t < 7 ? (int)t : 0;
+    theme = next;
+    theme_choice = (int)min(t,7);
     zoom = z >= 50 && z <= 300 ? (int)z : 100;
     flags = (int)options;
     if (toggle_note) change_window_mode(flags&8);
@@ -343,7 +377,15 @@ void np_style(uint64_t t, uint64_t z, uint64_t options) {
     }
     SetWindowPos(frame,flags&2 ? HWND_TOPMOST : HWND_NOTOPMOST,0,0,0,0,SWP_NOMOVE|SWP_NOSIZE|SWP_NOACTIVATE);
     HMENU m = menu_bar;
-    CheckMenuRadioItem(GetSubMenu(GetSubMenu(m,3),0),20,26,20+theme,MF_BYCOMMAND);
+    int chosen_theme = theme_choice == 7 ? 36 : 20+theme;
+    for (int id=20; id<=26; id++) CheckMenuItem(m,id,MF_UNCHECKED);
+    CheckMenuItem(m,36,MF_UNCHECKED);
+    CheckMenuRadioItem(m,chosen_theme,chosen_theme,chosen_theme,MF_BYCOMMAND);
+    if (restyle) {
+        look_app(frame);
+        if (preview) look_control(preview);
+        if (search_window) RedrawWindow(search_window,NULL,NULL,RDW_INVALIDATE|RDW_ALLCHILDREN);
+    }
     CheckMenuItem(m,28,flags&1 ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(m,29,flags&2 ? MF_CHECKED : MF_UNCHECKED);
     CheckMenuItem(m,33,flags&4 ? MF_CHECKED : MF_UNCHECKED);
@@ -357,9 +399,12 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                                    UINT_PTR id, DWORD_PTR data) {
     if (hwnd != tabs && multi_message(hwnd,msg,wp,lp)) return 0;
     if (hwnd==editor && msg==WM_PAINT) {
+        // The overlays below assume every pixel is freshly drawn text.
+        if (find_active(hwnd)) InvalidateRect(hwnd,NULL,FALSE);
         LRESULT result=DefSubclassProc(hwnd,msg,wp,lp);
         syntax_paint(hwnd);
         background_paint(hwnd);
+        find_paint(hwnd,prefs_colors(colors()));
         multi_paint(hwnd);
         return result;
     }
@@ -389,10 +434,13 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
         // don't surround the selected tab in dark themes.
         if (msg == WM_PAINT || msg == WM_PRINTCLIENT) {
             PAINTSTRUCT ps;
-            HDC dc = msg == WM_PAINT ? BeginPaint(hwnd,&ps) : (HDC)wp;
-            int saved = SaveDC(dc);
+            HDC target = msg == WM_PAINT ? BeginPaint(hwnd,&ps) : (HDC)wp;
             RECT bounds, r;
             GetClientRect(hwnd,&bounds);
+            HDC dc = CreateCompatibleDC(target);
+            HBITMAP buffer = CreateCompatibleBitmap(target,max(1,bounds.right),max(1,bounds.bottom));
+            int saved = SaveDC(dc);
+            SelectObject(dc,buffer);
             fill(dc,bounds,colors().strip);
             SelectObject(dc,ui_font);
             for (int i=0; i<count; i++) {
@@ -402,15 +450,24 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                 r.bottom = bounds.bottom;
                 draw_tab(dc,i,r);
             }
+            BitBlt(target,0,0,bounds.right,bounds.bottom,dc,0,0,SRCCOPY);
             RestoreDC(dc,saved);
+            DeleteObject(buffer);
+            DeleteDC(dc);
             if (msg == WM_PAINT) EndPaint(hwnd,&ps);
             return 0;
         }
-        if (msg == WM_ERASEBKGND) {
+        if (msg == WM_ERASEBKGND) return 1;
+        if (msg == WM_MOUSELEAVE) hover_tab(-1,0);
+        if (msg == WM_MOUSEMOVE) {
+            TCHITTESTINFO hit = { .pt = { (short)LOWORD(lp),(short)HIWORD(lp) } };
+            int i = TabCtrl_HitTest(tabs,&hit);
             RECT r;
-            GetClientRect(tabs,&r);
-            fill((HDC)wp,r,colors().strip);
-            return 1;
+            if (tab_hot < 0) {
+                TRACKMOUSEEVENT track = {sizeof track,TME_LEAVE,tabs,0};
+                TrackMouseEvent(&track);
+            }
+            hover_tab(i,i >= 0 && TabCtrl_GetItemRect(tabs,i,&r) && hit.pt.x >= r.right-px(30));
         }
         if (msg == WM_LBUTTONDOWN || msg == WM_MBUTTONDOWN) {
             TCHITTESTINFO hit = { .pt = { (short)LOWORD(lp),(short)HIWORD(lp) } };
@@ -422,8 +479,9 @@ static LRESULT CALLBACK child_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp,
                     PostMessageW(frame,WM_COMMAND,6,0);
                     return 0;
                 }
-                if (i == TabCtrl_GetCurSel(tabs) && hit.pt.x >= r.right-px(30)) {
-                    pending = 6;
+                if (hit.pt.x >= r.right-px(30)) {
+                    if (i != TabCtrl_GetCurSel(tabs)) pending = 1000+i;
+                    PostMessageW(frame,WM_COMMAND,6,0);
                     return 0;
                 }
                 held=i;
@@ -514,8 +572,17 @@ void np_select(uint64_t index) {
     TabCtrl_SetCurSel(tabs,(int)index);
     layout();
     ShowWindow(editor,SW_SHOW);
-    if (!hidden) SetFocus(editor);
+    if (!hidden && !find_focus()) SetFocus(editor);
     InvalidateRect(tabs,NULL,FALSE);
+    if (search_window && find.edit != editor) {
+        // Matches, limits and notes all belonged to the previous tab.
+        search_limited = find.note = 0;
+        search_origin = NULL;
+        find.origin = 0;
+        InvalidateRect(search_window,NULL,FALSE);
+        InvalidateRect(find_item(FindScope),NULL,FALSE);
+        find_update();
+    }
 }
 void np_remove(uint64_t index) {
     if (index >= (uint64_t)count) return;
@@ -593,12 +660,28 @@ int np_choose(int save) {
     return save ? GetSaveFileNameW(&file) : GetOpenFileNameW(&file);
 }
 
+static void recent_save(void) {
+    WCHAR list[48];
+    swprintf(list,ARRAYSIZE(list),L"%d %d %d",search_recent[0],search_recent[1],search_recent[2]);
+    pref_write(L"Palette",L"Recent",list);
+    search_recent_changed = 0;
+}
+static void recent_load(void) {
+    WCHAR list[48];
+    if (!*pref_file || !GetPrivateProfileStringW(L"Palette",L"Recent",L"",list,ARRAYSIZE(list),pref_file)) return;
+    swscanf_s(list,L"%d %d %d",&search_recent[0],&search_recent[1],&search_recent[2]);
+}
+
 static void dispatch_command(int cmd) {
+    if (cmd==27) cmd = look_dark() ? 20 : 21;
     if (cmd==132) { background_dialog(); return; }
     if (cmd==18 || cmd==19) { update_command(cmd); return; }
     if (cmd==130 || cmd==131) { preferences_dialog(cmd); return; }
-    if (cmd >= 100 && cmd <= 116 && search_command(cmd)) return;
-    HWND target = preview && GetFocus()==preview ? preview : editor;
+    if (cmd >= 100 && cmd <= 116 && search_command(cmd)) {
+        if (search_recent_changed) recent_save();
+        return;
+    }
+    HWND target = find_focus() ? find_focus() : preview && GetFocus()==preview ? preview : editor;
     if (cmd >= 70 && cmd <= 75) {
         static const UINT msgs[] = { EM_UNDO,EM_REDO,WM_CUT,WM_COPY,WM_PASTE,WM_CLEAR };
         SendMessageW(target,msgs[cmd-70],0,0);
@@ -614,8 +697,39 @@ static void dispatch_command(int cmd) {
     } else pending = cmd == 10 ? 0 : cmd;
 }
 static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
-    if (search_message(msg,wp,lp)) return 0;
+    if (look_menu(hwnd,msg,lp)) return 0;
     switch (msg) {
+    case WM_NCPAINT: case WM_NCACTIVATE: {
+        LRESULT result = DefWindowProcW(hwnd,msg,wp,lp);
+        look_menu_edge(hwnd);
+        return result;
+    }
+    case WM_SETTINGCHANGE:
+        if (theme_choice==7 && lp && !wcscmp((const WCHAR*)lp,L"ImmersiveColorSet") && theme!=look_system_dark()) {
+            np_style(7,zoom,flags);
+            if (preview && pending<0) pending=92;
+        }
+        break;
+    case WM_SETCURSOR:
+        // A click on the disabled window behind a quick picker closes it.
+        if (search_palette && (short)LOWORD(lp)==HTERROR && HIWORD(lp)==WM_LBUTTONDOWN)
+            PostMessageW(search_palette,WM_CLOSE,0,0);
+        break;
+    case WM_ACTIVATE:
+        if (LOWORD(wp)==WA_INACTIVE) last_focus = find_focus();
+        break;
+    case WM_MOUSEMOVE: case WM_MOUSELEAVE: {
+        POINT p = {(short)LOWORD(lp),(short)HIWORD(lp)};
+        RECT r = add_button();
+        int hot = msg==WM_MOUSEMOVE && !(flags&8) && PtInRect(&r,p);
+        if (hot != add_hot) {
+            TRACKMOUSEEVENT track = {sizeof track,TME_LEAVE,hwnd,0};
+            if (hot) TrackMouseEvent(&track);
+            add_hot = hot;
+            InvalidateRect(hwnd,&r,FALSE);
+        }
+        return 0;
+    }
     case WM_CLOSE: pending=0; return 0;
     case WM_NCHITTEST:
         if (flags&8) {
@@ -634,6 +748,9 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (flags&8) {
             int cmd = note_action((POINT){(short)LOWORD(lp),(short)HIWORD(lp)});
             if (cmd) dispatch_command(cmd);
+        } else {
+            RECT r = add_button();
+            if (PtInRect(&r,(POINT){(short)LOWORD(lp),(short)HIWORD(lp)})) dispatch_command(1);
         }
         return 0;
     case WM_COMMAND:
@@ -651,7 +768,7 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         NMHDR *note = (NMHDR*)lp;
         if (note->hwndFrom == tabs && note->code == TCN_SELCHANGE)
             pending = 1000 + TabCtrl_GetCurSel(tabs);
-        if (note->hwndFrom == editor && note->code == EN_SELCHANGE) refresh_status();
+        if (note->hwndFrom == editor && note->code == EN_SELCHANGE) { refresh_status(); find_show(); }
         return 0;
     }
     case WM_APP+218: updates_ready(); return 0;
@@ -669,7 +786,9 @@ static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         drop_index=0;
         return 0;
     case WM_SIZE: if (tabs) layout(); return 0;
-    case WM_SETFOCUS: if (editor) SetFocus(editor); return 0;
+    case WM_SETFOCUS: if (last_focus && find_item(GetDlgCtrlID(last_focus))==last_focus) SetFocus(last_focus);
+        else if (editor) SetFocus(editor);
+        return 0;
     case WM_PAINT: paint_frame(); return 0;
     case WM_ERASEBKGND: return 1;
     }
@@ -706,6 +825,8 @@ int np_next(void) {
         if (GetMessageW(&msg,NULL,0,0)<=0) return 0;
         if (search_translate(&msg)) continue;
         int cmd = preferences_shortcut(&msg);
+        // The search fields handle their own clipboard and undo keys.
+        if (cmd>=70 && cmd<=76 && find_focus()) cmd = 0;
         if (cmd) SendMessageW(frame,WM_COMMAND,cmd,0);
         else {
             TranslateMessage(&msg);
@@ -716,6 +837,7 @@ int np_next(void) {
 
 void np_finish(void) {
     multi_clear();
+    if (search_window) DestroyWindow(search_window);
     web_finish();
     tracker_finish();
     background_finish();
@@ -736,6 +858,7 @@ void np_finish(void) {
     ui_font = NULL;
     if (rich) FreeLibrary(rich);
     rich = NULL;
+    look_finish();
     if (session_lock) CloseHandle(session_lock);
     session_lock = NULL;
 }
@@ -758,13 +881,15 @@ int np_start(int hide) {
         SetProcessDPIAware();
     }
     pending = -1;
-    changed = theme = flags = 0;
+    changed = theme = theme_choice = flags = 0;
     zoom = 100;
     HDC screen = GetDC(NULL);
     dpi = GetDeviceCaps(screen,LOGPIXELSX);
     ReleaseDC(NULL,screen);
     rich = LoadLibraryExW(L"msftedit.dll",NULL,LOAD_LIBRARY_SEARCH_SYSTEM32);
-    INITCOMMONCONTROLSEX controls = {sizeof controls,ICC_TAB_CLASSES};
+    INITCOMMONCONTROLSEX controls = {sizeof controls,ICC_TAB_CLASSES|ICC_BAR_CLASSES};
+    // Version 5 controls, without our manifest, do not know this class.
+    InitCommonControlsEx(&(INITCOMMONCONTROLSEX){sizeof controls,ICC_STANDARD_CLASSES});
     if (!rich || !InitCommonControlsEx(&controls)) goto fail;
     WNDCLASSW wc = { .lpfnWndProc=frame_proc, .hInstance=instance, .lpszClassName=frame_class,
         .hCursor=LoadCursorW(NULL,IDC_ARROW),
@@ -776,8 +901,10 @@ int np_start(int hide) {
         min(px(1040),GetSystemMetrics(SM_CXSCREEN)*9/10),min(px(740),GetSystemMetrics(SM_CYSCREEN)*9/10),
         NULL,NULL,instance,NULL);
     if (!frame) goto fail;
+    look_start();
     menu_bar = build_menu();
     preferences_init();
+    recent_load();
     background_init();
     SetMenu(frame,menu_bar);
     tabs = CreateWindowExW(0,WC_TABCONTROLW,L"",WS_CHILD|WS_VISIBLE|WS_CLIPCHILDREN|TCS_FOCUSNEVER|TCS_FIXEDWIDTH|

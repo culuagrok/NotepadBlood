@@ -4,7 +4,8 @@ namespace notepad
 struct Session {
     tabs: Vec<Document> = []
     active: u64 = 0
-    theme: u64 = 0
+    // 0 to 6 name a theme, 7 follows Windows.
+    theme: u64 = 7
     zoom: u64 = 100
     wrap: bool = true
     pinned: bool = false
@@ -45,7 +46,7 @@ fn restore(path: str) -> Session needs { std.sys.Fs, Legacy } fails { std.sys.Io
     let s = std.json.decode<Session>(std.sys.Fs.read_text(path)?)?
     if s.active >= s.tabs.len() { s.active = 0 }
     s.zoom = std.num.clamp(s.zoom, 50, 300)
-    if s.theme > 6 { s.theme = 0 }
+    if s.theme > 7 { s.theme = 7 }
     let i = 0u64
     loop {
         if i >= s.tabs.len() { break }

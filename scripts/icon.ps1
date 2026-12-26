@@ -51,6 +51,10 @@ try {
         }
     }
     Add-IconResource 14 1 $group.BaseStream.ToArray()
+    # Version 6 common controls, needed for themed dialogs and tooltips.
+    # Use the linker's language so this replaces its manifest instead of joining it.
+    $manifest = [IO.File]::ReadAllBytes("$PSScriptRoot\..\assets\app.manifest")
+    if (![NotepadResources]::UpdateResource($handle, 24, 1, 1033, $manifest, $manifest.Length)) { throw [ComponentModel.Win32Exception]::new() }
     Add-IconResource 10 201 ([IO.File]::ReadAllBytes("$PSScriptRoot\..\assets\render\mathjax\mathjax.global.js"))
     Add-IconResource 10 202 ([IO.File]::ReadAllBytes("$PSScriptRoot\..\assets\render\pele\pele.global.js"))
     Add-IconResource 10 203 ([IO.File]::ReadAllBytes("$PSScriptRoot\..\assets\render\preview.js"))

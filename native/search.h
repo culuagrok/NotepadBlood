@@ -5,6 +5,8 @@
 #include <richedit.h>
 #include <wchar.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include "look.h"
 
 // RichEdit character positions are UTF-16 offsets with one CR per hard break.
 // Do not use WM_GETTEXT (CRLF) or display line numbers (word wrapping).
@@ -30,9 +32,8 @@ static void search_select(HWND edit, CHARRANGE range) {
     SendMessageW(edit, EM_SCROLLCARET, 0, 0);
 }
 
-static FINDREPLACEW search_state;
 static HWND search_window;
-static UINT search_notify;
+static void layout(void);
 static WCHAR search_query[1024], search_replacement[1024];
 static DWORD search_options = FR_DOWN;
 
@@ -44,51 +45,23 @@ static int search_regex, search_limited, search_replacing;
 static HWND search_origin;
 static CHARRANGE search_scope;
 static void search_pattern(int down, int op);
-static void search_changed(HWND edit) {
-    if (!search_replacing && edit==search_origin) search_origin=NULL;
-}
+static void search_next(int down, int replace);
+static void search_replace_all(void);
 static CHARRANGE search_last = {-1,-1};
 static HWND search_last_edit;
 
-static UINT_PTR CALLBACK search_hook(HWND dlg, UINT msg, WPARAM wp, LPARAM lp) {
-    (void)lp;
-    if (msg == WM_INITDIALOG) {
-        RECT win, client;
-        GetWindowRect(dlg,&win);
-        GetClientRect(dlg,&client);
-        int h = GetSystemMetrics(SM_CYMENU)+6;
-        SetWindowPos(dlg,NULL,0,0,win.right-win.left,win.bottom-win.top+2*h,SWP_NOZORDER|SWP_NOMOVE);
-        HWND check = CreateWindowExW(0,L"BUTTON",L"Regular e&xpression  ($1 or \\1 for groups)",
-            WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,10,client.bottom-3,client.right-12,h,
-            dlg,(HMENU)900,GetModuleHandleW(NULL),NULL);
-        SendMessageW(check,WM_SETFONT,SendMessageW(dlg,WM_GETFONT,0,0),TRUE);
-        CheckDlgButton(dlg,900,search_regex ? BST_CHECKED : BST_UNCHECKED);
-        HWND scope = CreateWindowExW(0,L"BUTTON",L"In &selection",
-            WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_AUTOCHECKBOX,10,client.bottom+h,client.right/2-12,h,
-            dlg,(HMENU)901,GetModuleHandleW(NULL),NULL);
-        EnableWindow(scope,search_scope.cpMax>search_scope.cpMin);
-        HWND all = CreateWindowExW(0,L"BUTTON",L"Find all (Alt+Enter)",
-            WS_CHILD|WS_VISIBLE|WS_TABSTOP|BS_PUSHBUTTON,client.right/2,client.bottom+h,client.right/2-8,h-2,
-            dlg,(HMENU)902,GetModuleHandleW(NULL),NULL);
-        SendMessageW(scope,WM_SETFONT,SendMessageW(dlg,WM_GETFONT,0,0),TRUE);
-        SendMessageW(all,WM_SETFONT,SendMessageW(dlg,WM_GETFONT,0,0),TRUE);
+#include "find.h"
+
+// Typing over a limited search invalidates its range, so drop the limit.
+static void search_changed(HWND edit) {
+    if (!search_replacing && edit==search_origin) {
+        search_origin=NULL;
+        if (search_limited) {
+            search_limited=0;
+            if (search_window) InvalidateRect(find_item(FindScope),NULL,FALSE);
+        }
     }
-    if (msg == WM_COMMAND && LOWORD(wp)==901) {
-        search_limited = IsDlgButtonChecked(dlg,901)==BST_CHECKED;
-        search_last_edit = NULL;
-    }
-    if (msg == WM_COMMAND && LOWORD(wp)==902 && editor) {
-        GetDlgItemTextW(dlg,edt1,search_query,ARRAYSIZE(search_query));
-        search_options = FR_DOWN | (IsDlgButtonChecked(dlg,chx1)==BST_CHECKED ? FR_WHOLEWORD : 0)
-                                 | (IsDlgButtonChecked(dlg,chx2)==BST_CHECKED ? FR_MATCHCASE : 0);
-        if (*search_query) search_pattern(1,3);
-        return TRUE;
-    }
-    if (msg == WM_COMMAND && LOWORD(wp)==900) {
-        search_regex = IsDlgButtonChecked(dlg,900)==BST_CHECKED;
-        search_last_edit = NULL;
-    }
-    return 0;
+    if (!search_replacing && edit==editor) find_changed();
 }
 
 static const WCHAR *pattern_error(Pattern *p) {
@@ -101,11 +74,7 @@ static const WCHAR *pattern_error(Pattern *p) {
 
 // op 0: navigate, 1: replace the selected match, 2: replace all, 3: select all matches.
 static void search_pattern(int down, int op) {
-    HWND owner = search_window ? search_window : frame;
-    if (search_limited && search_origin!=editor) {
-        MessageBoxW(owner,L"The original selection has changed. Select the text and reopen Find.",L"Search",MB_ICONWARNING);
-        return;
-    }
+    if (search_limited && search_origin!=editor) search_limited=0;
     Pattern pattern = {0};
     WCHAR *src = search_text(editor);
     EditBuffer out = {0};
@@ -175,43 +144,19 @@ static void search_pattern(int down, int op) {
     }
     if (op==2) {
         WCHAR info[64];
-        swprintf(info,ARRAYSIZE(info),L"Replacements made: %ld",n);
-        MessageBoxW(owner,info,L"Replace All",MB_ICONINFORMATION);
+        swprintf(info,ARRAYSIZE(info),L"%ld replaced",n);
+        find_tell(info,L"Replace All",MB_ICONINFORMATION);
     }
     goto done;
 error:
     if (op==3) multi_clear();
-    MessageBoxW(owner,pattern_error(&pattern),L"Regular expression",MB_ICONWARNING);
+    find_tell(pattern_error(&pattern),L"Regular expression",MB_ICONWARNING);
     n = 0;
 done:
     if (pattern.re) rx.close(pattern.re);
     free(src);
     free(out.text);
     if (op==1 && n) search_pattern(down,0);
-}
-
-static void search_open(int replace) {
-    if (search_window) SendMessageW(search_window, WM_CLOSE, 0, 0);
-    CHARRANGE r;
-    SendMessageW(editor, EM_EXGETSEL, 0, (LPARAM)&r);
-    if (r.cpMax > r.cpMin && r.cpMax-r.cpMin < (LONG)ARRAYSIZE(search_query)) {
-        WCHAR selected[ARRAYSIZE(search_query)];
-        GETTEXTEX request = {sizeof(selected), GT_SELECTION, 1200, NULL, NULL};
-        SendMessageW(editor, EM_GETTEXTEX, (WPARAM)&request, (LPARAM)selected);
-        if (!wcspbrk(selected, L"\r\n")) lstrcpyW(search_query, selected);
-    }
-    search_scope=r;
-    search_origin=editor;
-    search_limited=0;
-    search_notify = RegisterWindowMessageW(FINDMSGSTRINGW);
-    search_state = (FINDREPLACEW){
-        .lStructSize = sizeof(search_state), .hwndOwner = frame,
-        .Flags = FR_ENABLEHOOK | search_options | (replace ? FR_DOWN : 0), .lpfnHook = search_hook,
-        .lpstrFindWhat = search_query, .wFindWhatLen = ARRAYSIZE(search_query),
-        .lpstrReplaceWith = search_replacement, .wReplaceWithLen = ARRAYSIZE(search_replacement)
-    };
-    search_window = replace ? ReplaceTextW(&search_state) : FindTextW(&search_state);
-    if (!search_window) MessageBoxW(frame, L"Unable to open the search dialog.", L"Find", MB_ICONERROR);
 }
 
 static int search_range(LONG start, LONG end, int down, CHARRANGE *result) {
@@ -225,6 +170,7 @@ static int search_range(LONG start, LONG end, int down, CHARRANGE *result) {
 
 static void search_next(int down, int replace) {
     if (!*search_query) { search_open(0); return; }
+    if (!replace && find_go(down,0)) return;
     if (search_regex || search_limited) { search_pattern(down,replace ? 1 : 0); return; }
     CHARRANGE r, hit;
     SendMessageW(editor, EM_EXGETSEL, 0, (LPARAM)&r);
@@ -239,18 +185,8 @@ static void search_next(int down, int replace) {
     else MessageBeep(MB_ICONINFORMATION);
 }
 
-static int search_translate(MSG *msg) {
-    if (search_window && msg->message==WM_SYSKEYDOWN && msg->wParam==VK_RETURN &&
-        (search_window==msg->hwnd || IsChild(search_window,msg->hwnd))) {
-        SendMessageW(search_window,WM_COMMAND,902,0);
-        return 1;
-    }
-    return search_window && IsDialogMessageW(search_window, msg);
-}
-
 // Build one replacement so Ctrl+Z restores the entire document in one step.
 static void search_replace_all(void) {
-    HWND owner = search_window ? search_window : frame;
     WCHAR *src = search_text(editor), *out = NULL;
     CHARRANGE hit;
     int n = 0;
@@ -282,26 +218,12 @@ static void search_replace_all(void) {
     }
     free(src);
     WCHAR info[64];
-    swprintf(info, ARRAYSIZE(info), L"Replacements made: %d", n);
-    MessageBoxW(owner, info, L"Replace All", MB_ICONINFORMATION);
+    swprintf(info, ARRAYSIZE(info), L"%d replaced", n);
+    find_tell(info, L"Replace All", MB_ICONINFORMATION);
     return;
 failed:
     free(src);
-    MessageBoxW(owner, L"Insufficient space for replacements.", L"Replace All", MB_ICONERROR);
-}
-
-static int search_message(UINT msg, WPARAM wp, LPARAM lp) {
-    (void)wp;
-    if (!search_notify || msg != search_notify || lp != (LPARAM)&search_state) return 0;
-    DWORD flags = search_state.Flags;
-    search_options = flags & (FR_MATCHCASE | FR_WHOLEWORD | FR_DOWN);
-    if (flags & FR_DIALOGTERM) { search_window = search_origin = NULL; search_limited=0; }
-    else if (*search_query && editor) {
-        if ((flags & FR_REPLACEALL) && (search_regex || search_limited)) search_pattern(1,2);
-        else if (flags & FR_REPLACEALL) search_replace_all();
-        else if (flags & (FR_FINDNEXT | FR_REPLACE)) search_next(flags & FR_DOWN, flags & FR_REPLACE);
-    }
-    return 1;
+    find_tell(L"Insufficient space for replacements.", L"Replace All", MB_ICONERROR);
 }
 
 // Modal picker shared by Go to Line, Quick Open, commands, headings and matches.
@@ -322,9 +244,19 @@ typedef struct {
     SearchChoice choices[500], chosen;
 } SearchPicker;
 
+// Commands chosen last, most recent first. windows.c saves them.
+static int search_recent[3], search_recent_changed;
+static HWND search_palette;
+
 static void search_add(SearchPicker *p, WCHAR *title, int cmd, HWND edit, LONG begin, LONG end) {
     if (p->used >= (int)ARRAYSIZE(p->choices)) return;
-    if (p->mode != 108 && p->mode != 111 && *p->filter && FindStringOrdinal(FIND_FROMSTART, title, -1, p->filter, -1, TRUE) < 0) return;
+    if (p->mode != 108 && p->mode != 111 && *p->filter) {
+        // Palette entries hold tabs between the name, its keys and its menu.
+        WCHAR plain[768];
+        wcsncpy_s(plain,ARRAYSIZE(plain),title,_TRUNCATE);
+        for (WCHAR *s=plain; *s; s++) if (*s=='\t') *s=' ';
+        if (FindStringOrdinal(FIND_FROMSTART, plain, -1, p->filter, -1, TRUE) < 0) return;
+    }
     if (SendMessageW(p->list, LB_ADDSTRING, 0, (LPARAM)title) >= 0)
         p->choices[p->used++] = (SearchChoice){cmd,edit,{begin,end},NULL};
 }
@@ -478,17 +410,72 @@ static void search_arrived(void) {
         search_select(editor,search_destination);
 }
 
-static void search_menu(SearchPicker *p, HMENU menu) {
+// only: 0 lists everything except the recent commands, else just that one.
+static void search_menu(SearchPicker *p, HMENU menu, const WCHAR *group, int only) {
     for (int i = 0; i < GetMenuItemCount(menu); ++i) {
-        HMENU sub = GetSubMenu(menu, i);
-        if (sub) { search_menu(p, sub); continue; }
-        if (GetMenuState(menu, i, MF_BYPOSITION) & (MF_SEPARATOR | MF_DISABLED | MF_GRAYED)) continue;
-        WCHAR title[512];
-        if (!GetMenuStringW(menu, i, title, ARRAYSIZE(title), MF_BYPOSITION)) continue;
-        WCHAR *to = title;
-        for (WCHAR *s = title; *s; ++s) if (*s != '&') *to++ = *s == '\t' ? ' ' : *s;
+        WCHAR label[256], title[512], *to = label;
+        if (GetMenuState(menu, i, MF_BYPOSITION) & (MF_SEPARATOR | MF_DISABLED | MF_GRAYED) && !GetSubMenu(menu,i)) continue;
+        if (!GetMenuStringW(menu, i, label, ARRAYSIZE(label), MF_BYPOSITION)) continue;
+        for (WCHAR *s = label; *s; ++s) if (*s != '&') *to++ = *s;
         *to = 0;
-        search_add(p, title, GetMenuItemID(menu, i), NULL, 0, 0);
+        HMENU sub = GetSubMenu(menu, i);
+        if (sub) {
+            if (*group) swprintf(title,ARRAYSIZE(title),L"%ls \x203A %ls",group,label);
+            else wcscpy_s(title,ARRAYSIZE(title),label);
+            search_menu(p, sub, title, only);
+            continue;
+        }
+        int id = (int)GetMenuItemID(menu, i), recent = 0;
+        for (int j=0; j<ARRAYSIZE(search_recent); j++) recent |= search_recent[j] == id;
+        if (only ? id != only : recent && !*p->filter) continue;
+        WCHAR *keys = wcschr(label,'\t');
+        if (keys) *keys++ = 0;
+        swprintf(title,ARRAYSIZE(title),L"%ls\t%ls\t%ls%ls",label,keys ? keys : L"",only ? L"Recent \xB7 " : L"",group);
+        search_add(p, title, id, NULL, 0, 0);
+    }
+}
+
+static void search_remember(int id) {
+    int last = ARRAYSIZE(search_recent)-1, i = 0;
+    while (i < last && search_recent[i] != id) i++;
+    for (; i > 0; i--) search_recent[i] = search_recent[i-1];
+    search_recent[0] = id;
+    search_recent_changed = 1;
+}
+
+static void search_draw(SearchPicker *p, DRAWITEMSTRUCT *d) {
+    if (d->itemID == (UINT)-1) return;
+    WCHAR text[1024] = L"";
+    if (SendMessageW(p->list,LB_GETTEXTLEN,d->itemID,0) < (LRESULT)ARRAYSIZE(text))
+        SendMessageW(p->list,LB_GETTEXT,d->itemID,(LPARAM)text);
+    Colors c = colors();
+    int on = (d->itemState & ODS_SELECTED) && p->used;
+    COLORREF back = on ? c.accent : c.page, ink = !on ? c.ink : bright(back) ? HEX(10161f) : HEX(ffffff);
+    COLORREF soft = p->used ? mix(ink,back,on ? 78 : 60) : mix(c.ink,c.page,60);
+    look_fill(d->hDC,d->rcItem,back);
+    SetBkMode(d->hDC,TRANSPARENT);
+    RECT r = d->rcItem;
+    InflateRect(&r,-px(10),0);
+    UINT format = DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS;
+    WCHAR *keys = p->mode == 106 ? wcschr(text,'\t') : NULL, *group = NULL;
+    if (keys) {
+        *keys++ = 0;
+        group = wcschr(keys,'\t');
+        if (group) *group++ = 0;
+        RECT size = r;
+        SetTextColor(d->hDC,soft);
+        DrawTextW(d->hDC,keys,-1,&r,format|DT_RIGHT);
+        DrawTextW(d->hDC,keys,-1,&size,format|DT_CALCRECT);
+        r.right -= size.right-size.left+px(12);
+    }
+    SetTextColor(d->hDC,p->used ? ink : soft);
+    DrawTextW(d->hDC,text,-1,&r,format|DT_EXPANDTABS);
+    if (group) {
+        RECT size = r;
+        DrawTextW(d->hDC,text,-1,&size,format|DT_CALCRECT);
+        r.left += size.right-size.left+px(12);
+        SetTextColor(d->hDC,soft);
+        if (r.left < r.right) DrawTextW(d->hDC,group,-1,&r,format);
     }
 }
 
@@ -532,7 +519,11 @@ static void search_refresh(SearchPicker *p) {
     GetWindowTextW(p->input,p->filter,ARRAYSIZE(p->filter));
     SendMessageW(p->list,WM_SETREDRAW,FALSE,0);
     SendMessageW(p->list,LB_RESETCONTENT,0,0);
-    if (p->mode == 106) search_menu(p,menu_bar);
+    if (p->mode == 106) {
+        if (!*p->filter) for (int i=0; i<ARRAYSIZE(search_recent); i++)
+            if (search_recent[i]) search_menu(p,menu_bar,L"",search_recent[i]);
+        search_menu(p,menu_bar,L"",0);
+    }
     else if (p->mode == 107) search_lines(p,editor,0);
     else if ((p->mode==108 || p->mode==111) && *p->filter &&
         !pattern_open(&p->pattern,p->filter,IsDlgButtonChecked(dlg,23),
@@ -584,9 +575,15 @@ static HWND search_control(HWND dlg, WCHAR *cls, WCHAR *label, int id, DWORD sty
                            int x, int y, int width, int height) {
     RECT r = {x,y,x+width,y+height};
     MapDialogRect(dlg,&r);
+    if (!wcscmp(cls,L"EDIT")) {
+        // Single-line fields put text at the top, so fit the box to the font.
+        int spare = r.bottom-r.top-px(24);
+        if (spare > 0) { r.top += spare/2; r.bottom = r.top+px(24); }
+    }
     HWND control = CreateWindowExW(0,cls,label,WS_CHILD|WS_VISIBLE|WS_TABSTOP|style,
         r.left,r.top,r.right-r.left,r.bottom-r.top,dlg,(HMENU)(INT_PTR)id,GetModuleHandleW(NULL),NULL);
-    SendMessageW(control,WM_SETFONT,(WPARAM)GetStockObject(DEFAULT_GUI_FONT),FALSE);
+    SendMessageW(control,WM_SETFONT,(WPARAM)look_font(),FALSE);
+    if (!wcscmp(cls,L"EDIT")) SendMessageW(control,EM_SETMARGINS,EC_LEFTMARGIN|EC_RIGHTMARGIN,MAKELPARAM(px(6),px(6)));
     return control;
 }
 
@@ -597,7 +594,7 @@ static INT_PTR CALLBACK search_dialog(HWND dlg, UINT m, WPARAM w, LPARAM l) {
         SetWindowLongPtrW(dlg,DWLP_USER,l);
         const WCHAR *names[] = {L"Go to line",L"Quick Open - tabs",L"Command palette",L"Markdown outline",L"Search all tabs"};
         SetWindowTextW(dlg,p->mode==111?L"Search folder and subfolders":names[p->mode-104]);
-        int line = p->mode == 104;
+        int line = p->mode == 104, plain = p->mode >= 105 && p->mode <= 107;
         p->input = search_control(dlg,L"EDIT",L"",20,WS_BORDER|ES_AUTOHSCROLL|(line?ES_NUMBER:0),7,7,306,15);
         SendMessageW(p->input,EM_SETLIMITTEXT,ARRAYSIZE(p->filter)-1,0);
         int extra=0;
@@ -630,9 +627,27 @@ static INT_PTR CALLBACK search_dialog(HWND dlg, UINT m, WPARAM w, LPARAM l) {
             SendMessageW(p->input,EM_SETSEL,0,-1);
         }
         if (!line) {
-            p->list = search_control(dlg,L"LISTBOX",L"",21,WS_BORDER|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT,7,26+extra,306,134-extra);
+            p->list = search_control(dlg,L"LISTBOX",L"",21,(plain ? 0 : WS_BORDER)|WS_VSCROLL|LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|
+                LBS_OWNERDRAWFIXED|LBS_HASSTRINGS,7,26+extra,306,(plain ? 154 : 134)-extra);
+            SendMessageW(p->list,LB_SETITEMHEIGHT,0,px(26));
             SetWindowSubclass(p->input,search_keys,1,(DWORD_PTR)p);
             search_refresh(p);
+        }
+        if (plain) {
+            // Quick pickers float under the tabs: Enter chooses, Esc closes.
+            const WCHAR *hints[] = {L"Search open tabs",L"Search commands",L"Search headings"};
+            SendMessageW(p->input,EM_SETCUEBANNER,TRUE,(LPARAM)hints[p->mode-105]);
+            RECT box, around;
+            GetWindowRect(dlg,&box);
+            GetClientRect(frame,&around);
+            MapWindowPoints(frame,NULL,(POINT*)&around,2);
+            int width = box.right-box.left;
+            SetWindowPos(dlg,NULL,(around.left+around.right-width)/2,around.top+px(44),0,0,SWP_NOSIZE|SWP_NOZORDER);
+            DWORD round = 2;
+            if (look.attribute) look.attribute(dlg,33,&round,sizeof round);
+            search_palette = dlg;
+            SetFocus(p->input);
+            return FALSE;
         }
         search_control(dlg,L"BUTTON",line?L"Go":L"Open",IDOK,BS_DEFPUSHBUTTON,205,line?27:165,52,15);
         search_control(dlg,L"BUTTON",L"Cancel",IDCANCEL,0,261,line?27:165,52,15);
@@ -640,6 +655,8 @@ static INT_PTR CALLBACK search_dialog(HWND dlg, UINT m, WPARAM w, LPARAM l) {
         return FALSE;
     }
     if (!p) return FALSE;
+    if (m == WM_DRAWITEM && w == 21) { search_draw(p,(DRAWITEMSTRUCT*)l); return TRUE; }
+    if (m == WM_DESTROY) search_palette = NULL;
     if (m == WM_CLOSE || (m == WM_COMMAND && LOWORD(w) == IDCANCEL)) {
         EndDialog(dlg,IDCANCEL);
         return TRUE;
@@ -681,6 +698,7 @@ static INT_PTR CALLBACK search_dialog(HWND dlg, UINT m, WPARAM w, LPARAM l) {
         int i = (int)SendMessageW(p->list,LB_GETCURSEL,0,0);
         if (i < 0 || i >= p->used) { MessageBeep(0); return TRUE; }
         p->chosen = p->choices[i];
+        if (p->mode == 106) search_remember(p->chosen.command);
         if (p->mode==108 || p->mode==111) {
             wcscpy_s(search_query,ARRAYSIZE(search_query),p->filter);
             search_regex=IsDlgButtonChecked(dlg,23);
@@ -702,7 +720,7 @@ static int search_command(int cmd) {
     else {
         SearchPicker picker = {.mode=cmd};
         struct { DLGTEMPLATE dialog; WORD menu, cls, title; } layout = {
-            {WS_POPUP|WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER,0,0,0,0,320,cmd==104?49:187},0,0,0
+            {WS_POPUP|(cmd>=105 && cmd<=107 ? WS_BORDER : WS_CAPTION|WS_SYSMENU|DS_MODALFRAME|DS_CENTER),0,0,0,0,320,cmd==104?49:187},0,0,0
         };
         if (DialogBoxIndirectParamW(GetModuleHandleW(NULL),&layout.dialog,frame,search_dialog,(LPARAM)&picker) == IDOK) {
             SearchChoice choice = picker.chosen;

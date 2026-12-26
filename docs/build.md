@@ -38,6 +38,7 @@ Build and smoke output go in `logs\*.log`. The dated Markdown work log records d
 - `session.blood` and `import.blood` handle recovery and read-only import.
 - `document.blood`, `legacy.blood` and `merge.blood` handle file conversion, atomic saving and changes on disk.
 - `commands.blood` and `markdown.blood` implement text transformations, templates and preview parsing.
+- `native\look.h` holds the themes and colors every window, menu and dialog. `native\find.h` is the search panel.
 - `native\` contains the Win32 bridge, search and preview controls, and code-page conversion functions.
 - `windows.blood` and `trackers.blood` handle secondary sessions, table actions, reminders and calendar dates.
 - Tests live alongside the Blood implementation, in `integration.blood` and under `native/tests`.

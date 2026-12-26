@@ -129,6 +129,7 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
         else if cmd == 33 { s.paper = !s.paper }
         else if cmd == 34 { s.sticky = !s.sticky }
         else if cmd == 35 { s.preview = !s.preview }
+        else if cmd == 36 { s.theme = 7 }
         else if cmd >= 150 && cmd <= 152 { tracker_command(s, cmd) }
         else if cmd == 153 { Desktop.insert(wide(template(cmd))) }
         else if cmd >= 200 && cmd <= 219 {
@@ -163,7 +164,7 @@ fn run(mut s: Session, path: str, args: Vec<str>) needs { Desktop, std.sys.Fs, L
             }
             s.tabs[i].dirty = true
         }
-        if cmd >= 20 && cmd <= 34 { appearance(s) }
+        if cmd >= 20 && cmd <= 36 { appearance(s) }
         if s.preview || cmd == 35 { show_preview(s.tabs[s.active].text, s.preview && !s.sticky) }
         label(s)
     }

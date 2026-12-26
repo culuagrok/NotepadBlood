@@ -7,6 +7,8 @@ int main(void) {
     hidden=0;
     preferences_init();
     hidden=1;
+    CHECK(pref_command(KeyCtrl,'F')==100);
+    CHECK(pref_command(KeyCtrl,'H')==101);
     CHECK(pref_command(KeyCtrl|KeyAlt,'F')==110);
     CHECK(pref_command(KeyCtrl,'D')==109);
     CHECK(pref_command(KeyCtrl,VK_OEM_COMMA)==130);

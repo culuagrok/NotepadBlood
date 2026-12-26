@@ -44,7 +44,16 @@ When a file has changed on disk, saving offers a merge for review, overwrite or 
 
 ## Search and multiple cursors
 
-In Find or Replace, check **Regular expression** to use Windows ICU patterns. For example, find `ID-(\d+)` and replace with `item-$1`. Both `$1` and `\1` refer to the first capture. Select text before opening the dialog to enable **In selection**. Reopen the dialog if you change that selection's contents by hand. **Find all** (Alt+Enter) makes the matches editable together.
+Ctrl+F opens a panel at the bottom of the window, and Ctrl+H adds the Replace row. Matches are highlighted and counted as you type. Enter goes to the next match, Shift+Enter to the previous one and Esc closes the panel.
+
+- **.\*** (Alt+R) uses Windows ICU regular expressions. For example, find `ID-(\d+)` and replace with `item-$1`. Both `$1` and `\1` refer to the first capture.
+- **Aa** (Alt+C) matches case and **" "** (Alt+W) matches whole words.
+- **[ ]** limits the search to the selected text. Editing the text by hand turns the limit off.
+- **Find All** (Alt+Enter) makes the matches editable together.
+
+Counts stop at 100,000 matches and then show a plus sign.
+
+The command palette (Ctrl+Shift+P) lists your last three commands first.
 
 Alt+click adds or removes carets. Alt+Shift+drag makes a column. Type, delete, cut, copy or paste across the selections. A paste with one line per selection distributes the lines. Press Esc to return to one caret. Undo reverts a combined edit in one step.
 
@@ -57,6 +66,8 @@ Use **File → Move tab to sticky note** to keep just one draft on top while con
 Each additional window has a `window-<number>.json` checkpoint alongside the main session. Opening the main window restores these too. Close all tabs in an extra window and exit with only the empty placeholder to retire that window. A second launch with file arguments opens those files separately.
 
 ## Appearance and Markdown
+
+**View → Theme → System** follows the light or dark setting in Windows and is the default for new sessions. Menus, dialogs and scroll bars follow the theme. Title bar colors need Windows 11; Windows 10 shows a light or dark title bar. Windows' own file, font and color pickers keep their stock look.
 
 Open **File → Preferences** to set the font, size, page color and syntax highlighting. Highlighting follows the file extension. It reads the visible region with a short lookback, so long multiline constructs can lose context. Paper mode uses its own style. **File → Keyboard shortcuts** accepts a single chord per command. A blank entry removes the app binding. Built-in Windows text editing keys can still work. Settings are saved in `%LOCALAPPDATA%\NotepadBlood\preferences.ini` and other windows pick them up on their next launch.
 
