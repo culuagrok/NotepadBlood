@@ -484,6 +484,31 @@ test "minified single-line 1 MiB buffer handles edits and slices without full co
     b.validate()?
 }
 
+test "UTF-16 lookups bound ASCII runs before and after a surrogate pair" {
+    let text = "aa📝xyz"
+    let raw: [u8] = text
+    assert ascii_prefix_for_utf16(raw, 0u64, 1u64) == 1u64
+    assert ascii_prefix_for_utf16(raw, 0u64, 5u64) == 2u64
+    assert ascii_prefix_for_utf16(raw, 6u64, 0u64) == 0u64
+    assert ascii_prefix_for_utf16(raw, 6u64, 1u64) == 1u64
+    assert ascii_prefix_for_utf16(raw, 6u64, std.u64.MAX) == 3u64
+
+    let b = Buffer.from_str("aaxyz")
+    b.insert(2u64, "📝")?
+    for col in 0u64..8u64 {
+        let offset = Utf16Offset.new(col)
+        let pos = Utf16Pos.new(0u64, col)
+        if col == 3u64 {
+            assert (try utf16_to_utf8_byte(text, offset)).is_err()
+            assert (try b.utf16_pos_to_byte(pos)).is_err()
+        } else {
+            let expected = ByteOffset.new(if col < 3u64 { col } else { col + 2u64 })
+            assert utf16_to_utf8_byte(text, offset)? == expected
+            assert b.utf16_pos_to_byte(pos)? == expected
+        }
+    }
+}
+
 test "UTF-16 cursor round trip on a 1 MiB line allocates zero bytes" {
     let raw = std.text.repeat("{\"k\":\"v\",\"u\":\"HộiAn📝\"},", 40000u64) // ~1.04 MiB, single line
     let b = Buffer.from_str(move raw)

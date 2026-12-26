@@ -164,3 +164,22 @@ pub fn bench_utf16_roundtrip_1mib_line(mut b: std.perf.Bencher) -> u64 {
     }
     acc
 }
+
+// Keep the column fixed as the ASCII suffix grows to detect whole-line scans.
+fn measure_column_one(mut b: std.perf.Bencher, size: u64) -> u64 {
+    let buf = Buffer.from_str(std.text.repeat("x", size))
+    let acc = 0u64
+    while b.step() {
+        let offset = (try buf.utf16_pos_to_byte(Utf16Pos.new(0u64, 1u64))).ok() ?? ByteOffset.new(0u64)
+        acc = acc.wrapping_add(offset.value)
+    }
+    acc
+}
+
+pub fn bench_utf16_column_one_ascii_1mib(mut b: std.perf.Bencher) -> u64 {
+    measure_column_one(mut b, 1048576u64)
+}
+
+pub fn bench_utf16_column_one_ascii_100mib(mut b: std.perf.Bencher) -> u64 {
+    measure_column_one(mut b, 100u64 * 1048576u64)
+}

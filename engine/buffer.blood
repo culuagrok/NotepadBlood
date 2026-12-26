@@ -990,23 +990,15 @@ fn scan_utf16_bytes(seg: [u8], mut st: Utf16Scan) {
     let i = 0u64
     let len = seg.len()
     while i < len {
-        let na = std.bytes.find_non_ascii(seg, i, len)
-        let ascii_run = na - i
-        let rem = st.target - st.units
-        if ascii_run >= rem {
-            st.units += rem
-            st.bytes += rem
-            st.found = true
-            return
-        }
+        let ascii_run = ascii_prefix_for_utf16(seg, i, st.target - st.units)
         st.units += ascii_run
         st.bytes += ascii_run
-        i = na
-        if i >= len { break }
+        i += ascii_run
         if st.units == st.target {
             st.found = true
             return
         }
+        if i >= len { break }
         let b0 = seg[i]
         let step_bytes = if b0 < 224u8 { 2u64 } else if b0 < 240u8 { 3u64 } else { 4u64 }
         let step_units = if b0 >= 240u8 { 2u64 } else { 1u64 }

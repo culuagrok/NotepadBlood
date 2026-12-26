@@ -185,6 +185,13 @@ pub fn utf8_byte_to_utf16(text: str, byte_offset: u64) -> Utf16Offset fails { Bu
     Utf16Offset { value: utf16_len_bytes(raw[0u64..byte_offset]) }
 }
 
+// Each ASCII byte consumes one UTF-16 unit. Bound the scan before adding
+// to start so even a requested column of u64.MAX cannot overflow.
+fn ascii_prefix_for_utf16(raw: [u8], start: u64, remaining: u64) -> u64 {
+    let limit = if remaining < raw.len() - start { start + remaining } else { raw.len() }
+    std.bytes.find_non_ascii(raw, start, limit) - start
+}
+
 /// Convert a UTF-16 code-unit offset within `text` to a UTF-8 byte offset.
 /// Fails if `utf16_offset` exceeds the slice length or splits a surrogate pair.
 pub fn utf16_to_utf8_byte(text: str, utf16_offset: Utf16Offset) -> ByteOffset fails { BufferError } {
@@ -194,17 +201,13 @@ pub fn utf16_to_utf8_byte(text: str, utf16_offset: Utf16Offset) -> ByteOffset fa
     let i = 0u64
     let len = raw.len()
     while i < len {
-        let na = std.bytes.find_non_ascii(raw, i, len)
-        let ascii_run = na - i
-        if ascii_run >= target - units {
-            return ByteOffset { value: i + (target - units) }
-        }
+        let ascii_run = ascii_prefix_for_utf16(raw, i, target - units)
         units += ascii_run
-        i = na
-        if i >= len { break }
+        i += ascii_run
         if units == target {
             return ByteOffset { value: i }
         }
+        if i >= len { break }
         let b = raw[i]
         let step_bytes = if b < 224u8 { 2u64 } else if b < 240u8 { 3u64 } else { 4u64 }
         let step_units = if b >= 240u8 { 2u64 } else { 1u64 }
