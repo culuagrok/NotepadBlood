@@ -458,6 +458,14 @@ fn engine_refresh(mut es: EngineSession, reveal: bool) needs { native.ViewportHo
     }
 }
 
+/// Invalidate the text ranges a screen reader holds for the shown document, even across two Untitled tabs.
+fn engine_drop_accessible_ranges() needs { native.ViewportHost } {
+    let h = native.ViewportHost.active_handle()
+    if h != 0u64 && native.ViewportHost.uia_active(h) != 0 {
+        native.ViewportHost.set_accessible(h, [], [], 0u32, 0u32, 1)
+    }
+}
+
 fn engine_activate(mut es: EngineSession, i: u64) needs { native.Desktop, native.ViewportHost } {
     if es.active != i && es.active < es.tabs.len() {
         let old = es.active
@@ -469,13 +477,8 @@ fn engine_activate(mut es: EngineSession, i: u64) needs { native.Desktop, native
         es.tabs[old].completion = .None
         es.tabs[old].completion_sel = 0u64
         let h = native.ViewportHost.active_handle()
-        if h != 0u64 {
-            native.ViewportHost.set_completions(h, [], 0)
-            if native.ViewportHost.uia_active(h) != 0 {
-                // Invalidate any UIA range held for the previous tab, even across two Untitled tabs.
-                native.ViewportHost.set_accessible(h, [], [], 0u32, 0u32, 1)
-            }
-        }
+        if h != 0u64 { native.ViewportHost.set_completions(h, [], 0) }
+        engine_drop_accessible_ranges()
     }
     es.active = i
     native.Desktop.select(i)
@@ -942,7 +945,11 @@ fn engine_command(mut es: EngineSession, cmd: i32) -> bool needs { native.Deskto
     else if cmd == 102 || cmd == 103 {
         if es.search_query.is_empty() {
             let sel_txt = (try es.tabs[i].ed.selected_text()).ok() ?? ""
-            if !sel_txt.is_empty() { es.search_query = sel_txt }
+            if !sel_txt.is_empty() {
+                // Selected text is searched as it is, even when the last search used a regex.
+                es.search_query = sel_txt
+                es.search_opts = engine.SearchOptions { use_regex: false, ..es.search_opts }
+            }
         }
         if !es.search_query.is_empty() {
             if cmd == 102 {
@@ -1172,6 +1179,7 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
             }
             native.Desktop.remove(i)
             engine_close_active(mut es, mut history)
+            engine_drop_accessible_ranges()
             if es.tabs.is_empty() && !engine_append_tab(mut es, Document {}) { return }
             let next = es.active
             engine_activate(mut es, next)

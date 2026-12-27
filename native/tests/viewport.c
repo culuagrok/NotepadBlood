@@ -16,6 +16,8 @@
 
 #include "../viewport.h"
 
+extern float np_vp_take_wheel_ffi(uint64_t handle);
+
 typedef struct PixelStats {
     int non_bg;
     int target_colored;
@@ -347,6 +349,25 @@ static void verify_font_fallback_and_hwnd(void) {
     np_vp_get_scroll(vp, &sy, &sx);
     assert(sy > 0.0f);
 
+    // Touchpads send steps smaller than one pixel. They add up instead of being rounded away.
+    for (int hosted = 0; hosted < 2; ++hosted) {
+        np_vp_set_scroll(vp, 0.0f, 0.0f);
+        np_vp_set_hosted(vp, hosted);
+        float moved = 0.0f;
+        for (int i = 0; i < 40; ++i) {
+            SendMessageW(child, WM_MOUSEWHEEL, MAKEWPARAM(0, -1), 0);
+            if (!hosted) continue;
+            float step = np_vp_take_wheel_ffi((uint64_t)(uintptr_t)vp);
+            assert(step == floorf(step)); // whole pixels at 96 DPI
+            moved += step;
+        }
+        np_vp_set_hosted(vp, 0);
+        if (!hosted) np_vp_get_scroll(vp, &moved, &sx);
+        NpViewportMetrics wheel;
+        np_vp_metrics(vp, &wheel);
+        assert(fabsf(moved - wheel.line_height_dip) < 1.5f); // 40 of 120 units is one of three lines
+    }
+
     // Verify WM_PRINTCLIENT renders to an offscreen DC cleanly.
     HDC screen = GetDC(NULL);
     HDC mem = CreateCompatibleDC(screen);
@@ -596,6 +617,28 @@ static void verify_indent_guides_folds_and_completion_popup(void) {
     np_vp_destroy(vp);
 }
 
+static void verify_tabs_match_four_spaces(void) {
+    const wchar_t *fonts[] = { L"Consolas", L"Segoe UI" };
+    for (int f = 0; f < 2; ++f) {
+        NpViewport *vp = np_vp_create(1);
+        assert(vp != NULL);
+        np_vp_set_style(vp, fonts[f], 12.0f, 100, 96, 0, 0);
+        np_vp_set_viewport_size(vp, 600, 200);
+        NpLineInput lines[2] = {
+            { 0, L"\t\tx", 3, NULL, 0, NULL, 0, -1 },
+            { 1, L"        x", 9, NULL, 0, NULL, 0, -1 },
+        };
+        assert(np_vp_set_lines(vp, 1, lines, 2));
+        for (uint32_t level = 1; level <= 2; ++level) {
+            NpCaretRect tab, spaces;
+            assert(np_vp_caret_rect(vp, 0, level, &tab) && tab.valid);
+            assert(np_vp_caret_rect(vp, 1, level * 4, &spaces) && spaces.valid);
+            assert(fabsf(tab.x_dip - spaces.x_dip) < 0.1f);
+        }
+        np_vp_destroy(vp);
+    }
+}
+
 int main(void) {
     verify_evicted_layout_reapplies_colors();
     verify_themes_colors_and_dpi();
@@ -606,6 +649,7 @@ int main(void) {
     verify_mixed_script_zoom_levels();
     verify_incremental_matches_full_redraw();
     verify_indent_guides_folds_and_completion_popup();
+    verify_tabs_match_four_spaces();
     puts("DirectWrite/Direct2D viewport glyphs, colors, themes, DPI, wrap, zoom, scroll and hit testing passed");
     return 0;
 }

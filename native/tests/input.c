@@ -230,6 +230,15 @@ static void verify_uia_screen_reader_access(NpViewport *vp, HWND hwnd) {
     assert(SUCCEEDED(sel_range->lpVtbl->GetBoundingRectangles(sel_range, &rects)) && rects);
     SafeArrayDestroy(rects);
 
+    // A copy reads the same text while the document is current.
+    ITextRangeProvider *copy = NULL;
+    BSTR copy_txt = NULL;
+    assert(SUCCEEDED(sel_range->lpVtbl->Clone(sel_range, &copy)) && copy);
+    assert(SUCCEEDED(copy->lpVtbl->GetText(copy, -1, &copy_txt)));
+    assert(SysStringLen(copy_txt) == 10); // the whole first line
+    SysFreeString(copy_txt);
+    copy->lpVtbl->Release(copy);
+
     // A previously acquired range must not retain text after switching to a
     // document whose full UIA snapshot is unavailable or switching to another tab.
     np_vp_set_accessible_state(vp, L"Large.txt", L"bounded window text", 19, 0, 7, 1);
@@ -238,6 +247,13 @@ static void verify_uia_screen_reader_access(NpViewport *vp, HWND hwnd) {
     assert(SysStringLen(stale) == 0);
     SysFreeString(stale);
     assert(sel_range->lpVtbl->Select(sel_range) == UIA_E_ELEMENTNOTAVAILABLE);
+    // Copying the stale range must not make it readable again.
+    assert(SUCCEEDED(sel_range->lpVtbl->Clone(sel_range, &copy)) && copy);
+    assert(SUCCEEDED(copy->lpVtbl->GetText(copy, -1, &copy_txt)));
+    assert(SysStringLen(copy_txt) == 0);
+    SysFreeString(copy_txt);
+    assert(copy->lpVtbl->Select(copy) == UIA_E_ELEMENTNOTAVAILABLE);
+    copy->lpVtbl->Release(copy);
 
     // Newly acquired range reads the bounded window and refuses SetValue (read-only).
     ITextRangeProvider *large_range = NULL;

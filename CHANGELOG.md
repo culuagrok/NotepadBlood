@@ -2,11 +2,16 @@
 
 ## Unreleased
 
-- **Regex Replace All** now replaces every match or nothing. It used to stop at an internal step limit and report the partial count as success. Find Next, counts and Replace All also match correctly across 64 KiB boundaries, on lines longer than 4,095 characters, and after a line that is too slow to match.
-- **Regex Replace and Find** see the text around the caret, so `^`, `$` and `\b` no longer match in the middle of a line or word.
+- **Regex Replace All** now replaces every match or nothing. It used to stop at an internal step limit and report the partial count as success. Find Next, counts and Replace All also match correctly across 64 KiB boundaries, on lines longer than 4,095 characters, and after a line that is too slow to match. Repeated groups that can match nothing, such as `(a*)+b`, no longer loop until the limit.
+- **Regex Replace and Find** see the text around the caret, so `^`, `$` and `\b` no longer match in the middle of a line or word. **Whole word** tries every branch, so `foo|foobar` finds `foobar`. Unsupported escapes such as `\1` and `\x41` show an error instead of matching a plain character. `F3` on selected text always searches for that exact text.
 - **Command palette and tab switcher**: Delete, Paste, Cut and Undo act on the filter field instead of the document behind it. Other shortcuts wait until the overlay closes.
-- **Word completion**: the suggestion list closes on Undo, Paste, Replace and other commands, so accepting a stale suggestion can no longer overwrite the wrong text.
+- **Word completion**: the suggestion list closes on Undo, Paste, Replace and other commands, so accepting a stale suggestion can no longer overwrite the wrong text. Accepting in the middle of a word replaces the whole word, and works at every cursor that has the same prefix.
 - **Folding**: the mouse wheel scrolls past folds with word wrap on, a fold around the caret stays closed, clicking a chevron keeps the scroll position, and deleting or replacing text near a fold no longer hides unrelated lines.
+- **Line commands**: full-line selections (`Ctrl+L`) stay on their lines, so moving or duplicating again acts on the same lines.
+- **Auto-close quotes**: an apostrophe after an accented letter is no longer doubled, and typing `\"` keeps the closing quote.
+- **Tab width**: tabs are as wide as four spaces and line up with the indentation guides.
+- **Scrolling**: slow touchpad movement is no longer lost.
+- **Screen readers**: caret moves are reported in files above 256 KiB, and closing a tab or copying an old text range no longer exposes another tab's text.
 
 ## 0.4.0-beta (Phase 12 — Code editing)
 

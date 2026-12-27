@@ -314,3 +314,96 @@ test "scrolling over a collapsed fold moves by visible lines" {
     vp.snap_to_visible(folds)
     assert vp.scroll_state().top_line == 0u64
 }
+
+test "regex reports escapes it does not support" {
+    let rx = SearchOptions { case_sensitive: true, whole_word: false, wrap_around: true, use_regex: true }
+    for bad in ["(a)\\1", "\\x41", "[\\x41]", "\\q"] {
+        assert validate_search_query(bad, rx).is_some()
+    }
+    for good in ["\\.\\*\\_\\-", "\\w\\d\\s\\b\\W\\D\\S\\B", "\\n|\\r|\\t", "[\\]\\-]"] {
+        assert validate_search_query(good, rx).is_none()
+    }
+}
+
+test "regex loops stop on a pass that matches nothing" {
+    // Each pattern is checked against text it matches and text it does not match.
+    for (pattern, hit) in [("(a*)+b", 3u64), ("(a*?)+?b", 3u64), ("(a|x*)*b", 3u64), ("(a*){2,}b", 3u64), ("(?:(a*)*)*b", 3u64)] {
+        let re = Regex.compile(pattern, true)?
+        let steps = REGEX_MAX_STEPS_PER_SCAN
+        let found = re.match_at("aab", 0u64, mut steps)?
+        assert found is .Some(m) && m.end == hit
+        assert re.match_at("aac", 0u64, mut steps)?.is_none()
+        assert re.match_at("", 0u64, mut steps)?.is_none()
+    }
+    let rx = SearchOptions { case_sensitive: true, whole_word: false, wrap_around: true, use_regex: true }
+    let b = Buffer.from_str(std.text.repeat("aa c\n\n", 2000u64))
+    let (matches, complete) = find_all_checked(b, "(a*)+b", rx)?
+    assert matches.is_empty() && complete
+}
+
+test "whole word tries every regex branch" {
+    let rx = SearchOptions { case_sensitive: true, whole_word: true, wrap_around: true, use_regex: true }
+    let b = Buffer.from_str("foobar foo xfoo foox")
+    assert find_all(b, "foo|foobar", rx)? == [SearchMatch { start: 0u64, end: 6u64 }, SearchMatch { start: 7u64, end: 10u64 }]
+    assert find_all(b, "foo\\w*?", rx)? == [
+        SearchMatch { start: 0u64, end: 6u64 },
+        SearchMatch { start: 7u64, end: 10u64 },
+        SearchMatch { start: 16u64, end: 20u64 },
+    ]
+    // The accent makes the first branch end inside a letter. The match inside that branch still counts.
+    let accent = Buffer.from_str("x - y\u{301}")
+    assert find_all(accent, "x - y|-", rx)? == [SearchMatch { start: 2u64, end: 3u64 }]
+}
+
+test "full-line selections move and duplicate with their lines" {
+    let ed = Editor.from_str("a\nb\nc\nd\n")
+    ed.set_selections(SelectionSet.single(Selection.new(0u64, 2u64)))?
+    assert ed.move_lines(true)? && ed.move_lines(true)?
+    assert ed.text() == "b\nc\na\nd\n" && ed.selected_text()? == "a\n"
+    assert ed.move_lines(false)?
+    assert ed.text() == "b\na\nc\nd\n" && ed.selected_text()? == "a\n"
+    for down in [true, false] {
+        assert ed.duplicate_lines(down)? && ed.duplicate_lines(down)?
+        assert ed.text() == "b\na\na\na\nc\nd\n" && ed.selected_text()? == "a\n"
+        assert ed.undo()? && ed.undo()?
+    }
+
+    // The last line has no line break, so the selection ends at the end of the text.
+    let end = Editor.from_str("a\nb")
+    end.set_selections(SelectionSet.single(Selection.new(2u64, 0u64)))?
+    assert end.move_lines(true)?
+    assert end.text() == "b\na" && end.primary_selection() == Selection.new(3u64, 2u64)
+}
+
+test "quotes after letters and backslashes are typed as they are" {
+    let word = Editor.from_str("đó")
+    word.set_caret(word.byte_len())?
+    assert !word.insert_auto_pair("'")?
+    // An escaped quote keeps the closing quote. An escaped backslash does not escape the quote.
+    let open = Editor.from_str("\"a\\\"")
+    open.set_caret(3u64)?
+    assert !open.insert_auto_pair("\"")?
+    assert open.primary_selection() == Selection.caret(3u64)
+    let closed = Editor.from_str("\"a\\\\\"")
+    closed.set_caret(4u64)?
+    assert closed.insert_auto_pair("\"")?
+    assert closed.text() == "\"a\\\\\"" && closed.primary_selection() == Selection.caret(5u64)
+}
+
+test "completion replaces the whole word and keeps every caret" {
+    let ed = Editor.from_str("football foobar")
+    ed.set_caret(12u64)?
+    let .Some(cl) = ed.word_completions(8u64) else { assert false; return }
+    assert cl.prefix == "foo" && cl.items.len() == 1u64 && cl.items[0u64].word == "football"
+    assert ed.accept_completion("football", cl.prefix_start, cl.prefix_end)?
+    assert ed.text() == "football football" && ed.primary_selection() == Selection.caret(17u64)
+
+    let many = Editor.from_str("alphabet\nal\nbe\nal")
+    many.set_selections(SelectionSet.from_vec([Selection.caret(11u64), Selection.caret(14u64), Selection.caret(17u64)], 2u64))?
+    let .Some(ml) = many.word_completions(8u64) else { assert false; return }
+    assert many.accept_completion("alphabet", ml.prefix_start, ml.prefix_end)?
+    assert many.text() == "alphabet\nalphabet\nbe\nalphabet"
+    assert many.selections().selections() == [Selection.caret(17u64), Selection.caret(20u64), Selection.caret(29u64)]
+    assert many.undo()?
+    assert many.text() == "alphabet\nal\nbe\nal"
+}

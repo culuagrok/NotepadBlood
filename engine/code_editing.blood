@@ -457,6 +457,12 @@ priv fn collect_line_blocks(b: Buffer, sels: SelectionSet) -> Vec<LineBlock> fai
     blocks
 }
 
+/// True when `pos` ends a selection of full lines whose last line is the block ending at `block_end`.
+/// That position is the start of the next line, but it moves with the block.
+priv fn ends_full_lines(sel: Selection, pos: u64, block_end: u64) -> bool {
+    !sel.is_empty() && pos == sel.end() && pos == block_end + 1u64
+}
+
 /// Move all touched line blocks up (`down == false`) or down (`down == true`) in one atomic undo step.
 /// Applies once per selected line even with overlapping cursors, preserves the final newline,
 /// and restores both text and selections together on Undo.
@@ -523,9 +529,12 @@ pub fn Editor.move_lines(mut e: Editor, down: bool) -> bool fails { EditError } 
             let s_lo = shifts_lo[j]
             let s_hi = shifts_hi[j]
             let d = shifts_delta[j]
-            if sel.anchor >= s_lo && sel.anchor <= s_hi { na = (sel.anchor.to_i64() + d).to_u64() }
-            if sel.head >= s_lo && sel.head <= s_hi { nh = (sel.head.to_i64() + d).to_u64() }
+            if sel.anchor >= s_lo && (sel.anchor <= s_hi || ends_full_lines(sel, sel.anchor, s_hi)) { na = (sel.anchor.to_i64() + d).to_u64() }
+            if sel.head >= s_lo && (sel.head <= s_hi || ends_full_lines(sel, sel.head, s_hi)) { nh = (sel.head.to_i64() + d).to_u64() }
         }
+        // A block moved to an unterminated last line has no next line to end on.
+        na = std.num.min(na, total_bytes)
+        nh = std.num.min(nh, total_bytes)
         moved.push(Selection.new(na, nh))
     }
     let after_sels = SelectionSet.from_vec(move moved, e.selections().primary_index())
@@ -577,9 +586,9 @@ pub fn Editor.duplicate_lines(mut e: Editor, down: bool) -> bool fails { EditErr
             let bs = blk_starts[j]
             let be = blk_ends[j]
             let add = blk_adds[j]
-            if sel.anchor > be { a_shift += add }
+            if sel.anchor > be { if down || !ends_full_lines(sel, sel.anchor, be) { a_shift += add } }
             else if down && sel.anchor >= bs && sel.anchor <= be { a_shift += add }
-            if sel.head > be { h_shift += add }
+            if sel.head > be { if down || !ends_full_lines(sel, sel.head, be) { h_shift += add } }
             else if down && sel.head >= bs && sel.head <= be { h_shift += add }
         }
         shifted.push(Selection.new(sel.anchor + a_shift, sel.head + h_shift))
@@ -627,8 +636,11 @@ priv fn auto_pair_close_str(open: u8) -> str {
 priv fn is_auto_quote(c: u8) -> bool { c == 34u8 || c == 39u8 || c == 96u8 }
 priv fn is_auto_close_only(c: u8) -> bool { c == 41u8 || c == 93u8 || c == 125u8 }
 
-priv fn is_ascii_ident_byte(c: u8) -> bool {
-    (c >= 48u8 && c <= 57u8) || (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || c == 95u8
+/// True when an odd number of backslashes sits right before `pos`.
+priv fn is_escaped_at(b: Buffer, pos: u64) -> bool {
+    let start = pos
+    while start > 0u64 && ((try b.byte_at(start - 1u64)).ok() ?? 0u8) == 92u8 { start -= 1u64 }
+    (pos - start) % 2u64 == 1u64
 }
 
 priv fn allows_auto_close_after(next_byte: Option<u8>) -> bool {
@@ -703,7 +715,8 @@ pub fn Editor.insert_auto_pair(mut e: Editor, ch: str) -> bool fails { EditError
         let all_match_next = true
         for i in 0u64..sels.len() {
             let pos = sels[i].head
-            if pos >= total || ((try b.byte_at(pos)).ok() ?? 0u8) != c {
+            // A quote after a backslash is text, so the closing quote must stay.
+            if pos >= total || ((try b.byte_at(pos)).ok() ?? 0u8) != c || (!is_closer && is_escaped_at(b, pos)) {
                 all_match_next = false
                 break
             }
@@ -726,7 +739,7 @@ pub fn Editor.insert_auto_pair(mut e: Editor, ch: str) -> bool fails { EditError
         if !allows_auto_close_after(next_b) { return false }
         if is_auto_quote(c) && pos > 0u64 {
             let prev_b = (try b.byte_at(pos - 1u64)).ok() ?? 0u8
-            if is_ascii_ident_byte(prev_b) || prev_b == c || prev_b == 92u8 { return false }
+            if is_word_scalar_before(b, pos) || prev_b == c || prev_b == 92u8 { return false }
         }
     }
 

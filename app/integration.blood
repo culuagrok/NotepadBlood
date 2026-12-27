@@ -654,3 +654,17 @@ test "replacing text above a fold keeps it on the same lines or opens it" {
         assert es.tabs[0].folds.is_empty()
     }
 }
+
+test "Find Next on selected text ignores a leftover regex setting" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        let es = engine_session_from_restored(Session {})
+        assert engine_append_tab(mut es, Document { text: "a.c abc a.c" })
+        es.search_opts = engine.SearchOptions { use_regex: true, case_sensitive: true, ..es.search_opts }
+        es.tabs[0].ed.set_selections(engine.SelectionSet.single(engine.Selection.new(0u64, 3u64)))?
+        let _ = engine_command(mut es, 102)
+        assert es.tabs[0].ed.primary_selection() == engine.Selection.new(8u64, 11u64)
+        assert es.search_opts.case_sensitive
+    }
+}

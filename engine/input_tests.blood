@@ -124,3 +124,17 @@ test "accessible bounded snapshot transitions cleanly across the 256 KiB limit" 
     let sel_u16 = snap_big.text_utf16[snap_big.sel_start_u16.to_u64()..snap_big.sel_end_u16.to_u64()]
     assert utf16_to_str(sel_u16)? == "Hội An 📝"
 }
+
+test "the bounded accessible window reports every caret move" {
+    let ed = Editor.from_str(std.text.repeat("0123456789abcde\n", 20000u64))
+    let total = ed.byte_len()
+    let last = std.u32.MAX
+    for caret in [100000u64, 100001u64, 100016u64, 180000u64, 180001u64, total - 1u64, total] {
+        ed.set_caret(caret)?
+        let snap = ed.accessible_bounded_snapshot(ACCESSIBLE_FULL_LIMIT_BYTES)?
+        assert snap.is_bounded && snap.sel_start_u16 != last
+        assert snap.window_start_byte + snap.sel_start_u16.to_u64() == caret
+        assert snap.text_utf16.len() <= ACCESSIBLE_WINDOW_BYTES
+        last = snap.sel_start_u16
+    }
+}

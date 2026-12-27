@@ -224,6 +224,9 @@ pub const ACCESSIBLE_FULL_LIMIT_BYTES: u64 = 262144u64
 /// Maximum UTF-8 slice exposed as a bounded read-only window for documents above `ACCESSIBLE_FULL_LIMIT_BYTES`.
 pub const ACCESSIBLE_WINDOW_BYTES: u64 = 65536u64
 
+/// The bounded window starts on multiples of this size, so moving the caret changes its reported position.
+const ACCESSIBLE_WINDOW_STEP: u64 = 16384u64
+
 /// Accessible snapshot for screen readers (Windows UI Automation).
 pub struct AccessibleSnapshot {
     pub text_utf16: Vec<u16>
@@ -257,7 +260,7 @@ pub fn Editor.accessible_snapshot(e: Editor) -> AccessibleSnapshot fails { EditE
 }
 
 /// Build an accessible snapshot: full document when `byte_len <= full_limit_bytes`,
-/// or a bounded read-only UTF-16 window centered on the primary caret/selection for larger documents.
+/// or a bounded read-only UTF-16 window around the primary caret/selection for larger documents.
 pub fn Editor.accessible_bounded_snapshot(e: Editor, full_limit_bytes: u64) -> AccessibleSnapshot fails { EditError } {
     let total = e.byte_len()
     if total <= full_limit_bytes {
@@ -267,15 +270,8 @@ pub fn Editor.accessible_bounded_snapshot(e: Editor, full_limit_bytes: u64) -> A
     let prim = e.primary_selection()
     let focus = prim.head
     let half = ACCESSIBLE_WINDOW_BYTES / 2u64
-    let win_start = if focus > half { focus - half } else { 0u64 }
-    let win_end = if total - win_start > ACCESSIBLE_WINDOW_BYTES {
-        win_start + ACCESSIBLE_WINDOW_BYTES
-    } else {
-        total
-    }
-    if win_end == total && total > ACCESSIBLE_WINDOW_BYTES {
-        win_start = total - ACCESSIBLE_WINDOW_BYTES
-    }
+    let win_start = if focus > half { (focus - half) / ACCESSIBLE_WINDOW_STEP * ACCESSIBLE_WINDOW_STEP } else { 0u64 }
+    let win_end = std.num.min(total, win_start + ACCESSIBLE_WINDOW_BYTES)
     // Snap to valid UTF-8 scalar boundaries.
     while win_start < total && !b.is_char_boundary(win_start) { win_start += 1u64 }
     while win_end > win_start && !b.is_char_boundary(win_end) { win_end -= 1u64 }

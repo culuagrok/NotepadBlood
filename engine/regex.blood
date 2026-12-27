@@ -34,6 +34,9 @@ priv enum AnchorKind {
     LineEnd
     WordBoundary
     NonWordBoundary
+    // The two sides of a whole-word search.
+    NoWordBefore
+    NoWordAfter
 }
 
 @derive(Copy, Eq)
@@ -62,6 +65,9 @@ priv enum Inst {
     Split { a: u64, b: u64 }
     Jump { target: u64 }
     Save { slot: u64 }
+    // Remember where a loop pass started, and leave the loop when that pass matched nothing.
+    Mark { slot: u64 }
+    LeaveIfEmpty { slot: u64, exit: u64 }
     Match
 }
 
@@ -70,6 +76,7 @@ pub struct Regex {
     priv insts: Vec<Inst>
     priv classes: Vec<CharClass>
     priv group_count: u64
+    priv loop_count: u64
     priv case_sensitive: bool
     pub multiline_possible: bool
 }
@@ -81,6 +88,7 @@ priv struct Parser {
     insts: Vec<Inst>
     classes: Vec<CharClass>
     group_count: u64
+    loop_count: u64
     case_sensitive: bool
     multiline_possible: bool
 }
@@ -95,6 +103,10 @@ priv fn is_regex_space_char(c: u32) -> bool {
 
 priv fn is_regex_digit_char(c: u32) -> bool {
     c >= 48u32 && c <= 57u32
+}
+
+priv fn is_ascii_alphanumeric(c: u32) -> bool {
+    is_regex_digit_char(c) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32)
 }
 
 priv fn fold_u32(c: u32) -> u32 {
@@ -177,7 +189,9 @@ priv fn Parser.parse_escape_char(mut p: Parser) -> u32 fails { RegexError } {
         110u32 => { p.multiline_possible = true; 10u32 } // \n
         114u32 => 13u32                                   // \r
         116u32 => 9u32                                    // \t
-        _ => ch
+        // Backreferences, \x41 and other unknown escapes must not silently match a plain character.
+        _ if !is_ascii_alphanumeric(ch) => ch
+        _ => fail RegexError.InvalidSyntax { message: "unsupported escape", at: at }
     }
 }
 
@@ -292,11 +306,64 @@ priv fn clone_inst_slice(insts: [Inst], start: u64, end: u64, delta: i64) -> Vec
         let ins = match insts[i] {
             .Split { a, b } => Inst.Split { a: (a.to_i64() + delta).to_u64(), b: (b.to_i64() + delta).to_u64() }
             .Jump { target } => Inst.Jump { target: (target.to_i64() + delta).to_u64() }
+            .LeaveIfEmpty { slot, exit } => Inst.LeaveIfEmpty { slot: slot, exit: (exit.to_i64() + delta).to_u64() }
             other => other
         }
         out.push(ins)
     }
     out
+}
+
+/// True when `body`, compiled at instruction `base`, can reach its end without consuming text.
+priv fn can_match_empty(body: [Inst], base: u64) -> bool {
+    let seen = Vec.filled<bool>(body.len(), false)
+    let todo = Vec.new<u64>()
+    todo.push(0u64)
+    while (try todo.pop()).ok() is .Some(pc) {
+        if pc >= body.len() { return true }
+        if seen[pc] { continue }
+        seen[pc] = true
+        match body[pc] {
+            .Lit { .. } => {}
+            .Any => {}
+            .Class { .. } => {}
+            .Match => {}
+            .Jump { target } => todo.push(target - base)
+            .Split { a, b } => { todo.push(a - base); todo.push(b - base) }
+            .LeaveIfEmpty { exit, .. } => { todo.push(pc + 1u64); todo.push(exit - base) }
+            .Anchor { .. } => todo.push(pc + 1u64)
+            .Save { .. } => todo.push(pc + 1u64)
+            .Mark { .. } => todo.push(pc + 1u64)
+        }
+    }
+    false
+}
+
+/// Emit `body`, compiled at instruction `base`, as a loop. The first pass is required when `once` is set.
+/// A pass that matches nothing ends the loop, so `(a*)+` cannot repeat an empty match forever.
+priv fn Parser.emit_loop(mut p: Parser, body: [Inst], base: u64, lazy: bool, once: bool) fails { RegexError } {
+    let nullable = can_match_empty(body, base)
+    let split_at = p.insts.len()
+    if !once { let _ = p.emit(.Split { a: 0u64, b: 0u64 })? }
+    let start = p.insts.len()
+    let slot = p.loop_count
+    if nullable {
+        p.loop_count += 1u64
+        let _ = p.emit(.Mark { slot: slot })?
+    }
+    let shifted = clone_inst_slice(body, 0u64, body.len(), p.insts.len().to_i64() - base.to_i64())
+    for ins in shifted { let _ = p.emit(ins)? }
+    let leave_at = p.insts.len()
+    if nullable { let _ = p.emit(.LeaveIfEmpty { slot: slot, exit: 0u64 })? }
+    if once {
+        let after = p.insts.len() + 1u64
+        let _ = p.emit(if lazy { .Split { a: after, b: start } } else { .Split { a: start, b: after } })?
+    } else {
+        let _ = p.emit(.Jump { target: split_at })?
+        let after = p.insts.len()
+        p.insts[split_at] = if lazy { .Split { a: after, b: start } } else { .Split { a: start, b: after } }
+    }
+    if nullable { p.insts[leave_at] = .LeaveIfEmpty { slot: slot, exit: p.insts.len() } }
 }
 
 priv fn Parser.parse_atom(mut p: Parser) -> bool fails { RegexError } {
@@ -387,20 +454,8 @@ priv fn Parser.parse_atom(mut p: Parser) -> bool fails { RegexError } {
                 if p.peek_byte() == .Some(63u8) { lazy = true; p.pos += 1u64 }
                 // Truncate back to `atom_start` and emit quantified form.
                 while p.insts.len() > atom_start { let _ = try p.insts.pop() }
-                if qb == 42u8 { // *
-                    let sp_idx = p.emit(.Split { a: 0u64, b: 0u64 })?
-                    let body_start = p.insts.len()
-                    let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (body_start.to_i64() - atom_start.to_i64()))
-                    for ins in shifted { let _ = p.emit(ins)? }
-                    let _ = p.emit(.Jump { target: sp_idx })?
-                    let after = p.insts.len()
-                    p.insts[sp_idx] = if lazy { .Split { a: after, b: body_start } } else { .Split { a: body_start, b: after } }
-                } else if qb == 43u8 { // +
-                    let body_start = p.insts.len()
-                    let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (body_start.to_i64() - atom_start.to_i64()))
-                    for ins in shifted { let _ = p.emit(ins)? }
-                    let after = p.insts.len() + 1u64
-                    let _ = p.emit(if lazy { .Split { a: after, b: body_start } } else { .Split { a: body_start, b: after } })?
+                if qb != 63u8 { // * or +
+                    p.emit_loop(saved.view_of(), atom_start, lazy, qb == 43u8)?
                 } else { // ?
                     let sp_idx = p.emit(.Split { a: 0u64, b: 0u64 })?
                     let body_start = p.insts.len()
@@ -429,15 +484,7 @@ priv fn Parser.parse_atom(mut p: Parser) -> bool fails { RegexError } {
                             p.insts[sp_idx] = if lazy { .Split { a: after, b: bs } } else { .Split { a: bs, b: after } }
                         }
                     }
-                    .None => {
-                        let sp_idx = p.emit(.Split { a: 0u64, b: 0u64 })?
-                        let bs = p.insts.len()
-                        let shifted = clone_inst_slice(saved.view_of(), 0u64, saved.len(), (bs.to_i64() - atom_start.to_i64()))
-                        for ins in shifted { let _ = p.emit(ins)? }
-                        let _ = p.emit(.Jump { target: sp_idx })?
-                        let after = p.insts.len()
-                        p.insts[sp_idx] = if lazy { .Split { a: after, b: bs } } else { .Split { a: bs, b: after } }
-                    }
+                    .None => p.emit_loop(saved.view_of(), atom_start, lazy, false)?
                 }
             }
         }
@@ -502,6 +549,12 @@ priv fn Parser.parse_alt(mut p: Parser) fails { RegexError } {
 
 /// Compile a regular expression pattern with explicit case sensitivity.
 pub fn Regex.compile(pattern: str, case_sensitive: bool) -> Regex fails { RegexError } {
+    Regex.compile_search(pattern, case_sensitive, false)?
+}
+
+/// Compile a pattern for document search. With `whole_word`, the word edges are part of the pattern,
+/// so `foo|foobar` tries its second branch when the first one ends inside a word.
+fn Regex.compile_search(pattern: str, case_sensitive: bool, whole_word: bool) -> Regex fails { RegexError } {
     let raw: [u8] = pattern
     let p = Parser {
         src: pattern.clone(),
@@ -510,20 +563,24 @@ pub fn Regex.compile(pattern: str, case_sensitive: bool) -> Regex fails { RegexE
         insts: Vec.new<Inst>(),
         classes: Vec.new<CharClass>(),
         group_count: 1u64,
+        loop_count: 0u64,
         case_sensitive: case_sensitive,
         multiline_possible: false,
     }
     let _ = p.emit(.Save { slot: 0u64 })?
+    if whole_word { let _ = p.emit(.Anchor { kind: .NoWordBefore })? }
     p.parse_alt()?
     if p.pos < p.raw.len() {
         fail RegexError.InvalidSyntax { message: "unexpected closing parenthesis", at: p.pos }
     }
+    if whole_word { let _ = p.emit(.Anchor { kind: .NoWordAfter })? }
     let _ = p.emit(.Save { slot: 1u64 })?
     let _ = p.emit(.Match)?
     Regex {
         insts: move p.insts,
         classes: move p.classes,
         group_count: p.group_count,
+        loop_count: p.loop_count,
         case_sensitive: case_sensitive,
         multiline_possible: p.multiline_possible,
     }
@@ -540,27 +597,22 @@ priv fn check_anchor(kind: AnchorKind, hay: str, hraw: [u8], pos: u64) -> bool {
     match kind {
         .LineStart => pos == 0u64 || hraw[pos - 1u64] == 10u8
         .LineEnd => pos == hlen || hraw[pos] == 10u8
-        .WordBoundary => {
-            let left_w = match prev_scalar_in_str(hay, pos) {
-                .Some(c) => is_regex_word_char(c)
-                .None => false
-            }
-            let right_w = if pos < hlen {
-                is_regex_word_char(std.text.decode_char(hay, pos).c)
-            } else { false }
-            left_w != right_w
-        }
-        .NonWordBoundary => {
-            let left_w = match prev_scalar_in_str(hay, pos) {
-                .Some(c) => is_regex_word_char(c)
-                .None => false
-            }
-            let right_w = if pos < hlen {
-                is_regex_word_char(std.text.decode_char(hay, pos).c)
-            } else { false }
-            left_w == right_w
-        }
+        .WordBoundary => word_before(hay, pos) != word_after(hay, pos)
+        .NonWordBoundary => word_before(hay, pos) == word_after(hay, pos)
+        .NoWordBefore => !word_before(hay, pos)
+        .NoWordAfter => !word_after(hay, pos)
     }
+}
+
+priv fn word_before(hay: str, pos: u64) -> bool {
+    match prev_scalar_in_str(hay, pos) {
+        .Some(c) => is_regex_word_char(c)
+        .None => false
+    }
+}
+
+priv fn word_after(hay: str, pos: u64) -> bool {
+    pos < hay.len() && is_regex_word_char(std.text.decode_char(hay, pos).c)
 }
 
 priv struct Frame {
@@ -581,14 +633,13 @@ pub fn Regex.match_at(re: Regex, hay: str, start_pos: u64, mut remaining_steps: 
 fn Regex.match_in_window(re: Regex, hay: str, start_pos: u64, mut remaining_steps: u64, mut touched_end: bool) -> Option<RegexMatch> fails { RegexError } {
     let hraw: [u8] = hay
     let hlen = hraw.len()
-    let nslots = re.group_count * 2u64
+    let loop_slots = re.group_count * 2u64
+    let nslots = loop_slots + re.loop_count
     let init_slots = Vec.filled<i64>(nslots, -1i64)
     let stack = Vec.with_capacity<Frame>(32u64)
     stack.push(Frame { pc: 0u64, pos: start_pos, slots: move init_slots })
 
     let local_steps = 0u64
-    let last_zero_pc = std.u64.MAX
-    let last_zero_pos = std.u64.MAX
 
     while !stack.is_empty() {
         let .Some(fr) = (try stack.pop()).ok() else { break }
@@ -643,18 +694,17 @@ fn Regex.match_in_window(re: Regex, hay: str, start_pos: u64, mut remaining_step
                     pc += 1u64
                 }
                 .Anchor { kind } => {
-                    if pos >= hlen && kind != .LineStart { touched_end = true }
+                    if pos >= hlen && kind != .LineStart && kind != .NoWordBefore { touched_end = true }
                     if !check_anchor(kind, hay, hraw, pos) { break }
                     pc += 1u64
                 }
-                .Jump { target } => {
-                    // Guard against zero-width infinite loops like `(?:a*)*`.
-                    if target <= pc && pos == last_zero_pos && target == last_zero_pc { break }
-                    if target <= pc {
-                        last_zero_pc = target
-                        last_zero_pos = pos
-                    }
-                    pc = target
+                .Jump { target } => { pc = target }
+                .Mark { slot } => {
+                    slots[loop_slots + slot] = pos.to_i64()
+                    pc += 1u64
+                }
+                .LeaveIfEmpty { slot, exit } => {
+                    pc = if slots[loop_slots + slot] == pos.to_i64() { exit } else { pc + 1u64 }
                 }
                 .Split { a, b } => {
                     // Push secondary branch `b` first so primary branch `a` runs immediately.

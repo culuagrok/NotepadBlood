@@ -250,6 +250,7 @@ struct NpViewport {
 
     float base_line_height_dip;
     float base_char_width_dip;
+    float tab_width_dip;
     float content_height_dip;
     float max_line_width_dip;
 
@@ -616,6 +617,17 @@ static int rebuild_text_format(NpViewport *vp) {
         vp->base_line_height_dip = dip * 1.35f;
         vp->base_char_width_dip = dip * 0.6f;
     }
+
+    // A tab is as wide as four spaces, so tabs, spaces and indent guides share the same columns.
+    vp->tab_width_dip = vp->base_char_width_dip * 4.0f;
+    IDWriteTextLayout *spaces = NULL;
+    if (SUCCEEDED(vp->dwrite->CreateTextLayout(L"    ", 4, vp->format, 1000.0f, 1000.0f, &spaces)) && spaces) {
+        DWRITE_TEXT_METRICS m;
+        if (SUCCEEDED(spaces->GetMetrics(&m)) && m.widthIncludingTrailingWhitespace > 1.0f)
+            vp->tab_width_dip = m.widthIncludingTrailingWhitespace;
+        spaces->Release();
+    }
+    vp->format->SetIncrementalTabStop(vp->tab_width_dip);
     if (vp->paint_count == 0) vp->gfx_init_us += vp_qpc_us(t0, vp_qpc_now());
     return 1;
 }
@@ -769,6 +781,15 @@ static void clamp_scroll(NpViewport *vp) {
     }
 }
 
+// Take the whole device pixels out of a pending scroll and leave the rest for the next event.
+// The scroll offset is rounded to pixels, so smaller touchpad steps would otherwise be lost.
+static float take_whole_pixels(const NpViewport *vp, float *pending) {
+    float scale = (vp->dpi >= 48 ? (float)vp->dpi : 96.0f) / 96.0f;
+    float step = truncf(*pending * scale) / scale;
+    *pending -= step;
+    return step;
+}
+
 static uint32_t visual_row_for_position(IDWriteTextLayout *layout, uint32_t pos_u16) {
     if (!layout) return 0;
     UINT32 line_count = 0;
@@ -850,11 +871,10 @@ static void draw_line_item(NpViewport *vp, ID2D1RenderTarget *rt, BrushSet *bs,
         rt->PushAxisAlignedClip(D2D1::RectF(gutter_w, 0, view_w, view_h), D2D1_ANTIALIAS_MODE_ALIASED);
 
     // 0b2. Indentation guides aligned with 4-column tab stops behind text.
-    if (al->indent_guides > 0 && vp->base_char_width_dip > 1.0f) {
-        float tab_dip = vp->base_char_width_dip * 4.0f;
+    if (al->indent_guides > 0 && vp->tab_width_dip > 1.0f) {
         uint32_t max_g = al->indent_guides > 32 ? 32 : al->indent_guides;
         for (uint32_t g = 0; g < max_g; ++g) {
-            float gx = floorf(origin_x + (float)g * tab_dip) + 0.5f;
+            float gx = floorf(origin_x + (float)g * vp->tab_width_dip) + 0.5f;
             if (gx >= gutter_w && gx < view_w) {
                 D2D1_RECT_F gr = D2D1::RectF(gx, draw_y, gx + 1.0f, draw_y + al->height_dip);
                 rt->FillRectangle(gr, bs->indent_guide);
@@ -1816,12 +1836,12 @@ static LRESULT CALLBACK vp_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (vp) {
             int delta = GET_WHEEL_DELTA_WPARAM(wp);
             float step = -(float)delta / (float)WHEEL_DELTA * vp->base_line_height_dip * 3.0f;
+            vp->pending_wheel_dip += step;
             if (vp->engine_hosted) {
-                vp->pending_wheel_dip += step;
                 vp->needs_sync = 1;
                 PostMessageW(hwnd, WM_NULL, 0, 0);
             } else {
-                vp->scroll_y_dip += step;
+                vp->scroll_y_dip += take_whole_pixels(vp, &vp->pending_wheel_dip);
                 clamp_scroll(vp);
                 vp->back_dirty = 1;
                 InvalidateRect(hwnd, NULL, FALSE);
@@ -2614,8 +2634,10 @@ public:
 
     HRESULT STDMETHODCALLTYPE Clone(ITextRangeProvider **out) override {
         if (!out) return E_POINTER;
-        *out = new VpUiaTextRange(vp_, owner_, start_, end_);
-        return *out ? S_OK : E_OUTOFMEMORY;
+        VpUiaTextRange *copy = new VpUiaTextRange(vp_, owner_, start_, end_);
+        if (copy) copy->doc_epoch_ = doc_epoch_; // a copy of a stale range stays stale
+        *out = copy;
+        return copy ? S_OK : E_OUTOFMEMORY;
     }
 
     HRESULT STDMETHODCALLTYPE Compare(ITextRangeProvider *other, BOOL *ret) override {
@@ -3367,9 +3389,7 @@ int np_vp_take_sync(NpViewport *vp) {
 float np_vp_take_wheel_ffi(uint64_t handle) {
     NpViewport *vp = (NpViewport *)(uintptr_t)handle;
     if (!vp) return 0.0f;
-    float d = vp->pending_wheel_dip;
-    vp->pending_wheel_dip = 0.0f;
-    return d;
+    return take_whole_pixels(vp, &vp->pending_wheel_dip);
 }
 
 void np_vp_present_ffi(uint64_t handle) {

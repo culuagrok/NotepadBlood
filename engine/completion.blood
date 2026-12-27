@@ -53,6 +53,31 @@ priv fn completion_cmp(a: CompletionItem, b: CompletionItem) -> std.Ordering {
     if a.word < b.word { .Less } else if a.word > b.word { .Greater } else { .Equal }
 }
 
+/// Start of the identifier characters directly before `offset`.
+priv fn completion_word_start(b: Buffer, offset: u64) -> u64 {
+    let start = offset
+    while start > 0u64 {
+        let prev = (try prev_grapheme_offset(b, start)).ok() ?? 0u64
+        let seg = (try b.slice(prev, start)).ok() ?? ""
+        if seg.is_empty() || !is_completion_word_char(std.text.decode_char(seg, 0u64).c) { break }
+        start = prev
+    }
+    start
+}
+
+/// End of the identifier characters directly after `offset`.
+priv fn completion_word_end(b: Buffer, offset: u64) -> u64 {
+    let end = offset
+    let total = b.byte_len()
+    while end < total {
+        let next = (try next_grapheme_offset(b, end)).ok() ?? total
+        let seg = (try b.slice(end, next)).ok() ?? ""
+        if seg.is_empty() || !is_completion_word_char(std.text.decode_char(seg, 0u64).c) { break }
+        end = next
+    }
+    end
+}
+
 /// Suggest document words matching the identifier prefix directly before the primary caret.
 /// Returns `.None` during active IME composition, when text is selected, or when no candidates exist.
 pub fn Editor.word_completions(e: Editor, max_items: u64) -> Option<CompletionList> {
@@ -64,16 +89,7 @@ pub fn Editor.word_completions(e: Editor, max_items: u64) -> Option<CompletionLi
     let total = b.byte_len()
     if caret == 0u64 || caret > total { return .None }
 
-    // Walk backward from caret to locate the start of the identifier prefix.
-    let prefix_start = caret
-    while prefix_start > 0u64 {
-        let prev = (try prev_grapheme_offset(b, prefix_start)).ok() ?? 0u64
-        let seg = (try b.slice(prev, prefix_start)).ok() ?? ""
-        if seg.is_empty() { break }
-        let dec = std.text.decode_char(seg, 0u64)
-        if !is_completion_word_char(dec.c) { break }
-        prefix_start = prev
-    }
+    let prefix_start = completion_word_start(b, caret)
     if prefix_start == caret { return .None }
     let prefix = (try b.slice(prefix_start, caret)).ok() ?? ""
     if prefix.is_empty() { return .None }
@@ -102,9 +118,8 @@ pub fn Editor.word_completions(e: Editor, max_items: u64) -> Option<CompletionLi
             i += d2.len
         }
         let abs_start = win_start + wstart
-        let abs_end = win_start + i
-        // Skip the exact token currently being typed at the caret.
-        if abs_start == prefix_start && abs_end == caret { continue }
+        // Skip the word the caret is in.
+        if abs_start == prefix_start { continue }
         let word = text[wstart..i].clone()
         let (matched, exact) = prefix_matches_word(word, prefix)
         if !matched { continue }
@@ -135,17 +150,28 @@ pub fn Editor.word_completions(e: Editor, max_items: u64) -> Option<CompletionLi
     })
 }
 
-/// Accept a completion suggestion by replacing `[prefix_start, prefix_end)` with `word` in one undoable edit.
-/// Suppressed during active IME composition.
+/// Accept a completion suggestion in one undoable edit. The word around every caret that has the same
+/// prefix is replaced, including the part after the caret, and all carets stay.
+/// Returns `false` during IME composition, or when the primary caret has left `[prefix_start, prefix_end)`.
 pub fn Editor.accept_completion(mut e: Editor, word: str, prefix_start: u64, prefix_end: u64) -> bool fails { EditError } {
     if e.is_composing() { return false }
-    if prefix_start > prefix_end || prefix_end > e.byte_len() { return false }
-    let caret_after = prefix_start + word.len()
+    let b = e.buffer()
+    if prefix_start > prefix_end || prefix_end > b.byte_len() { return false }
+    if e.primary_selection() != Selection.caret(prefix_end) { return false }
+    let prefix = try { b.slice(prefix_start, prefix_end)? } catch { err => fail EditError.Buffer { err: err } }
+    let edits = Vec.new<EditSpec>()
+    for sel in e.selections().selections() {
+        if !sel.is_empty() { continue }
+        let start = completion_word_start(b, sel.head)
+        let typed = try { b.slice(start, sel.head)? } catch { err => fail EditError.Buffer { err: err } }
+        if typed == prefix { edits.push(EditSpec.replace(start, completion_word_end(b, sel.head), word.clone())) }
+    }
+    if edits.is_empty() { return false }
     e.break_undo_group()
     e.apply_transaction(Transaction {
         base_revision: .Some(e.revision()),
-        edits: [EditSpec.replace(prefix_start, prefix_end, word.clone())],
-        selection_after: .Some(SelectionSet.caret(caret_after)),
+        edits: move edits,
+        selection_after: .None,
         group: .Isolated,
     })?
     e.break_undo_group()

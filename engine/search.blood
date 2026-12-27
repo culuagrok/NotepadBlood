@@ -60,7 +60,7 @@ priv fn is_word_scalar_at(b: Buffer, offset: u64) -> bool {
     std.text.is_alphanumeric(dec.c)
 }
 
-priv fn is_word_scalar_before(b: Buffer, offset: u64) -> bool {
+fn is_word_scalar_before(b: Buffer, offset: u64) -> bool {
     if offset == 0u64 { return false }
     let prev = (try prev_grapheme_offset(b, offset)).ok() ?? 0u64
     is_word_scalar_at(b, prev)
@@ -288,7 +288,7 @@ priv fn scan_regex_matches(
     if range_end > total {
         fail BufferError.InvalidRange { start: range_start, end: range_end, len: total }
     }
-    let compiled = try Regex.compile(pattern, opts.case_sensitive)
+    let compiled = try Regex.compile_search(pattern, opts.case_sensitive, opts.whole_word)
     let .Ok(re) = move compiled else { return out }
 
     // A pattern that cannot match '\n' never depends on text below the last line of the range.
@@ -316,23 +316,22 @@ priv fn scan_regex_matches(
         match move attempt {
             .Ok(.Some(m)) => {
                 let hit_end = win_start + m.end
+                let accepted = !opts.whole_word || is_whole_word_match(b, pos, hit_end)
                 // An empty match right after the previous match is not a separate match.
-                if hit_end > pos || pos != prev_end {
+                if accepted && (hit_end > pos || pos != prev_end) {
                     if hit_end > range_end && !how.clip { break }
                     prev_end = hit_end
                     next = hit_end
-                    if !opts.whole_word || is_whole_word_match(b, pos, hit_end) {
-                        let caps = Vec.with_capacity<Option<SearchMatch>>(m.captures.len())
-                        for c in m.captures {
-                            match c {
-                                .Some(cm) => caps.push(.Some(SearchMatch { start: win_start + cm.start, end: win_start + cm.end }))
-                                .None => caps.push(.None)
-                            }
+                    let caps = Vec.with_capacity<Option<SearchMatch>>(m.captures.len())
+                    for c in m.captures {
+                        match c {
+                            .Some(cm) => caps.push(.Some(SearchMatch { start: win_start + cm.start, end: win_start + cm.end }))
+                            .None => caps.push(.None)
                         }
-                        if how.last_only { out.hits.clear() }
-                        out.hits.push(RegexMatch { start: pos, end: std.num.min(hit_end, range_end), captures: move caps })
-                        if how.max_hits > 0u64 && out.hits.len() >= how.max_hits { return out }
                     }
+                    if how.last_only { out.hits.clear() }
+                    out.hits.push(RegexMatch { start: pos, end: std.num.min(hit_end, range_end), captures: move caps })
+                    if how.max_hits > 0u64 && out.hits.len() >= how.max_hits { return out }
                 }
             }
             .Ok(.None) => {}
