@@ -1,0 +1,27 @@
+{
+  "cpu": "AMD Ryzen 7 4800H with Radeon Graphics",
+  "logical_cpus": 16,
+  "os": "Windows build 26100",
+  "builds": {
+    "Phase12": {
+      "commit": "b145996",
+      "version": "0.4.0",
+      "size": 1168896,
+      "sha256": "4220679AFDB6D79ECCAC784CAA1FC88B1BC09B7DA5ECD200E44D047A374C51DF"
+    },
+    "Fix1": {
+      "commit": "adf3c18",
+      "version": "0.4.0",
+      "size": 1168384,
+      "sha256": "06C7D5A53DF0CF582A5CED8FC53805B6B060601369A74F68DC6CB7DA2F09A852"
+    },
+    "Current": {
+      "commit": "58b0562",
+      "version": "0.4.0",
+      "size": 1172992,
+      "sha256": "979C29932AA6113E5AC300BF4C2D95FFBEC82E774A2BE1E5BDF20DBD698CCE48"
+    },
+    "RichEdit": "Current with --richedit"
+  },
+  "note": "Round 0 is a warm-up and is excluded from medians. The emoji file used 300 scroll steps and a 200 ms idle wait. The others used EngineBenchmarkWindow.cs unchanged."
+}

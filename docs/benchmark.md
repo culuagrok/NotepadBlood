@@ -1,4 +1,45 @@
-# Windows editor benchmark · 26 December 2026
+# Windows editor benchmark · 27 December 2026
+
+## v0.4.1 — Phase 11 and 12 fixes
+
+The fixes in v0.4.1 cause no measurable slowdown. We compared the last v0.4.1 code change (`58b0562`) with Phase 12 (`b145996`) and RichEdit on the same machine, rotating which one ran first. All values are medians after a warm-up round.
+
+| Metric | v0.4.1 | Phase 12 | RichEdit | Rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Blank first completed paint | 142.98 ms | 146.14 ms | 151.57 ms | 8 |
+| 1 MiB first completed paint | 166.92 ms | 167.20 ms | 433.26 ms | 8 |
+| 10 MiB first completed paint | 146.28 ms | 139.63 ms | — | 3 |
+| 100 MiB first completed paint | 260.00 ms | 266.15 ms | — | 3 |
+| Blank working set | 29.10 MiB | 29.09 MiB | 21.35 MiB | 8 |
+| 1 MiB working set | 38.18 MiB | 38.25 MiB | 26.55 MiB | 8 |
+| 100 MiB working set (peak) | 140.36 (310.81) MiB | 140.48 (310.81) MiB | — | 3 |
+| TypeScript input through paint p95 | 4.27 ms | 4.37 ms | 27.80 ms | 3 |
+| TypeScript scroll paints/s | 379.3 | 369.7 | 29.3 | 3 |
+| Mixed-emoji input through paint p95 | 6.74 ms | 6.80 ms | 21.54 ms | 8 (RichEdit 3) |
+| Mixed-emoji scroll paints/s | 156.9 | 155.8 | 30.3 | 8 (RichEdit 3) |
+
+- Both Blood builds started slower than in the 26 December runs, including the unchanged Phase 12 build. Compare values within this table only.
+- A first three-round run showed mixed-emoji scrolling at 141.9 paints/s against 161.5 for Phase 12. Eight longer rounds did not repeat the difference.
+
+### Search
+
+`blood bench engine -k find_` finds all matches in a 1.3 MB file with 20,000 lines.
+
+| Search | Median |
+| --- | ---: |
+| Literal `value` | 1.9 ms |
+| Regex `value` | 62.2 ms |
+| Regex `\d+` | 71.4 ms |
+| Regex `value\|val`, whole word | 91.1 ms |
+| Regex `(\w+)\((\w+), (\w+)` | 156.4 ms |
+
+### Known weak spots
+
+- **Regex search** is at least 30 times slower than literal search and runs on the UI thread, so it can be noticeable in files of several megabytes.
+- **Blank working set** is about 8 MiB above RichEdit.
+- **Opening 100 MiB** peaks at 311 MiB before settling at 140 MiB.
+
+[Startup](../logs/benchmark-engine-20261227-085706-v041-startup.csv) · [Typing and scrolling](../logs/benchmark-engine-20261227-085822-v041-typing.csv) · [Large files](../logs/benchmark-engine-20261227-090456-v041-large.csv) · [Mixed-emoji repeat](../logs/benchmark-engine-20261227-090601-v041-emoji.csv) · [Build hashes](../logs/benchmark-engine-20261227-v041-builds.json)
 
 ## Phase 12 — Code editing (v0.4.0 vs Phase 11 v0.3.1)
 

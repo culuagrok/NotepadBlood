@@ -1,6 +1,6 @@
 # Notepad Blood
 
-A portable text and code editor for **Windows x64**. Edit code with syntax highlighting and multiple cursors, keep files in tabs, and pick up unsaved drafts after a restart. The editor runs from a single executable under 1 MiB.
+A portable text and code editor for **Windows x64**. Edit code with syntax highlighting and multiple cursors, keep files in tabs, and pick up unsaved drafts after a restart. The editor runs from a single executable.
 
 **[Download for Windows](https://github.com/culuagrok/NotepadBlood/releases)** · [Editor guide](docs/guide.md) · [Release notes](CHANGELOG.md) · [Benchmarks](docs/benchmark.md)
 
