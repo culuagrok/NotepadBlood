@@ -22,7 +22,10 @@ The executable is unsigned, so Windows SmartScreen may show a warning. To verify
 | Select the next occurrence | Ctrl+D |
 | Select all occurrences | Alt+F3 |
 | Add a cursor above or below | Ctrl+Alt+↑ or Ctrl+Alt+↓ |
-| Find or replace literal text | Ctrl+F or Ctrl+H |
+| Find or replace text (Alt+R for regular expressions) | Ctrl+F or Ctrl+H |
+| Move or duplicate lines | Alt+↑↓ or Shift+Alt+↑↓ |
+| Complete a word | Ctrl+Space |
+| Command palette or tab switcher | Ctrl+Shift+P or Ctrl+P |
 | Go to a line | Ctrl+G |
 | Reopen a closed tab | Ctrl+Shift+T |
 

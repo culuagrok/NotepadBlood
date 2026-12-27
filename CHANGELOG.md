@@ -1,6 +1,8 @@
 # Release notes
 
-## Unreleased
+## 0.4.1-beta
+
+This release fixes problems found in a review of 0.3.1 and 0.4.0. Startup, typing, scrolling and memory are unchanged. See the [benchmark results](docs/benchmark.md#v041--phase-11-and-12-fixes).
 
 - **Regex Replace All** now replaces every match or nothing. It used to stop at an internal step limit and report the partial count as success. Find Next, counts and Replace All also match correctly across 64 KiB boundaries, on lines longer than 4,095 characters, and after a line that is too slow to match. Repeated groups that can match nothing, such as `(a*)+b`, no longer loop until the limit.
 - **Regex Replace and Find** see the text around the caret, so `^`, `$` and `\b` no longer match in the middle of a line or word. **Whole word** tries every branch, so `foo|foobar` finds `foobar`. Unsupported escapes such as `\1` and `\x41` show an error instead of matching a plain character. `F3` on selected text always searches for that exact text.
