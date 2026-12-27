@@ -531,3 +531,126 @@ test "Phase 12 folded document preserves full saved text, reveals Find/GoToLine,
         assert !es.tabs[0].folds.is_line_hidden(1u64)
     }
 }
+
+test "undo from the keyboard closes the suggestion list" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        let es = engine_session_from_restored(Session {})
+        assert engine_append_tab(mut es, Document { text: "alphabet = keep_this_text\n" })
+        let _ = es.tabs[0].ed.go_to_line(2u64)?
+        assert engine_apply_command(mut es, .InsertText { text: "alph" })
+        let _ = engine_command(mut es, 144)
+        assert es.tabs[0].completion.is_some()
+        let _ = engine_command(mut es, 70)
+        assert es.tabs[0].ed.text() == "alphabet = keep_this_text\n"
+        assert es.tabs[0].completion.is_none()
+    }
+}
+
+test "the wheel scrolls past a collapsed fold with word wrap on" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        let es = engine_session_from_restored(Session {})
+        engine_appearance(es)
+        assert es.wrap
+        let text = "a\nb\nc\nhead {\n${std.text.repeat("    body\n", 500u64)}}\n${std.text.repeat("after\n", 300u64)}"
+        assert engine_append_tab(mut es, Document { text: move text })
+        es.tabs[0].toggle_fold(3u64)
+        assert es.tabs[0].folds.is_line_hidden(4u64)
+        engine_refresh(mut es, false)
+        for _ in 0u64..20u64 {
+            engine_pan(mut es.tabs[0], 48.0, 0.0)
+            engine_refresh(mut es, false)
+        }
+        assert es.tabs[0].vp.scroll_state().top_line > 520u64
+        for _ in 0u64..40u64 {
+            engine_pan(mut es.tabs[0], -48.0, 0.0)
+            engine_refresh(mut es, false)
+        }
+        assert es.tabs[0].vp.scroll_state().top_line == 0u64
+        assert es.tabs[0].folds.is_line_hidden(4u64)
+    }
+}
+
+test "folding keeps the block closed and leaves the view in place" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        let es = engine_session_from_restored(Session {})
+        engine_appearance(es)
+        let text = "fn a() {\n    one\n    two\n}\n${std.text.repeat("x\n", 200u64)}fn b() {\n    three\n}\n${std.text.repeat("y\n", 200u64)}"
+        assert engine_append_tab(mut es, Document { text: move text })
+
+        // Toggle Fold with the caret inside the block moves the caret to the header.
+        let _ = es.tabs[0].ed.go_to_line(3u64)?
+        let reveal = engine_command(mut es, 145)
+        engine_refresh(mut es, reveal)
+        assert es.tabs[0].folds.is_line_hidden(2u64)
+        assert es.tabs[0].ed.primary_selection() == engine.Selection.caret("fn a() {".len())
+
+        // Fold All with the caret inside another block keeps every fold.
+        let _ = engine_command(mut es, 146)
+        let _ = es.tabs[0].ed.go_to_line(3u64)?
+        reveal = engine_command(mut es, 147)
+        engine_refresh(mut es, reveal)
+        assert es.tabs[0].folds.collapsed_count() == 2u64
+
+        // A gutter click far from the caret does not scroll back to the caret.
+        es.tabs[0].vp.scroll_to_line(es.tabs[0].ed.buffer(), 200u64)
+        es.tabs[0].toggle_fold(204u64)
+        engine_refresh(mut es, false)
+        assert es.tabs[0].folds.collapsed_count() == 1u64
+        assert es.tabs[0].vp.scroll_state().top_line == 200u64
+    }
+}
+
+test "edits around a fold never hide unrelated lines" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        let es = engine_session_from_restored(Session {})
+        let code = "1\n2\n3\n4\n5\n6\n7\n8\nhead {\n    one\n    two\n}\nplain 1\nplain 2\ntail {\n    three\n}\nend\n"
+        assert engine_append_tab(mut es, Document { text: move code })
+        let _ = engine_command(mut es, 147)
+        assert es.tabs[0].folds.collapsed_count() == 2u64
+
+        // Delete through the first fold: it goes away, and the second one follows its text.
+        let start = es.tabs[0].ed.buffer().line_start_byte(7u64)?.value
+        let end = es.tabs[0].ed.buffer().line_start_byte(12u64)?.value
+        es.tabs[0].ed.set_selections(engine.SelectionSet.single(engine.Selection.new(start, end)))?
+        assert engine_apply_command(mut es, .DeleteForward)
+        assert es.tabs[0].folds.regions() == [engine.FoldRegion.new(9u64, 10u64)]
+        es.tabs[0].ed.set_selections(engine.SelectionSet.single(engine.Selection.new(0u64, start)))?
+        assert engine_apply_command(mut es, .DeleteForward)
+        assert es.tabs[0].ed.text().starts_with("plain 1\nplain 2\ntail {")
+        assert es.tabs[0].folds.regions() == [engine.FoldRegion.new(2u64, 3u64)]
+
+        // Enter over a selection and Backspace at a line start shift the fold too.
+        es.tabs[0].ed.set_selections(engine.SelectionSet.single(engine.Selection.new(0u64, 10u64)))?
+        assert engine_enter(mut es.tabs[0])
+        assert es.tabs[0].folds.regions() == [engine.FoldRegion.new(2u64, 3u64)]
+        es.tabs[0].ed.set_caret(1u64)?
+        assert engine_apply_command(mut es, .Backspace)
+        assert es.tabs[0].ed.buffer().line_text(1u64)? == "tail {"
+        assert es.tabs[0].folds.regions() == [engine.FoldRegion.new(1u64, 2u64)]
+    }
+}
+
+test "replacing text above a fold keeps it on the same lines or opens it" {
+    provide { native.Desktop, native.ViewportHost } {
+        assert native.Desktop.start(3) == 1
+        defer native.Desktop.finish()
+        let es = engine_session_from_restored(Session {})
+        assert engine_append_tab(mut es, Document { text: "NL\nNL\nhead {\n    one\n}\nplain\n" })
+        let _ = engine_command(mut es, 147)
+        let opts = engine.SearchOptions.default()
+
+        es.tabs[0].ed.set_selections(engine.SelectionSet.single(engine.Selection.new(0u64, 2u64)))?
+        assert engine_replace(mut es.tabs[0], "NL", "a\nb", opts)
+        assert es.tabs[0].folds.regions() == [engine.FoldRegion.new(3u64, 4u64)]
+        assert engine_replace_all(mut es.tabs[0], "NL", "c\nd", opts)? == 1u64
+        assert es.tabs[0].folds.is_empty()
+    }
+}

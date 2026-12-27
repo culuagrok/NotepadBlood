@@ -166,6 +166,33 @@ int main(void) {
     dispatch_command(100);
     CHECK(search_window && (GetWindowLongW(GetDlgItem(search_window, FindRegex), GWL_STYLE) & WS_VISIBLE));
     SendMessageW(search_window, WM_CLOSE, 0, 0);
+
+    // While the palette has focus, editing keys belong to its field and other shortcuts do nothing.
+    hidden = 0;
+    preferences_init(); // A hidden start skips the key bindings.
+    hidden = 1;
+    BYTE keys[256] = {0};
+    MSG press = { .hwnd = editor, .message = WM_KEYDOWN, .wParam = VK_DELETE };
+    CHECK(SetKeyboardState(keys) && shortcut_command(&press) == 75);
+    palette_open(PaletteTabs);
+    press.hwnd = palette.edit;
+    CHECK(shortcut_command(&press) == 0);
+    press.wParam = VK_F5;
+    CHECK(shortcut_command(&press) == -1);
+    keys[VK_CONTROL] = 0x80;
+    CHECK(SetKeyboardState(keys));
+    for (const char *k = "ZYXCVA"; *k; ++k) { press.wParam = *k; CHECK(shortcut_command(&press) == 0); }
+    press.wParam = 'W';
+    CHECK(shortcut_command(&press) == -1);
+    press.wParam = 'P';
+    CHECK(shortcut_command(&press) == 149);
+    palette_close(1);
+    press.hwnd = editor;
+    press.wParam = 'W';
+    CHECK(shortcut_command(&press) == 6);
+    keys[VK_CONTROL] = 0;
+    SetKeyboardState(keys);
+
     np_finish();
     puts("Integrated key bindings, Find All, undo, file forwarding, window chrome and Phase 12 palette/switcher passed");
     return 0;

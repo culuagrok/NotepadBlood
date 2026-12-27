@@ -1,5 +1,13 @@
 # Release notes
 
+## Unreleased
+
+- **Regex Replace All** now replaces every match or nothing. It used to stop at an internal step limit and report the partial count as success. Find Next, counts and Replace All also match correctly across 64 KiB boundaries, on lines longer than 4,095 characters, and after a line that is too slow to match.
+- **Regex Replace and Find** see the text around the caret, so `^`, `$` and `\b` no longer match in the middle of a line or word.
+- **Command palette and tab switcher**: Delete, Paste, Cut and Undo act on the filter field instead of the document behind it. Other shortcuts wait until the overlay closes.
+- **Word completion**: the suggestion list closes on Undo, Paste, Replace and other commands, so accepting a stale suggestion can no longer overwrite the wrong text.
+- **Folding**: the mouse wheel scrolls past folds with word wrap on, a fold around the caret stays closed, clicking a chevron keeps the scroll position, and deleting or replacing text near a fold no longer hides unrelated lines.
+
 ## 0.4.0-beta (Phase 12 — Code editing)
 
 - **Line commands**: Move lines (`Alt+Up` / `Alt+Down`) and duplicate lines (`Shift+Alt+Up` / `Shift+Alt+Down`) apply once per selected line even with overlapping cursors, preserve the final newline, restore text and selections in one undo, and keep `Ctrl+D` for selecting the next occurrence.

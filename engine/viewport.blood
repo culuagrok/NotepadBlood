@@ -237,20 +237,35 @@ pub fn Viewport.scroll_by_lines(mut vp: Viewport, b: Buffer, delta_lines: i64) {
     vp.scroll.sub_line_millidip = 0u64
 }
 
+/// Move the top of the view from a line hidden by a fold to the header of that fold.
+pub fn Viewport.snap_to_visible(mut vp: Viewport, folds: FoldState) {
+    let top = folds.prev_visible_line(vp.scroll.top_line)
+    if top != vp.scroll.top_line {
+        vp.scroll.top_line = top
+        vp.scroll.sub_line_millidip = 0u64
+    }
+}
+
 /// Scroll vertically and horizontally by DIP deltas (advancing or rewinding `top_line` cleanly).
 pub fn Viewport.scroll_by_dip(mut vp: Viewport, b: Buffer, delta_y_dip: f64, delta_x_dip: f64) {
+    vp.scroll_by_dip_folded(b, FoldState.new(), delta_y_dip, delta_x_dip)
+}
+
+/// `scroll_by_dip` over a folded document. Hidden lines take up no height.
+pub fn Viewport.scroll_by_dip_folded(mut vp: Viewport, b: Buffer, folds: FoldState, delta_y_dip: f64, delta_x_dip: f64) {
     vp.clamp_scroll(b)
+    vp.snap_to_visible(folds)
     let rev = b.revision()
     let lines = b.line_count()
-    let last = if lines > 0u64 { lines - 1u64 } else { 0u64 }
 
     if delta_y_dip > 0.0 {
         let rem_y = delta_y_dip + vp.scroll.sub_line_dip()
-        while vp.scroll.top_line < last {
+        loop {
             let lh = vp.line_height_dip(rev, vp.scroll.top_line)
             if rem_y < lh { break }
+            let .Some(next) = folds.next_visible_line(vp.scroll.top_line + 1u64, lines) else { break }
             rem_y -= lh
-            vp.scroll.top_line += 1u64
+            vp.scroll.top_line = next
         }
         let cur_h = vp.line_height_dip(rev, vp.scroll.top_line)
         let clamped_sub = if rem_y >= cur_h { cur_h - 0.001 } else if rem_y < 0.0 { 0.0 } else { rem_y }
@@ -263,7 +278,7 @@ pub fn Viewport.scroll_by_dip(mut vp: Viewport, b: Buffer, delta_y_dip: f64, del
         } else {
             let rem_up = up - cur_sub
             while vp.scroll.top_line > 0u64 && rem_up > 0.0 {
-                vp.scroll.top_line -= 1u64
+                vp.scroll.top_line = folds.prev_visible_line(vp.scroll.top_line - 1u64)
                 let lh = vp.line_height_dip(rev, vp.scroll.top_line)
                 if rem_up <= lh {
                     vp.scroll.sub_line_millidip = ((lh - rem_up) * 1000.0).to_u64()
@@ -307,28 +322,31 @@ pub fn Viewport.pan_to(mut vp: Viewport, start: Option<ByteOffset>) {
 /// Compute the minimal range of logical lines intersecting the viewport height.
 /// Runs in O(visible_lines) — independent of total document size.
 pub fn Viewport.visible_lines(vp: Viewport, b: Buffer) -> VisibleLineRange {
+    vp.visible_lines_folded(b, FoldState.new())
+}
+
+/// `visible_lines` for a folded document. The range spans hidden lines without counting their height.
+pub fn Viewport.visible_lines_folded(vp: Viewport, b: Buffer, folds: FoldState) -> VisibleLineRange {
     let total_lines = b.line_count()
     if total_lines == 0u64 {
         return VisibleLineRange { first_line: 0u64, end_line: 0u64, first_y_millidip: 0i64 }
     }
-    let first = if vp.scroll.top_line >= total_lines { total_lines - 1u64 } else { vp.scroll.top_line }
+    let first = folds.prev_visible_line(if vp.scroll.top_line >= total_lines { total_lines - 1u64 } else { vp.scroll.top_line })
     let pad_y = vp.cfg.padding_y_dip.to_f64()
     let sub_y = vp.scroll.sub_line_dip()
     let y = pad_y - sub_y
     let limit_y = vp.cfg.height_dip()
     let rev = b.revision()
 
-    let line = first
-    let cur_y = y
-    while line < total_lines && cur_y < limit_y {
-        cur_y += vp.line_height_dip(rev, line)
-        line += 1u64
-    }
-    if line == first && first < total_lines {
-        line = first + 1u64
+    let last = first
+    let cur_y = y + vp.line_height_dip(rev, first)
+    while cur_y < limit_y {
+        let .Some(next) = folds.next_visible_line(last + 1u64, total_lines) else { break }
+        last = next
+        cur_y += vp.line_height_dip(rev, last)
     }
     let first_y_md = (y * 1000.0).to_i64()
-    VisibleLineRange { first_line: first, end_line: line, first_y_millidip: first_y_md }
+    VisibleLineRange { first_line: first, end_line: last + 1u64, first_y_millidip: first_y_md }
 }
 
 /// Maximum UTF-8 bytes and syntax runs of a single logical line sent to DirectWrite per frame

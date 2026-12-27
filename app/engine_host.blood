@@ -62,6 +62,55 @@ fn EngineTab.refresh_dirty(mut t: EngineTab) {
     t.dirty = t.unsaved_base || t.ed.is_dirty()
 }
 
+/// Lines covered by the primary selection before an edit, so folds can follow the text afterwards.
+struct EditMark {
+    first: u64
+    last: u64
+    line_count: u64
+}
+
+fn EngineTab.line_at(t: EngineTab, offset: u64) -> u64 {
+    (try t.ed.buffer().byte_to_line_col(engine.ByteOffset.new(offset))).ok().map { move lc => lc.line } ?? 0u64
+}
+
+fn EngineTab.edit_mark(t: EngineTab) -> EditMark {
+    let sel = t.ed.primary_selection()
+    EditMark { first: t.line_at(sel.start()), last: t.line_at(sel.end()), line_count: t.ed.line_count() }
+}
+
+/// Shift the folds below one edit and open the folds it touched.
+fn EngineTab.move_folds(mut t: EngineTab, mark: EditMark) {
+    let after = t.ed.line_count()
+    // Deleting past the caret also removes lines below the selection.
+    let joined = if mark.line_count > after { mark.line_count - after } else { 0u64 }
+    let last = std.num.max(mark.last, mark.first + joined)
+    t.folds.adjust_for_edit(mark.first, last, after.to_i64() - mark.line_count.to_i64(), after)
+}
+
+/// Move the caret to the fold header when a fold has hidden part of the selection.
+/// Otherwise the next refresh would reopen the fold, or typing would change hidden text.
+fn EngineTab.leave_folded_lines(mut t: EngineTab) {
+    if t.folds.is_empty() { return }
+    let hidden = false
+    for sel in t.ed.selections().selections() {
+        if t.folds.is_line_hidden(t.line_at(sel.anchor)) || t.folds.is_line_hidden(t.line_at(sel.head)) { hidden = true }
+    }
+    if !hidden { return }
+    if t.ed.is_composing() { let _ = try t.ed.ime_cancel() }
+    let head = t.ed.primary_selection().head
+    let line = t.line_at(head)
+    let header = t.folds.prev_visible_line(line)
+    if header != line {
+        head = (try t.ed.buffer().line_end_byte(header)).ok().map { move o => o.value } ?? 0u64
+    }
+    let _ = try t.ed.set_caret(head)
+}
+
+fn EngineTab.toggle_fold(mut t: EngineTab, line: u64) {
+    let _ = t.folds.toggle_at(t.ed.buffer(), line, engine.DEFAULT_TAB_WIDTH)
+    t.leave_folded_lines()
+}
+
 fn EngineTab.to_document(t: EngineTab, include_text: bool) -> Document {
     Document {
         path: t.path.clone(),
@@ -175,7 +224,7 @@ fn engine_pan(mut t: EngineTab, dy: f64, dx: f64) {
             }
         }
     }
-    t.vp.scroll_by_dip(t.ed.buffer(), dy, dx)
+    t.vp.scroll_by_dip_folded(t.ed.buffer(), t.folds, dy, dx)
 }
 
 fn engine_sync_completions(es: EngineSession, h: u64) needs { native.ViewportHost } {
@@ -218,15 +267,7 @@ fn engine_draw_frame(mut es: EngineSession, h: u64, vis: engine.VisibleLineRange
         es.tabs[i].fold_regions_rev = rev
     }
     let total_lines = es.tabs[i].ed.line_count()
-    let line_list = if es.tabs[i].folds.is_empty() {
-        let cap = if vis.end_line > vis.first_line { vis.end_line - vis.first_line } else { 0u64 }
-        let ls = Vec.with_capacity<u64>(cap)
-        for l in vis.first_line..vis.end_line { ls.push(l) }
-        move ls
-    } else {
-        let want = if vis.end_line > vis.first_line { (vis.end_line - vis.first_line) + 2u64 } else { 1u64 }
-        es.tabs[i].folds.collect_visible_lines(vis.first_line, want, total_lines)
-    }
+    let line_list = es.tabs[i].folds.collect_visible_lines(vis.first_line, vis.end_line)
     let n_vis = line_list.len().to_u32()
     native.ViewportHost.set_chrome(h, 1, 1, total_lines)
     if native.ViewportHost.begin_frame(h, rev, n_vis) == 0 { return }
@@ -281,13 +322,13 @@ fn engine_draw_frame(mut es: EngineSession, h: u64, vis: engine.VisibleLineRange
             }
             if !es.search_query.is_empty() && engine.validate_search_query(es.search_query, es.search_opts).is_none() {
                 let prim_sel = es.tabs[i].ed.primary_selection()
-                let matches = (try engine.find_all_in_range(es.tabs[i].ed.buffer(), p.rendered.start.value, p.rendered.end.value, es.search_query, es.search_opts)).ok() ?? Vec.new<engine.SearchMatch>()
+                let matches = (try engine.find_visible_matches(es.tabs[i].ed.buffer(), p.rendered.start.value, p.rendered.end.value, es.search_query, es.search_opts)).ok() ?? Vec.new<engine.SearchMatch>()
                 for m in matches {
                     let ms: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(m.start))
                     let me: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(m.end))
                     match (ms, me) {
                         (.Some(sp), .Some(ep)) if sp.line == line_idx && ep.col_utf16 > sp.col_utf16 => {
-                            let kind = if !prim_sel.is_empty() && prim_sel.start() == m.start && prim_sel.end() == m.end { 3u32 } else { 2u32 }
+                            let kind = if !prim_sel.is_empty() && prim_sel.start() == m.start && std.num.min(prim_sel.end(), p.rendered.end.value) == m.end { 3u32 } else { 2u32 }
                             hl_triples.push((sp.col_utf16 - p.base_u16).to_u32())
                             hl_triples.push((ep.col_utf16 - sp.col_utf16).to_u32())
                             hl_triples.push(kind)
@@ -334,20 +375,21 @@ fn engine_refresh(mut es: EngineSession, reveal: bool) needs { native.ViewportHo
     let caret_pos: Option<engine.Utf16Pos> = try es.tabs[i].ed.buffer().byte_to_utf16_pos(engine.ByteOffset.new(prim.head))
     if reveal {
         es.tabs[i].vp.pan_to(.None)
-        if caret_pos is .Some(cp) {
-            let _ = es.tabs[i].folds.reveal_line(cp.line)
-            let vis = es.tabs[i].vp.visible_lines(es.tabs[i].ed.buffer())
-            if cp.line < vis.first_line || cp.line >= vis.end_line {
-                es.tabs[i].vp.scroll_to_line(es.tabs[i].ed.buffer(), cp.line)
-            }
+        if caret_pos is .Some(cp) { let _ = es.tabs[i].folds.reveal_line(cp.line) }
+    }
+    es.tabs[i].vp.snap_to_visible(es.tabs[i].folds)
+    if reveal && caret_pos is .Some(cp) {
+        let vis = es.tabs[i].vp.visible_lines_folded(es.tabs[i].ed.buffer(), es.tabs[i].folds)
+        if cp.line < vis.first_line || cp.line >= vis.end_line {
+            es.tabs[i].vp.scroll_to_line(es.tabs[i].ed.buffer(), cp.line)
         }
     }
     // A first pass fills missing DirectWrite metrics. Re-evaluate the visible
     // range when the estimated heights did not cover the viewport or caret.
     for pass in 0u64..3u64 {
-        let vis = es.tabs[i].vp.visible_lines(es.tabs[i].ed.buffer())
+        let vis = es.tabs[i].vp.visible_lines_folded(es.tabs[i].ed.buffer(), es.tabs[i].folds)
         engine_draw_frame(mut es, h, vis)
-        let actual = es.tabs[i].vp.visible_lines(es.tabs[i].ed.buffer())
+        let actual = es.tabs[i].vp.visible_lines_folded(es.tabs[i].ed.buffer(), es.tabs[i].folds)
         if pass == 2u64 { break }
         if reveal && caret_pos is .Some(cp) && cp.line > actual.first_line {
             // The caret can be many visual rows below the start of an intersecting line.
@@ -551,10 +593,7 @@ fn engine_apply_command(mut es: EngineSession, move cmd: engine.InputCommand) ->
         if h == 0u64 || clip.is_empty() || !engine_write_clipboard(h, clip) { return false }
     }
     let broad_edit = cmd is .Undo || cmd is .Redo || es.tabs[i].ed.selections().len() > 1u64
-    let lines_before = es.tabs[i].ed.line_count()
-    let prim_before = es.tabs[i].ed.primary_selection()
-    let min_off = prim_before.start()
-    let dirty_line = (try es.tabs[i].ed.buffer().byte_to_line_col(engine.ByteOffset.new(min_off))).ok().map { move lc => lc.line } ?? 0u64
+    let mark = es.tabs[i].edit_mark()
     let outcome: Option<engine.InputOutcome> = try es.tabs[i].ed.dispatch(move cmd)
     if move outcome is .Some(out) {
         if move out.clipboard_write is .Some(clip) && h != 0u64 && !cutting {
@@ -563,16 +602,15 @@ fn engine_apply_command(mut es: EngineSession, move cmd: engine.InputCommand) ->
         if out.text_changed {
             es.tabs[i].refresh_dirty()
             let lines_after = es.tabs[i].ed.line_count()
-            let after_line = (try es.tabs[i].ed.buffer().byte_to_line_col(engine.ByteOffset.new(es.tabs[i].ed.primary_selection().end()))).ok().map { move lc => lc.line } ?? dirty_line
-            let lo = std.num.min(dirty_line, after_line)
-            let hi = std.num.max(dirty_line, after_line)
-            let line_delta = lines_after.to_i64() - lines_before.to_i64()
+            let after_line = es.tabs[i].line_at(es.tabs[i].ed.primary_selection().end())
+            let lo = std.num.min(mark.first, after_line)
             if broad_edit || es.tabs[i].ed.selections().len() > 1u64 {
                 es.tabs[i].syntax.invalidate(0u64, lines_after)
-                es.tabs[i].folds.adjust_for_edit(0u64, lines_before, line_delta, lines_after)
+                es.tabs[i].folds.clear()
             } else {
-                es.tabs[i].syntax.invalidate(lo, hi)
-                es.tabs[i].folds.adjust_for_edit(lo, hi, line_delta, lines_after)
+                es.tabs[i].syntax.invalidate(lo, std.num.max(mark.first, after_line))
+                // Backspace at a line start also changes the line above the caret.
+                es.tabs[i].move_folds(EditMark { first: lo, ..mark })
             }
         }
         return out.text_changed || out.selection_changed
@@ -629,13 +667,27 @@ fn engine_pointer(mut es: EngineSession, pos: engine.Utf16Pos, mods: u64, clicks
     }
 }
 
+fn engine_enter(mut t: EngineTab) -> bool {
+    let mark = t.edit_mark()
+    let several = t.ed.selections().len() > 1u64
+    if (try t.ed.insert_newline_auto_indent()).is_err() { return false }
+    t.refresh_dirty()
+    t.syntax.invalidate(0u64, t.ed.line_count())
+    if several { t.folds.clear() } else { t.move_folds(mark) }
+    true
+}
+
+/// What a batch of input changed. Folding from the gutter redraws the view without scrolling to the caret.
+@derive(Copy, Eq)
+enum InputEffect { None, View, Caret }
+
 /// Drain translated Win32 keyboard, mouse, and IME events from the active `NpViewport`.
-fn engine_drain_input(mut es: EngineSession) -> bool needs { native.ViewportHost } {
+fn engine_drain_input(mut es: EngineSession) -> InputEffect needs { native.ViewportHost } {
     let h = native.ViewportHost.active_handle()
-    if h == 0u64 || es.tabs.is_empty() { return false }
+    if h == 0u64 || es.tabs.is_empty() { return .None }
     let meta = Vec.filled<u64>(7u64, 0u64)
     let tbuf = Vec.filled<u16>(256u64, 0u16)
-    let any_changed = false
+    let effect = InputEffect.None
     loop {
         let ret = native.ViewportHost.poll_event(h, mut meta, mut tbuf)
         if ret < 0 {
@@ -703,15 +755,7 @@ fn engine_drain_input(mut es: EngineSession) -> bool needs { native.ViewportHost
             7u64 => {
                 engine_clear_completions(mut es)
                 let i = es.active
-                let before_lines = es.tabs[i].ed.line_count()
-                let cur_l = (try es.tabs[i].ed.buffer().byte_to_line_col(engine.ByteOffset.new(es.tabs[i].ed.primary_selection().start()))).ok().map { move lc => lc.line } ?? 0u64
-                if (try es.tabs[i].ed.insert_newline_auto_indent()).is_ok() {
-                    es.tabs[i].refresh_dirty()
-                    let after_lines = es.tabs[i].ed.line_count()
-                    es.tabs[i].syntax.invalidate(0u64, after_lines)
-                    es.tabs[i].folds.adjust_for_edit(cur_l, cur_l, after_lines.to_i64() - before_lines.to_i64(), after_lines)
-                    true
-                } else { false }
+                engine_enter(mut es.tabs[i])
             }
             8u64 => {
                 engine_clear_completions(mut es)
@@ -759,8 +803,10 @@ fn engine_drain_input(mut es: EngineSession) -> bool needs { native.ViewportHost
                 engine_apply_command(mut es, .InsertText { text: move text })
             }
             23u64 => {
-                let i = es.active
-                es.tabs[i].folds.toggle_at(es.tabs[i].ed.buffer(), line_idx, engine.DEFAULT_TAB_WIDTH)
+                engine_clear_completions(mut es)
+                es.tabs[es.active].toggle_fold(line_idx)
+                if effect == .None { effect = .View }
+                false
             }
             24u64 => {
                 let i = es.active
@@ -795,9 +841,9 @@ fn engine_drain_input(mut es: EngineSession) -> bool needs { native.ViewportHost
             }
             _ => false
         }
-        if changed { any_changed = true }
+        if changed { effect = .Caret }
     }
-    any_changed
+    effect
 }
 
 fn engine_read_search_field(which: i32) -> str needs { native.ViewportHost } {
@@ -831,11 +877,12 @@ fn engine_update_search_status(es: EngineSession, custom: Option<str>) needs { n
                 let i = es.active
                 if es.tabs[i].ed.byte_len() <= 2097152u64 {
                     let prim = es.tabs[i].ed.primary_selection()
-                    let (count, cur) = (try engine.search_counts(es.tabs[i].ed.buffer(), es.search_query, es.search_opts, prim)).ok() ?? (0u64, 0u64)
-                    if count == 0u64 { "No results" }
+                    let (count, cur, complete) = (try engine.search_counts(es.tabs[i].ed.buffer(), es.search_query, es.search_opts, prim)).ok() ?? (0u64, 0u64, true)
+                    let more = if complete { "" } else { "+" }
+                    if count == 0u64 { if complete { "No results" } else { "Regex too slow" } }
                     else if count > 100000u64 { "100000+ matches" }
-                    else if cur > 0u64 { "$cur of $count" }
-                    else { "$count matches" }
+                    else if cur > 0u64 { "$cur of $count$more" }
+                    else { "$count$more matches" }
                 } else {
                     ""
                 }
@@ -843,6 +890,176 @@ fn engine_update_search_status(es: EngineSession, custom: Option<str>) needs { n
         }
     }
     native.ViewportHost.search_status(std.utf16.utf8_to_utf16(msg))
+}
+
+fn engine_replace(mut t: EngineTab, query: str, with: str, opts: engine.SearchOptions) -> bool {
+    let mark = t.edit_mark()
+    if !((try t.ed.replace_next(query, with, opts)).ok() ?? false) { return false }
+    t.refresh_dirty()
+    t.syntax.invalidate(0u64, t.ed.line_count())
+    t.move_folds(mark)
+    true
+}
+
+fn engine_replace_all(mut t: EngineTab, query: str, with: str, opts: engine.SearchOptions) -> u64 fails { engine.EditError } {
+    let count = t.ed.replace_all(query, with, opts)?
+    if count > 0u64 {
+        t.refresh_dirty()
+        t.syntax.invalidate(0u64, t.ed.line_count())
+        // Replacements can add or remove lines anywhere, so no fold is sure to match its text.
+        t.folds.clear()
+    }
+    count
+}
+
+/// Run an edit, search, selection or fold command (70..=147) on the active tab.
+/// Returns whether the view should scroll to the caret afterwards.
+fn engine_command(mut es: EngineSession, cmd: i32) -> bool needs { native.Desktop, native.ViewportHost } {
+    // The suggestion list belongs to the text and caret it was made for.
+    if cmd != 144 { engine_clear_completions(mut es) }
+    let i = es.active
+    if cmd == 70 { let _ = engine_apply_command(mut es, .Undo) }
+    else if cmd == 71 { let _ = engine_apply_command(mut es, .Redo) }
+    else if cmd == 72 { let _ = engine_apply_command(mut es, .Cut) }
+    else if cmd == 73 { let _ = engine_apply_command(mut es, .Copy) }
+    else if cmd == 74 {
+        let h = native.ViewportHost.active_handle()
+        let clip = if h != 0u64 { engine_read_clipboard(h) } else { "" }
+        let _ = engine_apply_command(mut es, .Paste { text: move clip })
+    }
+    else if cmd == 75 { let _ = engine_apply_command(mut es, .DeleteForward) }
+    else if cmd == 76 { let _ = engine_apply_command(mut es, .SelectAll) }
+    else if cmd == 77 {
+        let dbuf = Vec.filled<u16>(96u64, 0u16)
+        let dn = native.ViewportHost.datetime_text(mut dbuf)
+        if dn > 0u32 {
+            let stamp = std.utf16.utf16_to_utf8_strict(dbuf[0u64..dn.to_u64()]) ?? ""
+            if !stamp.is_empty() {
+                let _ = engine_apply_command(mut es, .InsertText { text: move stamp })
+            }
+        }
+    }
+    else if cmd == 102 || cmd == 103 {
+        if es.search_query.is_empty() {
+            let sel_txt = (try es.tabs[i].ed.selected_text()).ok() ?? ""
+            if !sel_txt.is_empty() { es.search_query = sel_txt }
+        }
+        if !es.search_query.is_empty() {
+            if cmd == 102 {
+                let _ = try es.tabs[i].ed.find_next(es.search_query, es.search_opts)
+            } else {
+                let _ = try es.tabs[i].ed.find_prev(es.search_query, es.search_opts)
+            }
+            engine_update_search_status(es, .None)
+        }
+    }
+    else if cmd == 120 {
+        engine_sync_search_options(mut es)
+        engine_update_search_status(es, .None)
+    }
+    else if cmd == 121 || cmd == 122 {
+        engine_sync_search_options(mut es)
+        if !es.search_query.is_empty() {
+            if cmd == 121 {
+                let _ = try es.tabs[i].ed.find_next(es.search_query, es.search_opts)
+            } else {
+                let _ = try es.tabs[i].ed.find_prev(es.search_query, es.search_opts)
+            }
+        }
+        engine_update_search_status(es, .None)
+    }
+    else if cmd == 123 {
+        engine_sync_search_options(mut es)
+        if !es.search_query.is_empty() {
+            let (matches, complete) = (try engine.find_all_checked(es.tabs[i].ed.buffer(), es.search_query, es.search_opts)).ok() ?? (Vec.new<engine.SearchMatch>(), true)
+            if !complete {
+                // Typing over part of the matches would look like a finished edit.
+                engine_update_search_status(es, .Some("Regex too slow"))
+                warn("This regular expression takes too long on this document. No matches were selected.")
+            } else if !matches.is_empty() {
+                let sels = Vec.with_capacity<engine.Selection>(matches.len())
+                for m in matches {
+                    sels.push(engine.Selection { anchor: m.start, head: m.end, goal_col: .None })
+                }
+                let _ = try es.tabs[i].ed.set_selections(engine.SelectionSet.from_vec(move sels, 0u64))
+            }
+        }
+    }
+    else if cmd == 124 {
+        let line1 = native.ViewportHost.search_state(1)
+        let _ = try es.tabs[i].ed.go_to_line(line1)
+    }
+    else if cmd == 125 {
+        engine_sync_search_options(mut es)
+        let repl = engine_read_search_field(1)
+        if !es.search_query.is_empty() {
+            let _ = engine_replace(mut es.tabs[i], es.search_query, repl, es.search_opts)
+        }
+        engine_update_search_status(es, .None)
+    }
+    else if cmd == 126 {
+        engine_sync_search_options(mut es)
+        let repl = engine_read_search_field(1)
+        if !es.search_query.is_empty() {
+            let status = match try engine_replace_all(mut es.tabs[i], es.search_query, repl, es.search_opts) {
+                .Ok(count) => "$count replaced"
+                .Err(.SearchLimit) => {
+                    warn("This regular expression takes too long on this document. Nothing was replaced.")
+                    "Regex too slow"
+                }
+                .Err(_) => "0 replaced"
+            }
+            engine_update_search_status(es, .Some(status))
+        }
+    }
+    else if cmd == 127 {
+        es.search_query = ""
+    }
+    else if cmd == 131 {
+        let hl_on = native.ViewportHost.prefs_highlight() != 0
+        for j in 0u64..es.tabs.len() {
+            es.tabs[j].syntax.set_enabled(hl_on)
+        }
+    }
+    else if cmd == 109 { let _ = try es.tabs[i].ed.select_next_occurrence() }
+    else if cmd == 112 { let _ = try es.tabs[i].ed.select_all_occurrences() }
+    else if cmd == 113 { let _ = try es.tabs[i].ed.split_selection_into_lines() }
+    else if cmd == 114 { let _ = try es.tabs[i].ed.expand_selection_to_line() }
+    else if cmd == 115 { let _ = try es.tabs[i].ed.add_caret_vertical(false) }
+    else if cmd == 116 { let _ = try es.tabs[i].ed.add_caret_vertical(true) }
+    else if cmd == 140 || cmd == 141 {
+        if (try es.tabs[i].ed.move_lines(cmd == 141)).ok() ?? false {
+            es.tabs[i].refresh_dirty()
+            es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+            es.tabs[i].folds.clear()
+        }
+    }
+    else if cmd == 142 || cmd == 143 {
+        if (try es.tabs[i].ed.duplicate_lines(cmd == 143)).ok() ?? false {
+            es.tabs[i].refresh_dirty()
+            es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
+            es.tabs[i].folds.clear()
+        }
+    }
+    else if cmd == 144 {
+        if !es.tabs[i].ed.is_composing() {
+            es.tabs[i].completion = es.tabs[i].ed.word_completions(8u64)
+            es.tabs[i].completion_sel = 0u64
+        } else {
+            engine_clear_completions(mut es)
+        }
+    }
+    else if cmd == 145 {
+        es.tabs[i].toggle_fold(es.tabs[i].line_at(es.tabs[i].ed.primary_selection().head))
+    }
+    else if cmd == 146 {
+        es.tabs[i].folds.clear()
+    }
+    else if cmd == 147 {
+        let _ = es.tabs[i].folds.fold_all(es.tabs[i].ed.buffer(), engine.DEFAULT_TAB_WIDTH)
+        es.tabs[i].leave_folded_lines()
+    }
+    cmd != 146 && cmd != 147
 }
 
 /// Main event loop for the Blood-engine backend, handling the exact same application commands
@@ -876,13 +1093,14 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
         let i = es.active
         if cmd == 95 {
             let was_dirty = !es.tabs.is_empty() && es.tabs[es.active].dirty
-            if engine_drain_input(mut es) {
+            let effect = engine_drain_input(mut es)
+            if effect != .None {
                 if !pending { native.Desktop.schedule() }
                 pending = true
                 if !es.tabs.is_empty() && es.tabs[es.active].dirty != was_dirty {
                     engine_label_tab(es, es.active)
                 }
-                engine_sync_viewport(mut es)
+                engine_refresh(mut es, effect == .Caret)
             }
             continue
         }
@@ -908,6 +1126,7 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
         }
         if !pending { native.Desktop.schedule() }
         pending = true
+        let reveal = true
 
         if cmd >= 1000 {
             let index = (cmd - 1000).to_u64()
@@ -977,146 +1196,7 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
         else if cmd == 31 { es.zoom = std.num.max(50u64, es.zoom - 10u64) }
         else if cmd == 32 { es.zoom = 100u64 }
         else if cmd == 36 { es.theme = 7u64 }
-        else if cmd == 70 { let _ = engine_apply_command(mut es, .Undo) }
-        else if cmd == 71 { let _ = engine_apply_command(mut es, .Redo) }
-        else if cmd == 72 { let _ = engine_apply_command(mut es, .Cut) }
-        else if cmd == 73 { let _ = engine_apply_command(mut es, .Copy) }
-        else if cmd == 74 {
-            let h = native.ViewportHost.active_handle()
-            let clip = if h != 0u64 { engine_read_clipboard(h) } else { "" }
-            let _ = engine_apply_command(mut es, .Paste { text: move clip })
-        }
-        else if cmd == 75 { let _ = engine_apply_command(mut es, .DeleteForward) }
-        else if cmd == 76 { let _ = engine_apply_command(mut es, .SelectAll) }
-        else if cmd == 77 {
-            let dbuf = Vec.filled<u16>(96u64, 0u16)
-            let dn = native.ViewportHost.datetime_text(mut dbuf)
-            if dn > 0u32 {
-                let stamp = std.utf16.utf16_to_utf8_strict(dbuf[0u64..dn.to_u64()]) ?? ""
-                if !stamp.is_empty() {
-                    let _ = engine_apply_command(mut es, .InsertText { text: move stamp })
-                }
-            }
-        }
-        else if cmd == 102 || cmd == 103 {
-            if es.search_query.is_empty() {
-                let sel_txt = (try es.tabs[i].ed.selected_text()).ok() ?? ""
-                if !sel_txt.is_empty() { es.search_query = sel_txt }
-            }
-            if !es.search_query.is_empty() {
-                if cmd == 102 {
-                    let _ = try es.tabs[i].ed.find_next(es.search_query, es.search_opts)
-                } else {
-                    let _ = try es.tabs[i].ed.find_prev(es.search_query, es.search_opts)
-                }
-                engine_update_search_status(es, .None)
-            }
-        }
-        else if cmd == 120 {
-            engine_sync_search_options(mut es)
-            engine_update_search_status(es, .None)
-        }
-        else if cmd == 121 || cmd == 122 {
-            engine_sync_search_options(mut es)
-            if !es.search_query.is_empty() {
-                if cmd == 121 {
-                    let _ = try es.tabs[i].ed.find_next(es.search_query, es.search_opts)
-                } else {
-                    let _ = try es.tabs[i].ed.find_prev(es.search_query, es.search_opts)
-                }
-            }
-            engine_update_search_status(es, .None)
-        }
-        else if cmd == 123 {
-            engine_sync_search_options(mut es)
-            if !es.search_query.is_empty() {
-                let matches = (try engine.find_all(es.tabs[i].ed.buffer(), es.search_query, es.search_opts)).ok() ?? Vec.new<engine.SearchMatch>()
-                if !matches.is_empty() {
-                    let sels = Vec.with_capacity<engine.Selection>(matches.len())
-                    for m in matches {
-                        sels.push(engine.Selection { anchor: m.start, head: m.end, goal_col: .None })
-                    }
-                    let _ = try es.tabs[i].ed.set_selections(engine.SelectionSet.from_vec(move sels, 0u64))
-                }
-            }
-        }
-        else if cmd == 124 {
-            let line1 = native.ViewportHost.search_state(1)
-            let _ = try es.tabs[i].ed.go_to_line(line1)
-        }
-        else if cmd == 125 {
-            engine_sync_search_options(mut es)
-            let repl = engine_read_search_field(1)
-            if !es.search_query.is_empty() {
-                let changed = (try es.tabs[i].ed.replace_next(es.search_query, repl, es.search_opts)).ok() ?? false
-                if changed {
-                    es.tabs[i].refresh_dirty()
-                    es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
-                }
-            }
-            engine_update_search_status(es, .None)
-        }
-        else if cmd == 126 {
-            engine_sync_search_options(mut es)
-            let repl = engine_read_search_field(1)
-            if !es.search_query.is_empty() {
-                let count = (try es.tabs[i].ed.replace_all(es.search_query, repl, es.search_opts)).ok() ?? 0u64
-                if count > 0u64 {
-                    es.tabs[i].refresh_dirty()
-                    es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
-                }
-                engine_update_search_status(es, .Some("$count replaced"))
-            }
-        }
-        else if cmd == 127 {
-            es.search_query = ""
-        }
-        else if cmd == 131 {
-            let hl_on = native.ViewportHost.prefs_highlight() != 0
-            for j in 0u64..es.tabs.len() {
-                es.tabs[j].syntax.set_enabled(hl_on)
-            }
-        }
-        else if cmd == 109 { let _ = try es.tabs[i].ed.select_next_occurrence() }
-        else if cmd == 112 { let _ = try es.tabs[i].ed.select_all_occurrences() }
-        else if cmd == 113 { let _ = try es.tabs[i].ed.split_selection_into_lines() }
-        else if cmd == 114 { let _ = try es.tabs[i].ed.expand_selection_to_line() }
-        else if cmd == 115 { let _ = try es.tabs[i].ed.add_caret_vertical(false) }
-        else if cmd == 116 { let _ = try es.tabs[i].ed.add_caret_vertical(true) }
-        else if cmd == 140 || cmd == 141 {
-            engine_clear_completions(mut es)
-            if (try es.tabs[i].ed.move_lines(cmd == 141)).ok() ?? false {
-                es.tabs[i].refresh_dirty()
-                es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
-                es.tabs[i].folds.clear()
-            }
-        }
-        else if cmd == 142 || cmd == 143 {
-            engine_clear_completions(mut es)
-            if (try es.tabs[i].ed.duplicate_lines(cmd == 143)).ok() ?? false {
-                es.tabs[i].refresh_dirty()
-                es.tabs[i].syntax.invalidate(0u64, es.tabs[i].ed.line_count())
-                es.tabs[i].folds.clear()
-            }
-        }
-        else if cmd == 144 {
-            if !es.tabs[i].ed.is_composing() {
-                es.tabs[i].completion = es.tabs[i].ed.word_completions(8u64)
-                es.tabs[i].completion_sel = 0u64
-            } else {
-                engine_clear_completions(mut es)
-            }
-        }
-        else if cmd == 145 {
-            let cur_l = (try es.tabs[i].ed.buffer().byte_to_line_col(engine.ByteOffset.new(es.tabs[i].ed.primary_selection().head))).ok().map { move lc => lc.line } ?? 0u64
-            let _ = es.tabs[i].folds.toggle_at(es.tabs[i].ed.buffer(), cur_l, engine.DEFAULT_TAB_WIDTH)
-        }
-        else if cmd == 146 {
-            es.tabs[i].folds.clear()
-        }
-        else if cmd == 147 {
-            let _ = es.tabs[i].folds.fold_all(es.tabs[i].ed.buffer(), engine.DEFAULT_TAB_WIDTH)
-        }
+        else if cmd >= 70 && cmd <= 147 { reveal = engine_command(mut es, cmd) }
         else if cmd >= 200 && cmd <= 219 {
             es.tabs[i].encoding = legacy_name(cmd)
             es.tabs[i].unsaved_base = true
@@ -1142,6 +1222,6 @@ fn run_engine(mut es: EngineSession, path: str, args: Vec<str>) needs { native.D
         }
         if cmd >= 20 && cmd <= 36 { engine_appearance(es) }
         engine_label_tab(es, es.active)
-        engine_sync_viewport(mut es)
+        engine_refresh(mut es, reveal)
     }
 }

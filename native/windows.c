@@ -709,6 +709,16 @@ static void dispatch_command(int cmd) {
         }
     } else pending = cmd == 10 ? 0 : cmd;
 }
+// Translate a key press into a command. Returns -1 for a shortcut that must do nothing.
+static int shortcut_command(MSG *msg) {
+    int cmd = preferences_shortcut(msg);
+    int in_palette = palette.win && (msg->hwnd == palette.win || IsChild(palette.win,msg->hwnd));
+    // The search and palette fields handle their own clipboard and undo keys.
+    if (cmd>=70 && cmd<=76 && (in_palette || find_focus())) return 0;
+    // Other shortcuts would change the document or tabs behind the palette. Only its own two still work.
+    if (cmd && in_palette && cmd!=148 && cmd!=149) return -1;
+    return cmd;
+}
 static LRESULT CALLBACK frame_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     LRESULT result;
     if (chrome_message(hwnd,msg,wp,lp,&result)) return result;
@@ -798,9 +808,8 @@ int np_next(void) {
         if (msg.message==WM_LBUTTONDOWN || msg.message==WM_MOUSEWHEEL) chrome.clicked = 1;
         if (palette_translate(&msg)) continue;
         if (search_translate(&msg)) continue;
-        int cmd = preferences_shortcut(&msg);
-        // The search fields handle their own clipboard and undo keys.
-        if (cmd>=70 && cmd<=76 && find_focus()) cmd = 0;
+        int cmd = shortcut_command(&msg);
+        if (cmd<0) continue;
         if (cmd) SendMessageW(frame,WM_COMMAND,cmd,0);
         else {
             TranslateMessage(&msg);

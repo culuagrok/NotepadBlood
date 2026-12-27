@@ -200,15 +200,13 @@ pub fn FoldState.prev_visible_line(f: FoldState, line: u64) -> u64 {
     }
 }
 
-/// Collect up to `max_count` visible logical line indices starting at `first_line`, skipping folded interiors.
-pub fn FoldState.collect_visible_lines(f: FoldState, first_line: u64, max_count: u64, total_lines: u64) -> Vec<u64> {
-    let out = Vec.with_capacity<u64>(max_count)
-    if total_lines == 0u64 || max_count == 0u64 { return out }
-    let cur = f.prev_visible_line(if first_line >= total_lines { total_lines - 1u64 } else { first_line })
-    while out.len() < max_count && cur < total_lines {
+/// List the visible lines in `[first_line, end_line)`, skipping folded interiors.
+pub fn FoldState.collect_visible_lines(f: FoldState, first_line: u64, end_line: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    let line = f.next_visible_line(first_line, end_line)
+    while line is .Some(cur) {
         out.push(cur)
-        let .Some(next) = f.next_visible_line(cur + 1u64, total_lines) else { break }
-        cur = next
+        line = f.next_visible_line(cur + 1u64, end_line)
     }
     out
 }

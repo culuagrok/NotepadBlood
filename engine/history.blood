@@ -8,6 +8,8 @@ pub const DEFAULT_HISTORY_MAX_BYTES: u64 = 16777216u64
 pub enum EditError {
     Buffer { err: BufferError }
     RevisionMismatch { expected: u64, actual: u64 }
+    /// A regex reached its step limit before it had checked the whole text.
+    SearchLimit
 }
 
 /// Controls whether consecutive single-cursor edits may coalesce into one undo step.

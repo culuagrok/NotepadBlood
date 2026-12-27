@@ -6,8 +6,8 @@ pub const REGEX_MAX_GROUPS: u64 = 10u64
 /// Maximum NFA execution steps per match attempt to guarantee UI responsiveness against ReDoS.
 pub const REGEX_MAX_STEPS_PER_MATCH: u64 = 50000u64
 
-/// Maximum total NFA execution steps across an entire document scan.
-pub const REGEX_MAX_STEPS_PER_SCAN: u64 = 1000000u64
+/// Maximum total NFA execution steps across an entire document scan (a few seconds of work).
+pub const REGEX_MAX_STEPS_PER_SCAN: u64 = 200000000u64
 
 /// Maximum compiled bytecode instructions per expression.
 const REGEX_MAX_INSTS: u64 = 2048u64
@@ -222,6 +222,7 @@ priv fn Parser.parse_class(mut p: Parser) -> u64 fails { RegexError } {
                 let c2 = if p.peek_byte() == .Some(92u8) { p.pos += 1u64; p.parse_escape_char()? }
                          else { p.next_scalar() ?? c1 }
                 if c2 < c1 { fail RegexError.InvalidSyntax { message: "invalid character range", at: p.pos } }
+                if c1 <= 10u32 && c2 >= 10u32 { p.multiline_possible = true }
                 cls.ranges.push(CharRange { lo: c1, hi: c2 })
             } else {
                 cls.ranges.push(CharRange { lo: c1, hi: c1 })
@@ -234,6 +235,7 @@ priv fn Parser.parse_class(mut p: Parser) -> u64 fails { RegexError } {
             let c2 = if p.peek_byte() == .Some(92u8) { p.pos += 1u64; p.parse_escape_char()? }
                      else { p.next_scalar() ?? c1 }
             if c2 < c1 { fail RegexError.InvalidSyntax { message: "invalid character range", at: p.pos } }
+            if c1 <= 10u32 && c2 >= 10u32 { p.multiline_possible = true }
             cls.ranges.push(CharRange { lo: c1, hi: c2 })
         } else {
             cls.ranges.push(CharRange { lo: c1, hi: c1 })
@@ -570,6 +572,13 @@ priv struct Frame {
 /// Attempt to match `re` anchored at exact byte offset `start_pos` inside `hay`.
 /// Strictly bounded by `step_budget` so pathological expressions never stall the UI.
 pub fn Regex.match_at(re: Regex, hay: str, start_pos: u64, mut remaining_steps: u64) -> Option<RegexMatch> fails { RegexError } {
+    let touched_end = false
+    re.match_in_window(hay, start_pos, mut remaining_steps, mut touched_end)?
+}
+
+/// `match_at` for a `hay` that may be only part of the document. `touched_end` is set when the
+/// attempt looked past the last byte of `hay`, so its result could change with more text.
+fn Regex.match_in_window(re: Regex, hay: str, start_pos: u64, mut remaining_steps: u64, mut touched_end: bool) -> Option<RegexMatch> fails { RegexError } {
     let hraw: [u8] = hay
     let hlen = hraw.len()
     let nslots = re.group_count * 2u64
@@ -611,7 +620,7 @@ pub fn Regex.match_at(re: Regex, hay: str, start_pos: u64, mut remaining_steps: 
                     return .Some(RegexMatch { start: s0, end: e0, captures: move caps })
                 }
                 .Lit { ch } => {
-                    if pos >= hlen { break }
+                    if pos >= hlen { touched_end = true; break }
                     let dec = std.text.decode_char(hay, pos)
                     let ok = if re.case_sensitive { dec.c == ch }
                              else { std.text.fold_char(dec.c) == fold_u32(ch) }
@@ -620,19 +629,21 @@ pub fn Regex.match_at(re: Regex, hay: str, start_pos: u64, mut remaining_steps: 
                     pc += 1u64
                 }
                 .Any => {
-                    if pos >= hlen || hraw[pos] == 10u8 { break }
+                    if pos >= hlen { touched_end = true; break }
+                    if hraw[pos] == 10u8 { break }
                     let dec = std.text.decode_char(hay, pos)
                     pos += dec.len
                     pc += 1u64
                 }
                 .Class { idx } => {
-                    if pos >= hlen { break }
+                    if pos >= hlen { touched_end = true; break }
                     let dec = std.text.decode_char(hay, pos)
                     if !class_matches(re.classes[idx], dec.c, re.case_sensitive) { break }
                     pos += dec.len
                     pc += 1u64
                 }
                 .Anchor { kind } => {
+                    if pos >= hlen && kind != .LineStart { touched_end = true }
                     if !check_anchor(kind, hay, hraw, pos) { break }
                     pc += 1u64
                 }
@@ -647,9 +658,8 @@ pub fn Regex.match_at(re: Regex, hay: str, start_pos: u64, mut remaining_steps: 
                 }
                 .Split { a, b } => {
                     // Push secondary branch `b` first so primary branch `a` runs immediately.
-                    if stack.len() < 4096u64 {
-                        stack.push(Frame { pc: b, pos: pos, slots: slots.clone() })
-                    }
+                    // The step limit also bounds the stack: dropping a branch would change the match.
+                    stack.push(Frame { pc: b, pos: pos, slots: slots.clone() })
                     pc = a
                 }
                 .Save { slot } => {
@@ -660,44 +670,6 @@ pub fn Regex.match_at(re: Regex, hay: str, start_pos: u64, mut remaining_steps: 
         }
     }
     .None
-}
-
-/// Find all non-overlapping regex matches inside `hay` within `[0, hay.len())`, handling zero-length matches safely.
-pub fn Regex.find_all_str(re: Regex, hay: str, mut remaining_steps: u64) -> Vec<RegexMatch> fails { RegexError } {
-    let out = Vec.new<RegexMatch>()
-    let hraw: [u8] = hay
-    let hlen = hraw.len()
-    let pos = 0u64
-    let last_empty_end = std.u64.MAX
-    while pos <= hlen {
-        let hit = re.match_at(hay, pos, mut remaining_steps)?
-        if move hit is .Some(m) {
-            if m.start == m.end && m.end == last_empty_end {
-                // Prevent duplicate zero-length match at the exact end of a non-empty match.
-                if pos >= hlen { break }
-                let dec = std.text.decode_char(hay, pos)
-                pos += dec.len
-                continue
-            }
-            let m_end = m.end
-            let is_empty = m.start == m.end
-            out.push(move m)
-            if is_empty {
-                last_empty_end = m_end
-                if pos >= hlen { break }
-                let dec = std.text.decode_char(hay, pos)
-                pos += dec.len
-            } else {
-                last_empty_end = m_end
-                pos = m_end
-            }
-        } else {
-            if pos >= hlen { break }
-            let dec = std.text.decode_char(hay, pos)
-            pos += dec.len
-        }
-    }
-    out
 }
 
 /// Expand a regex replacement template (`$0`, `$&`, `$1`..`$9`, `$$`, `\n`, `\t`) against `hay` and `m`.

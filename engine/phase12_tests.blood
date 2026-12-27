@@ -231,3 +231,86 @@ test "Phase 12 word completion suggests document words, suppresses during IME, a
     let vn_list = ed.word_completions(8u64)
     assert vn_list is .Some(vcl) && vcl.items.len() == 1u64 && vcl.items[0u64].word == "hộiNghị"
 }
+
+test "regex Replace All covers a large file or changes nothing" {
+    let rx = SearchOptions { case_sensitive: true, whole_word: false, wrap_around: true, use_regex: true }
+    let ed = Editor.from_str(std.text.repeat("const some_name = compute(value, other_argument, 12345); // note\n", 20000u64))
+    let (count, _, complete) = search_counts(ed.buffer(), "value", rx, Selection.caret(0u64))?
+    assert count == 20000u64 && complete
+    assert ed.replace_all("value", "v", rx)? == 20000u64
+    assert find_all(ed.buffer(), "value", SearchOptions.default())?.is_empty()
+    assert ed.undo()?
+
+    // One line that is too expensive must not hide later matches or allow a partial replacement.
+    let slow = Editor.from_str("${std.text.repeat("a", 40u64)}\naab\n")
+    let before = slow.text()
+    let hit = find_next_match(slow.buffer(), "(a+)+b", 0u64, rx)?
+    assert hit == .Some(SearchMatch { start: 41u64, end: 44u64 })
+    let (_, _, all_checked) = search_counts(slow.buffer(), "(a+)+b", rx, Selection.caret(0u64))?
+    assert !all_checked
+    assert (try slow.replace_all("(a+)+b", "X", rx)) == .Err(EditError.SearchLimit)
+    assert slow.text() == before && !slow.is_dirty()
+}
+
+test "regex matches keep their extent across search windows and long lines" {
+    let rx = SearchOptions { case_sensitive: true, whole_word: false, wrap_around: true, use_regex: true }
+    let edge = SEARCH_WINDOW_BYTES
+    let split = Buffer.from_str("${std.text.repeat("x", edge - 3u64)}foo\nbar tail")
+    assert find_all(split, "foo\\nbar", rx)? == [SearchMatch { start: edge - 3u64, end: edge + 4u64 }]
+
+    // A quoted string across the edge: only the strings change, never the code between them.
+    let pad = std.text.repeat("y", edge - 8u64)
+    let ed = Editor.from_str("${pad} = \"one string\" + code + \"two\"; done")
+    assert ed.replace_all("\"[^\"]*\"", "S", rx)? == 2u64
+    assert ed.text() == "${pad} = S + code + S; done"
+
+    // A match longer than one window, and a line longer than the old 4096-entry stack.
+    let long = Buffer.from_str("<${std.text.repeat("z\n", 5000u64)}>")
+    assert find_all(long, "<[z\\n]*>", rx)? == [SearchMatch { start: 0u64, end: long.byte_len() }]
+    let line = Buffer.from_str(std.text.repeat("w", 6000u64))
+    assert find_all(line, "^.*$", rx)? == [SearchMatch { start: 0u64, end: 6000u64 }]
+}
+
+test "regex anchors and boundaries use the text around the search range" {
+    let rx = SearchOptions { case_sensitive: true, whole_word: false, wrap_around: true, use_regex: true }
+    // Replace with the caret inside a line must not insert at the caret.
+    let ed = Editor.from_str("abcdef\nxyz")
+    ed.set_caret(3u64)?
+    assert !ed.replace_next("^", "> ", rx)?
+    assert ed.text() == "abcdef\nxyz" && ed.primary_selection() == Selection.caret(7u64)
+    assert ed.replace_next("^", "> ", rx)?
+    assert ed.text() == "abcdef\n> xyz"
+
+    // A match that depends on the character before it is replaced as well as found.
+    let inner = Editor.from_str("xfoo foo")
+    assert !inner.replace_next("\\Bfoo", "bar", rx)?
+    assert inner.replace_next("\\Bfoo", "bar", rx)?
+    assert inner.text() == "xbar foo"
+
+    let b = Buffer.from_str("one two\nfoobar foo\n")
+    assert find_next_match(b, "^\\w", 1u64, rx)? == .Some(SearchMatch { start: 8u64, end: 9u64 })
+    assert find_next_match(b, "\\bbar", 11u64, SearchOptions { wrap_around: false, ..rx })?.is_none()
+    assert find_prev_match(b, "foo$", 11u64, SearchOptions { wrap_around: false, ..rx })?.is_none()
+    // Highlights cut a match that continues on the next line instead of losing it.
+    assert find_visible_matches(b, 0u64, 7u64, "two\\s+foo", rx)? == [SearchMatch { start: 4u64, end: 7u64 }]
+}
+
+test "scrolling over a collapsed fold moves by visible lines" {
+    let text = "head {\n${std.text.repeat("    body\n", 500u64)}}\n${std.text.repeat("after\n", 100u64)}"
+    let b = Buffer.from_str(move text)
+    let folds = FoldState.new()
+    assert folds.toggle_at(b, 0u64, 4u32)
+    let vp = Viewport.default()
+    vp.set_size(800u32, 220u32, 96u32)
+    let vis = vp.visible_lines_folded(b, folds)
+    assert vis.first_line == 0u64 && vis.end_line > 505u64 && vis.end_line < 520u64
+    let row = vp.line_height_dip(b.revision(), 0u64)
+    vp.scroll_by_dip_folded(b, folds, row, 0.0)
+    assert vp.scroll_state().top_line == 501u64
+    vp.scroll_by_dip_folded(b, folds, 0.0 - row, 0.0)
+    assert vp.scroll_state().top_line == 0u64
+    // A fold made while its interior is at the top shows the header.
+    vp.scroll_to_line(b, 250u64)
+    vp.snap_to_visible(folds)
+    assert vp.scroll_state().top_line == 0u64
+}

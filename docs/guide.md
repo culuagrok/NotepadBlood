@@ -58,13 +58,13 @@ Ctrl+F or **Find** in the top strip opens one row above the status bar with both
 - **↑↓** continues from the other end of the text. Turn it off to stop at the last match.
 - **Find All** (Alt+Enter) makes the matches editable together. The button needs a window at least 900 pixels wide.
 
-Regular-expression replacement supports `$0` / `$&` (full match), `$1`–`$9` (capture groups), `$$`, `\n`, and `\t`, and **Replace All** undoes in one step. Regex execution enforces a bounded NFA step limit so pathological patterns report cleanly without freezing the window. Counts stop at 100,000 matches and then show a plus sign.
+Regular-expression replacement supports `$0` / `$&` (full match), `$1`–`$9` (capture groups), `$$`, `\n`, and `\t`, and **Replace All** undoes in one step. Regex searches have a step limit, so a slow pattern cannot freeze the window for long. When a count reaches the limit it shows a plus sign or **Regex too slow**. When **Replace All** reaches it, nothing is replaced and a message says so. Counts also stop at 100,000 matches and then show a plus sign.
 
 ## Code editing and navigation
 
 - **Command palette** (`Ctrl+Shift+P`) searches all menu commands, displays shortcuts, respects disabled commands, and returns focus to the editor on Escape. **Quick switch tab** (`Ctrl+P`) filters open tabs by name or path (including untitled drafts), disambiguates duplicate filenames using parent paths, and cancels without changing the active tab or caret.
 - **Auto-close brackets and quotes** (`()`, `[]`, `{}`, `""`, `''`, `` `` ``) wrap selected text, skip an existing paired closer, delete empty pairs together on Backspace, and leave active IME composition untouched.
-- **Indentation guides and folding** draw tab-stop guides (4 columns) and clickable fold chevrons in the gutter. Folding is view-only and never modifies saved text or draft checkpoints; Find and Go to Line automatically reveal hidden folded matches.
+- **Indentation guides and folding** draw tab-stop guides (4 columns) and clickable fold chevrons in the gutter. Folding is view-only and never modifies saved text or draft checkpoints; Find and Go to Line automatically reveal hidden folded matches. Folding the block around the caret moves the caret to the block's first line. **Replace All** opens all folds.
 - **Word completion** (`Ctrl+Space`) suggests matching words from a bounded window around the caret, suppresses suggestions during IME composition, accepts on Enter or Tab in one undoable edit, and dismisses on Esc without changing text.
 - Blood-only code editing commands (`Alt+Up/Down`, `Shift+Alt+Up/Down`, `Ctrl+Space`, folding, and regex search) remain disabled in the `--richedit` fallback.
 
