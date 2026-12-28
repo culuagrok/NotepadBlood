@@ -1,6 +1,6 @@
 # Building on Windows
 
-Use Windows x64 and PowerShell 7. Install the Visual Studio C++ desktop build tools with the Windows SDK. The tested toolchain uses [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and [LLVM Clang 20.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-20.1.8).
+Use Windows x64 and PowerShell 7. Install the Visual Studio C++ desktop build tools with the Windows SDK. The tested toolchain uses [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25) and [LLVM Clang 20.1.8](https://github.com/llvm/llvm-project/releases/tag/llvmorg-20.1.8).
 
 The build script looks for `blood.exe` in `.tools\bin` and `clang.exe` in `.tools\llvm\bin`, then searches PATH. This workspace already has those local tools. For a fresh checkout, extract the full Blood Windows archive into `.tools` so the compiler can find its sibling `share` directory. Install LLVM or extract its full toolchain into `.tools\llvm`. These tools are excluded from version control.
 
