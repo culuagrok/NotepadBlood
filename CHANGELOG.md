@@ -1,5 +1,13 @@
 # Release notes
 
+## 0.4.2-beta
+
+This release is built with Blood 0.0.25 instead of 0.0.23. Features, shortcuts and the session format are the same as in 0.4.1.
+
+- **Regex search** takes about 9–21% less time in the engine benchmarks. It is still much slower than plain text search and can pause the window in files of several megabytes.
+- **Editing in the middle of a file** takes about 24–34% less time in the engine benchmarks. These edits already took less than a microsecond, so you are unlikely to notice a difference while typing.
+- **Building from source** is tested with Blood 0.0.25. See the [build guide](docs/build.md).
+
 ## 0.4.1-beta
 
 This release fixes problems found in a review of 0.3.1 and 0.4.0. Startup, typing, scrolling and memory are unchanged. See the [benchmark results](docs/benchmark.md#v041--phase-11-and-12-fixes).

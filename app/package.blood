@@ -1,6 +1,6 @@
 Package {
     name: "notepad"
-    version: "0.4.1"
+    version: "0.4.2"
     entry: "notepad.main"
     deps: [
         Dep { name: "engine", source: .Path { path: "../engine" }, caps: [] }
